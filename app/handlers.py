@@ -22,6 +22,8 @@ from app.config import (
     ADMIN_CHAT_ID,
     ALLOWED_USER_IDS,
     ARCHIVE_CHANNEL_ID,
+    AUTO_DELETE_SECONDS,
+    DATA_DIR,
     BOT_API_MAX_BYTES,
     MAX_CONCURRENT_DOWNLOADS,
     TELEGRAM_MAX_BYTES,
@@ -53,7 +55,7 @@ from app.downloader import (
     probe_media,
 )
 from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
-from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, busy_message, t
+from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, archive_caption, busy_message, t, user_delivery_caption
 from app import mtproto_uploader
 from app.youtube_queue import QueueFullError, download_queue, is_cobalt_backed_url
 from app.keyboards import (
@@ -183,30 +185,41 @@ def _mtproto_copy_ref(sent, fallback_chat_id: int) -> Optional[tuple]:
     return ("copy", int(src_chat), int(msg_id))
 
 
-async def _send_cached(context, chat_id: int, items: list, caption: str) -> bool:
-    """ارسال از روی file_id های کش‌شده یا کپی پیام MTProto. True اگر همه ارسال شدند."""
+async def _send_cached(context, chat_id: int, items: list, caption: str) -> list:
+    """ارسال از روی file_id های کش‌شده یا کپی پیام MTProto.
+
+    فهرست message_id پیام‌های ارسال‌شده را برمی‌گرداند (برای زمان‌بندی حذف خودکار)؛ خطا در صورت شکست.
+    """
+    sent_ids: list = []
+
+    def _note(m) -> None:
+        mid = _delivery_msg_id(m)
+        if mid is not None:
+            sent_ids.append(mid)
+
     if len(items) == 1 and items[0] and items[0][0] == "copy":
         _, src_chat_id, src_message_id = items[0]
-        await context.bot.copy_message(
+        _note(await context.bot.copy_message(
             chat_id=chat_id,
             from_chat_id=src_chat_id,
             message_id=src_message_id,
             caption=caption,
-        )
-        return True
+        ))
+        return sent_ids
     if len(items) == 1:
         kind, fid = items[0]
         if kind == "video":
-            await context.bot.send_video(chat_id=chat_id, video=fid, caption=caption, supports_streaming=True)
+            sent = await context.bot.send_video(chat_id=chat_id, video=fid, caption=caption, supports_streaming=True)
         elif kind == "voice":
-            await context.bot.send_voice(chat_id=chat_id, voice=fid, caption=caption)
+            sent = await context.bot.send_voice(chat_id=chat_id, voice=fid, caption=caption)
         elif kind == "audio":
-            await context.bot.send_audio(chat_id=chat_id, audio=fid, caption=caption)
+            sent = await context.bot.send_audio(chat_id=chat_id, audio=fid, caption=caption)
         elif kind == "photo":
-            await context.bot.send_photo(chat_id=chat_id, photo=fid, caption=caption)
+            sent = await context.bot.send_photo(chat_id=chat_id, photo=fid, caption=caption)
         else:
-            await context.bot.send_document(chat_id=chat_id, document=fid, caption=caption)
-        return True
+            sent = await context.bot.send_document(chat_id=chat_id, document=fid, caption=caption)
+        _note(sent)
+        return sent_ids
     for start in range(0, len(items), 10):
         chunk = items[start:start + 10]
         media = []
@@ -223,14 +236,15 @@ async def _send_cached(context, chat_id: int, items: list, caption: str) -> bool
             if len(media) == 1:
                 only = media[0]
                 if isinstance(only, InputMediaVideo):
-                    await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, supports_streaming=True)
+                    _note(await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, supports_streaming=True))
                 else:
-                    await context.bot.send_photo(chat_id=chat_id, photo=only.media, caption=only.caption)
+                    _note(await context.bot.send_photo(chat_id=chat_id, photo=only.media, caption=only.caption))
             else:
-                await context.bot.send_media_group(chat_id=chat_id, media=media)
+                for m in (await context.bot.send_media_group(chat_id=chat_id, media=media)) or []:
+                    _note(m)
         for fid, cap in docs:
-            await context.bot.send_document(chat_id=chat_id, document=fid, caption=cap)
-    return True
+            _note(await context.bot.send_document(chat_id=chat_id, document=fid, caption=cap))
+    return sent_ids
 
 
 # ---------- کانال خصوصی آرشیو: کش دائمی فایل‌های بزرگ‌تر از ۴۹ مگابایت ----------
@@ -246,6 +260,146 @@ def get_archive_channel_id() -> Optional[int]:
     if _runtime_archive_channel_id is not None:
         return _runtime_archive_channel_id
     return ARCHIVE_CHANNEL_ID
+
+
+# ---------- حذف خودکار فایل‌های ارسالی از چت کاربر بعد از ۱۵ دقیقه ----------
+# فایل‌های تحویلی به کاربر بعد از AUTO_DELETE_SECONDS (پیش‌فرض ۹۰۰ ثانیه) از چت خود کاربر پاک می‌شوند.
+# کانال خصوصی آرشیو (Rado Archive) هرگز هدف حذف نیست و برای همیشه دست‌نخورده می‌ماند.
+_AUTO_DELETE_TASKS: set = set()
+_AUTO_DELETE_PENDING: dict = {}  # (chat_id, message_id) -> زمان حذف (unix)
+_KNOWN_ARCHIVE_CHANNEL_ID = -1005911960638  # Rado Archive (محافظ اضافه، حتی اگر تنظیمات هنوز بار نشده باشد)
+_auto_delete_bot = None
+
+
+def _auto_delete_state_path() -> Path:
+    return Path(DATA_DIR) / "auto_delete_pending.json"
+
+
+def _save_auto_delete_state() -> None:
+    """ذخیره فهرست حذف‌های در انتظار تا بعد از ری‌استارت/دیپلوی هم حذف انجام شود (بهترین تلاش)."""
+    import json
+    try:
+        path = _auto_delete_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = [[c, m, due] for (c, m), due in _AUTO_DELETE_PENDING.items()]
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(path)
+    except Exception as exc:
+        logger.debug("Auto-delete state save skipped (%s)", type(exc).__name__)
+
+
+def _is_archive_chat(chat_id: int) -> bool:
+    if int(chat_id) == _KNOWN_ARCHIVE_CHANNEL_ID:
+        return True
+    archive_id = get_archive_channel_id()
+    return archive_id is not None and int(chat_id) == int(archive_id)
+
+
+async def _auto_delete_after(bot, chat_id: int, message_id: int, delay_seconds: float, due: float) -> None:
+    finished = False
+    try:
+        if delay_seconds > 0:
+            await asyncio.sleep(delay_seconds)
+        finished = True
+        if _is_archive_chat(chat_id):
+            return
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        logger.info("Auto-deleted message %s in chat %s after %ss", message_id, chat_id, AUTO_DELETE_SECONDS)
+    except asyncio.CancelledError:
+        # خاموش شدن سرور: در فایل وضعیت می‌ماند تا بعد از ری‌استارت دوباره زمان‌بندی شود.
+        raise
+    except Exception as exc:
+        logger.info(
+            "Auto-delete skipped for message %s in chat %s (%s: %s)",
+            message_id, chat_id, type(exc).__name__, str(exc)[:120],
+        )
+    finally:
+        if finished:
+            _AUTO_DELETE_PENDING.pop((int(chat_id), int(message_id)), None)
+            _save_auto_delete_state()
+
+
+def _schedule_auto_delete(bot, chat_id: int, message_id: int, delay_seconds: Optional[float] = None, _due: Optional[float] = None):
+    """زمان‌بندی حذف پیام رسانه‌ای از چت کاربر بعد از delay_seconds (پیش‌فرض AUTO_DELETE_SECONDS = ۹۰۰).
+
+    محافظ ایمنی: اگر chat_id همان کانال آرشیو خصوصی باشد هیچ حذفی زمان‌بندی نمی‌شود.
+    """
+    global _auto_delete_bot
+    if delay_seconds is None:
+        delay_seconds = AUTO_DELETE_SECONDS
+    if AUTO_DELETE_SECONDS <= 0 or delay_seconds is None:
+        return None
+    if chat_id is None or not isinstance(message_id, int):
+        return None
+    try:
+        chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        return None
+    if _is_archive_chat(chat_id):
+        logger.debug("Auto-delete refused for archive channel chat %s (message %s)", chat_id, message_id)
+        return None
+    if delay_seconds <= 0 and _due is None:
+        return None
+    _auto_delete_bot = bot
+    due = _due if _due is not None else time.time() + delay_seconds
+    key = (chat_id, int(message_id))
+    if key in _AUTO_DELETE_PENDING and _due is None:
+        return None
+    _AUTO_DELETE_PENDING[key] = due
+    _save_auto_delete_state()
+    task = asyncio.create_task(_auto_delete_after(bot, chat_id, int(message_id), max(0.0, delay_seconds), due))
+    _AUTO_DELETE_TASKS.add(task)
+    task.add_done_callback(_AUTO_DELETE_TASKS.discard)
+    return task
+
+
+def _schedule_auto_delete_many(bot, chat_id: int, message_ids) -> None:
+    for mid in message_ids or []:
+        if isinstance(mid, int):
+            _schedule_auto_delete(bot, chat_id, mid)
+
+
+def restore_pending_auto_deletes(bot) -> int:
+    """بعد از ری‌استارت: حذف‌های زمان‌بندی‌شده قبلی را از فایل وضعیت دوباره زمان‌بندی می‌کند."""
+    import json
+    if AUTO_DELETE_SECONDS <= 0:
+        return 0
+    try:
+        path = _auto_delete_state_path()
+        if not path.is_file():
+            return 0
+        data = json.loads(path.read_text(encoding="utf-8") or "[]")
+    except Exception as exc:
+        logger.warning("Auto-delete state restore skipped (%s)", type(exc).__name__)
+        return 0
+    restored = 0
+    now = time.time()
+    for entry in data if isinstance(data, list) else []:
+        try:
+            chat_id, message_id, due = int(entry[0]), int(entry[1]), float(entry[2])
+        except Exception:
+            continue
+        if (chat_id, message_id) in _AUTO_DELETE_PENDING:
+            continue
+        if _schedule_auto_delete(bot, chat_id, message_id, max(0.0, due - now), _due=due) is not None:
+            restored += 1
+    if restored:
+        logger.info("Restored %d pending auto-delete(s) after restart.", restored)
+    return restored
+
+
+def _delivery_msg_id(sent) -> Optional[int]:
+    """message_id پیام ارسال‌شده با Bot API (Message/MessageId) یا MTProto (Telethon .id)."""
+    if isinstance(sent, (list, tuple)):
+        sent = sent[0] if sent else None
+    if sent is None:
+        return None
+    mid = getattr(sent, "message_id", None)
+    if isinstance(mid, int):
+        return mid
+    mid = getattr(sent, "id", None)
+    return mid if isinstance(mid, int) else None
 
 
 def set_runtime_archive_channel(chat_id: int) -> None:
@@ -368,6 +522,7 @@ async def maybe_bind_archive_from_forward(update: Update, context: ContextTypes.
 
 async def _archive_large_and_deliver(
     context, user_chat_id: int, file_path: Path, kind: str, caption: str, cache_key: tuple, url: str,
+    user_caption: Optional[str] = None,
 ) -> bool:
     """آپلود فایل بزرگ به کانال آرشیو و تحویل به کاربر با copyMessage.
 
@@ -400,12 +555,13 @@ async def _archive_large_and_deliver(
     file_id_cache_put(cache_key, [ref])
     logger.info("Stored large file in private archive channel %s (msg %s): %s", archive_id, ref[2], url)
     try:
-        await context.bot.copy_message(
+        copied = await context.bot.copy_message(
             chat_id=user_chat_id,
             from_chat_id=archive_id,
             message_id=ref[2],
-            caption=caption,
+            caption=user_caption if user_caption is not None else caption,
         )
+        _schedule_auto_delete(context.bot, user_chat_id, _delivery_msg_id(copied))
     except Exception as exc:
         logger.warning(
             "copy_message from archive failed for %s (%s: %s); falling back to direct upload to user.",
@@ -416,7 +572,7 @@ async def _archive_large_and_deliver(
     return True
 
 
-async def mirror_small_files_to_archive(context, user_chat_id: int, message_ids: list) -> int:
+async def mirror_small_files_to_archive(context, user_chat_id: int, message_ids: list, archive_caption_text: Optional[str] = None) -> int:
     """کپی فایل‌های تازه‌ارسال‌شده (<= ۴۹ مگابایت) از چت کاربر به کانال آرشیو با copyMessage.
 
     بدون آپلود دوباره انجام می‌شود و رسانه و کپشن حفظ می‌شود. فقط بعد از ارسال یک دانلود تازه صدا زده
@@ -427,15 +583,25 @@ async def mirror_small_files_to_archive(context, user_chat_id: int, message_ids:
     if archive_id is None or not message_ids or int(user_chat_id) == int(archive_id):
         return 0
     copied = 0
+    first_mid = next((m for m in message_ids if isinstance(m, int)), None)
     for mid in message_ids:
         if not isinstance(mid, int):
             continue
         try:
-            await context.bot.copy_message(
-                chat_id=archive_id,
-                from_chat_id=user_chat_id,
-                message_id=mid,
-            )
+            # کپشن تمیز آرشیو فقط روی اولین پیام (همان پیامی که کپشن دارد)؛ بقیه بدون تغییر کپی می‌شوند.
+            if archive_caption_text is not None and copied == 0 and mid == first_mid:
+                await context.bot.copy_message(
+                    chat_id=archive_id,
+                    from_chat_id=user_chat_id,
+                    message_id=mid,
+                    caption=archive_caption_text,
+                )
+            else:
+                await context.bot.copy_message(
+                    chat_id=archive_id,
+                    from_chat_id=user_chat_id,
+                    message_id=mid,
+                )
             copied += 1
         except Exception as exc:
             logger.warning(
@@ -1100,7 +1266,8 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
         cached = file_id_cache_get(cache_key)
         if cached:
             try:
-                await _send_cached(context, chat_id, cached, t(lang, "promo_caption"))
+                sent_ids = await _send_cached(context, chat_id, cached, user_delivery_caption(lang))
+                _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
                 logger.info("Queue: duplicate request served from cache after in-flight download: %s", url)
                 try:
                     await query.message.delete()
@@ -1149,7 +1316,8 @@ async def _process_download(
     cached = file_id_cache_get(cache_key)
     if cached:
         try:
-            await _send_cached(context, chat_id, cached, t(lang, "promo_caption"))
+            sent_ids = await _send_cached(context, chat_id, cached, user_delivery_caption(lang))
+            _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
             logger.info(
                 "Served from Telegram %s cache: %s (%s/%s)",
                 "copy_message" if cached[0] and cached[0][0] == "copy" else "file_id",
@@ -1174,7 +1342,8 @@ async def _process_download(
         async with download_semaphore:
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
-            caption = t(lang, "promo_caption")
+            caption = user_delivery_caption(lang)  # کپشن کاربر + یادآوری حذف ۱۵ دقیقه‌ای
+            clean_caption = archive_caption(lang)  # کپشن تمیز برای کانال آرشیو
 
             if media_type == "video":
                 result = await asyncio.to_thread(
@@ -1189,7 +1358,8 @@ async def _process_download(
                     refs = await _send_photo_items(context, chat_id, items, caption, sent_ids=photo_msg_ids)
                     if refs and len(refs) == len(items):
                         file_id_cache_put(cache_key, refs)
-                    await mirror_small_files_to_archive(context, chat_id, photo_msg_ids)
+                    _schedule_auto_delete_many(context.bot, chat_id, photo_msg_ids)
+                    await mirror_small_files_to_archive(context, chat_id, photo_msg_ids, clean_caption)
                     queue_ok = True
                     await query.message.delete()
                     return
@@ -1214,7 +1384,8 @@ async def _process_download(
                 if get_archive_channel_id() is not None:
                     # کانال آرشیو وصل است: یک بار در آرشیو ذخیره و با copyMessage برای کاربر ارسال می‌شود.
                     mtproto_sent = await _archive_large_and_deliver(
-                        context, chat_id, file_path, sent_kind, caption, cache_key, url,
+                        context, chat_id, file_path, sent_kind, clean_caption, cache_key, url,
+                        user_caption=caption,
                     )
                 try:
                   if not mtproto_sent:
@@ -1227,6 +1398,7 @@ async def _process_download(
                         title="@RadoSave_bot",
                     )
                     mtproto_sent = True
+                    _schedule_auto_delete(context.bot, chat_id, _delivery_msg_id(mt_sent_msg))
                     logger.info("Sent large file via MTProto: %s (%s/%s, %.1f MB)", url, media_type, quality, file_size / 1048576)
                     copy_ref = _mtproto_copy_ref(mt_sent_msg, chat_id)
                     existing = file_id_cache_get(cache_key)
@@ -1353,7 +1525,8 @@ async def _process_download(
                 file_id_cache_put(cache_key, [ref])
                 logger.info("Stored Telegram file_id in cache: %s (%s/%s, %s)", url, media_type, quality, ref[0])
             # فایل تازه دانلودشده (<= ۴۹ مگابایت): نسخه در کانال آرشیو هم ذخیره می‌شود (کش file_id دست‌نخورده می‌ماند)
-            await mirror_small_files_to_archive(context, chat_id, [_msg_id(locals().get("sent_msg"))])
+            _schedule_auto_delete(context.bot, chat_id, _msg_id(locals().get("sent_msg")))
+            await mirror_small_files_to_archive(context, chat_id, [_msg_id(locals().get("sent_msg"))], clean_caption)
 
             queue_ok = True
             await query.message.delete()

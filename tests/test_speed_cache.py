@@ -212,7 +212,7 @@ elapsed = time.monotonic() - t0
 check("repeat large request: no new download", len(downloads) == 1)
 check("repeat large request: no new MTProto upload", len(mt_sends) == 1)
 check("repeat large request: delivered via copy_message from cached message",
-      bot.copies == [(2002, 1001, 901, t("en", "promo_caption"))])
+      bot.copies == [(2002, 1001, 901, __import__("app.i18n", fromlist=["x"]).user_delivery_caption("en"))])
 check("repeat large request: fast (<1s in test)", elapsed < 1.0)
 check("repeat large request: status message deleted", q2.message.deleted)
 

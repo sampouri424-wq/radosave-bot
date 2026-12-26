@@ -155,6 +155,8 @@ def run(chat_id, url, quality="720"):
 
 
 PROMO = t("fa", "promo_caption")
+from app.i18n import user_delivery_caption  # noqa: E402
+USER_CAP = user_delivery_caption("fa")
 
 # ===================== >49 MB with archive configured =====================
 reset_archive(ARCHIVE)
@@ -165,7 +167,7 @@ run(1001, URL)
 check(">49MB: uploaded once via MTProto to archive channel", len(mt_sends) == 1 and mt_sends[0]["chat_id"] == ARCHIVE)
 check(">49MB: delivered to user via copy_message from archive",
       len(bot.copies) == 1 and bot.copies[0]["chat_id"] == 1001 and bot.copies[0]["from_chat_id"] == ARCHIVE)
-check(">49MB: copy_message carries promo caption", bot.copies and bot.copies[0]["caption"] == PROMO)
+check(">49MB: copy_message to user carries promo caption + 15-min Saved Messages notice", bot.copies and bot.copies[0]["caption"] == USER_CAP and "۱۵ دقیقه" in USER_CAP)
 check(">49MB: no forward API used", not bot.forwards)
 archived_msg = bot.copies[0]["message_id"] if bot.copies else None
 check(">49MB: cache stores (archive_channel_id, archive_msg_id)",
@@ -234,8 +236,8 @@ check("<=49MB: sent with Bot API to user, no MTProto",
 check("<=49MB: newly downloaded file mirrored to archive via copy_message (no re-upload)",
       len(bot.copies) == 1 and bot.copies[0]["chat_id"] == ARCHIVE and bot.copies[0]["from_chat_id"] == 6006
       and bot.copies[0]["message_id"] == 11)
-check("<=49MB: archive mirror keeps standard caption (no caption override, anonymous)",
-      bot.copies and bot.copies[0]["caption"] is None)
+check("<=49MB: archive mirror gets the clean standard caption (no 15-min notice, anonymous)",
+      bot.copies and bot.copies[0]["caption"] == PROMO)
 check("<=49MB: no forward API used for archive mirror", not bot.forwards)
 check("<=49MB: file_id cached", handlers.file_id_cache_get(key5) == [("video", "VID_SMALL")])
 n_dl = len(downloads)

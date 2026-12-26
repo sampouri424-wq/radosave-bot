@@ -34,6 +34,16 @@ def _archive_channel_id():
 
 ARCHIVE_CHANNEL_ID = _archive_channel_id()
 
+# حذف خودکار فایل‌های ارسال‌شده از چت کاربر (پیش‌فرض ۹۰۰ ثانیه = ۱۵ دقیقه). مقدار <= 0 یعنی غیرفعال.
+def _auto_delete_seconds() -> int:
+    try:
+        return int(os.getenv("AUTO_DELETE_SECONDS", "900").strip() or "900")
+    except ValueError:
+        return 900
+
+
+AUTO_DELETE_SECONDS = _auto_delete_seconds()
+
 ALLOWED_USER_IDS_RAW = os.getenv("ALLOWED_USER_IDS", "").strip()
 ALLOWED_USER_IDS = {
     int(uid.strip())

@@ -56,6 +56,7 @@ STRINGS: dict[str, dict[str, str]] = {
         'queue_full': '⏳ صف دانلود الان پره؛ لطفاً یکی دو دقیقه دیگه دوباره امتحان کن.',
         'queue_duplicate': '⏳ همین لینک با همین کیفیت الان در حال آماده‌شدنه؛ به‌محض آماده شدن، خودکار برات ارسال می‌شه.',
         'promo_caption': 'دانلود شده توسط @RadoSave_bot\nما اینجاییم تا دانلودتو از هر پلتفرمی راحت کنیم. هرچی بخوای سریع دانلود کن، همین\u200cجا.',
+        'auto_delete_notice': '⚠️ لطفاً این پست رو در سیو مسیج خود ذخیره کنید چون که این پست تا ۱۵ دقیقه دیگه حذف می‌شود.',
         'err_photo_no_audio': '🖼 این پست فقط عکس است و صدایی ندارد، بنابراین ویس یا MP3 برایش ساخته نمی\u200cشود. لطفاً گزینه\u200cی 🎬 ویدیو را بزن تا عکس\u200cها برایت فرستاده شوند.',
         'err_unavailable': '❌ این پست در اینستاگرام برای بازدید بدون ورود به حساب نمایش داده نمی\u200cشود (حذف شده، خصوصی یا محدود است).',
         'force_join_prompt': '📢 برای دریافت فایل، اول باید عضو کانال {channel} بشی.\n\nبعد از عضویت، دکمه «✅ بررسی عضویت» رو بزن تا دانلودت خودکار شروع بشه.',
@@ -144,6 +145,7 @@ STRINGS: dict[str, dict[str, str]] = {
         'queue_full': '⏳ The download queue is currently full. Please try again in a minute or two.',
         'queue_duplicate': '⏳ This same link and quality is already being prepared; it will be sent to you automatically as soon as it is ready.',
         'promo_caption': "Downloaded by @RadoSave_bot\nWe're here to make downloading from any platform effortless. Fast downloads, right here.",
+        'auto_delete_notice': "⚠️ Please save this post to your Saved Messages because it will be automatically deleted in 15 minutes.",
         'err_photo_no_audio': "🖼 This post contains only photos and has no audio, so a voice message or MP3 can't be made. Please choose 🎬 Video to receive the photos.",
         'err_unavailable': "❌ Instagram does not show this post to visitors who aren't logged in (it was removed, is private, or is restricted).",
         'force_join_prompt': '📢 To receive your file, please join our channel {channel} first.\n\nAfter joining, tap «✅ Check Membership» and your download will start automatically.',
@@ -243,3 +245,28 @@ def busy_message(lang: str, url: str = "") -> str:
         return t(lang, "err_download_busy")
     name = _BUSY_PLATFORM_NAMES[key].get(lang) or _BUSY_PLATFORM_NAMES[key]["en"]
     return t(lang, "err_youtube_busy", platform=name)
+
+
+# ---------- کپشن فایل‌های تحویلی به کاربر: کپشن تبلیغاتی + یادآوری حذف خودکار ۱۵ دقیقه‌ای ----------
+TELEGRAM_CAPTION_LIMIT = 1024  # سقف طول کپشن رسانه در تلگرام
+
+
+def archive_caption(lang: str) -> str:
+    """کپشن تمیز کانال آرشیو خصوصی (بدون یادآوری حذف خودکار)."""
+    return t(lang, "promo_caption")
+
+
+def user_delivery_caption(lang: str) -> str:
+    """کپشن فایل‌هایی که به چت کاربر فرستاده می‌شوند: کپشن تبلیغاتی + یادآوری ذخیره در Saved Messages.
+
+    همیشه زیر سقف ۱۰۲۴ کاراکتری کپشن تلگرام می‌ماند (در صورت نیاز فقط بخش تبلیغاتی کوتاه می‌شود).
+    """
+    base = t(lang, "promo_caption")
+    notice = t(lang, "auto_delete_notice")
+    combined = f"{base}\n\n{notice}"
+    if len(combined) <= TELEGRAM_CAPTION_LIMIT:
+        return combined
+    room = TELEGRAM_CAPTION_LIMIT - len(notice) - 2
+    if room <= 0:
+        return notice[:TELEGRAM_CAPTION_LIMIT]
+    return f"{base[:room].rstrip()}\n\n{notice}"

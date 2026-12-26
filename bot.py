@@ -24,6 +24,7 @@ from app.handlers import (
     help_command,
     lang_command,
     precache_command,
+    restore_pending_auto_deletes,
     setcookies_command,
     start_command,
 )
@@ -241,6 +242,10 @@ async def run_webhook(base_url: str) -> None:
         # initialize() خودش post_init را صدا می‌زند؛ در این پروژه post_init تعریف نشده است.
         await application.start()
         started = True
+        try:
+            restore_pending_auto_deletes(application.bot)
+        except Exception as exc:
+            logger.warning("Auto-delete restore failed: %s", type(exc).__name__)
 
         webhook_url = f"{base_url}/webhook"
         await application.bot.set_webhook(
@@ -284,6 +289,13 @@ def main() -> None:
     start_health_server_if_needed()
     app = build_application()
     logger.info("Bot started and polling...")
+    async def _post_init(application):
+        try:
+            restore_pending_auto_deletes(application.bot)
+        except Exception as exc:
+            logger.warning("Auto-delete restore failed: %s", type(exc).__name__)
+
+    app.post_init = _post_init
     app.run_polling(drop_pending_updates=True)
 
 
