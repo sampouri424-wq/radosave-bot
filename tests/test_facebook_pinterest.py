@@ -160,8 +160,25 @@ class MenuTests(unittest.TestCase):
         pair = [b.callback_data for b in platform_rows[3]]
         self.assertEqual(pair, ["plat:spotify", "plat:facebook"])
         self.assertEqual([b.callback_data for b in platform_rows[4]], ["plat:pinterest"])
-        tail = [r[0].callback_data for r in rows[len(platform_rows):]]
-        self.assertEqual(tail, ["support:open", "menu:lang", "menu:lang"])
+        tail = [[b.callback_data for b in r] for r in rows[len(platform_rows):]]
+        self.assertEqual(tail, [["support:open", "menu:lang"], ["menu:lang"]])
+
+    def test_support_and_language_share_one_row(self):
+        for lang, support, change, back in (
+            ("fa", "پشتیبانی", "تغییر زبان", "بازگشت"),
+            ("en", "Support", "Change Language", "Back"),
+        ):
+            rows = platform_keyboard(lang).inline_keyboard
+            shared = [r for r in rows if any(b.callback_data == "support:open" for b in r)]
+            self.assertEqual(len(shared), 1, lang)
+            self.assertEqual([b.callback_data for b in shared[0]], ["support:open", "menu:lang"], lang)
+            self.assertIn(support, shared[0][0].text, lang)
+            self.assertEqual(shared[0][1].text, change, lang)
+            # Change Language appears once, next to Support, not on its own row
+            self.assertEqual(sum(b.text == change for r in rows for b in r), 1, lang)
+            self.assertEqual(len(rows[-1]), 1, lang)
+            self.assertEqual(rows[-1][0].callback_data, "menu:lang", lang)
+            self.assertEqual(rows[-1][0].text, back, lang)
 
     def test_prompts_exist(self):
         for lang in ("fa", "en"):

@@ -90,7 +90,7 @@ def language_keyboard(back_lang: Optional[str] = None) -> InlineKeyboardMarkup:
 
 
 def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
-    """منوی انتخاب پلتفرم: ۹ پلتفرم (دو دکمه در هر ردیف) + تغییر زبان + بازگشت به انتخاب زبان."""
+    """منوی انتخاب پلتفرم: ۹ پلتفرم (دو دکمه در هر ردیف) + پشتیبانی و تغییر زبان (کنار هم) + بازگشت به انتخاب زبان."""
     rows = []
     for i in range(0, len(PLATFORM_ORDER), 2):
         rows.append(
@@ -99,8 +99,10 @@ def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
                 for p in PLATFORM_ORDER[i:i + 2]
             ]
         )
-    rows.append([InlineKeyboardButton(t(lang, "btn_support"), callback_data="support:open")])
-    rows.append([_ui_button(lang, "btn_change_lang", "lang", callback_data="menu:lang")])
+    rows.append([
+        InlineKeyboardButton(t(lang, "btn_support"), callback_data="support:open"),
+        _ui_button(lang, "btn_change_lang", "lang", callback_data="menu:lang"),
+    ])
     rows.append([_back_button(lang, "menu:lang")])
     return InlineKeyboardMarkup(rows)
 
