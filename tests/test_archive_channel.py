@@ -43,11 +43,13 @@ class FakeBot:
         self.audios = []
         self.sent = []
         self.fail_copy_from = set()
+        self.fail_copy_to = set()
+        self.photos = []
         self.admin_of = set()
         self.deleted = []
 
     async def copy_message(self, chat_id, from_chat_id, message_id, caption=None, **kw):
-        if from_chat_id in self.fail_copy_from:
+        if from_chat_id in self.fail_copy_from or chat_id in self.fail_copy_to:
             raise BadRequest("Message to copy not found")
         self.copies.append(dict(chat_id=chat_id, from_chat_id=from_chat_id, message_id=message_id, caption=caption))
         return SimpleNamespace(message_id=5000 + len(self.copies))
@@ -67,6 +69,14 @@ class FakeBot:
     async def send_audio(self, chat_id, audio, caption=None, **kw):
         self.audios.append((chat_id, caption))
         return SimpleNamespace(audio=SimpleNamespace(file_id="AUD_SMALL"), message_id=12)
+
+    async def send_voice(self, chat_id, voice, caption=None, **kw):
+        self.audios.append((chat_id, caption))
+        return SimpleNamespace(voice=SimpleNamespace(file_id="VOICE_SMALL"), message_id=14)
+
+    async def send_photo(self, chat_id, photo, caption=None, **kw):
+        self.photos.append((chat_id, caption))
+        return SimpleNamespace(photo=[SimpleNamespace(file_id="PHOTO_SMALL")], message_id=15)
 
     async def send_document(self, chat_id, document, caption=None, **kw):
         return SimpleNamespace(document=SimpleNamespace(file_id="DOC_SMALL"), message_id=13)
@@ -219,13 +229,122 @@ URL5 = "https://youtu.be/arch0000005"
 key5 = handlers._cache_key(URL5, "video", "720")
 mt_sends.clear(); bot.copies.clear(); bot.videos.clear()
 run(6006, URL5)
-check("<=49MB: sent with Bot API, no MTProto, no archive",
-      len(bot.videos) == 1 and bot.videos[0][0] == 6006 and not mt_sends and not bot.copies)
+check("<=49MB: sent with Bot API to user, no MTProto",
+      len(bot.videos) == 1 and bot.videos[0][0] == 6006 and not mt_sends)
+check("<=49MB: newly downloaded file mirrored to archive via copy_message (no re-upload)",
+      len(bot.copies) == 1 and bot.copies[0]["chat_id"] == ARCHIVE and bot.copies[0]["from_chat_id"] == 6006
+      and bot.copies[0]["message_id"] == 11)
+check("<=49MB: archive mirror keeps standard caption (no caption override, anonymous)",
+      bot.copies and bot.copies[0]["caption"] is None)
+check("<=49MB: no forward API used for archive mirror", not bot.forwards)
 check("<=49MB: file_id cached", handlers.file_id_cache_get(key5) == [("video", "VID_SMALL")])
 n_dl = len(downloads)
 run(7007, URL5)
 check("<=49MB repeat: served by file_id without download", len(downloads) == n_dl and len(bot.videos) == 2 and bot.videos[-1][0] == 7007)
+check("<=49MB repeat (cache hit): NOT mirrored to archive again (no duplicates)", len(bot.copies) == 1)
+
+# audio / voice / Spotify small files
+def fake_download_audio(url, output_dir, as_voice, user_id=None):
+    downloads.append((url, "voice" if as_voice else "audio"))
+    p = Path(output_dir) / ("a.ogg" if as_voice else "a.mp3")
+    with p.open("wb") as fh:
+        fh.truncate(3 * MB)
+    return p, "t"
+
+
+handlers.download_audio = fake_download_audio
+
+
+def run_audio(chat_id, url, media_type):
+    q = FakeQuery(chat_id)
+    asyncio.run(handlers._process_download(q, ctx, url, media_type, "audio", "fa"))
+    return q
+
+
+for label, aurl, mtype in [
+    ("audio", "https://soundcloud.com/artist/track-archive", "audio"),
+    ("voice", "https://soundcloud.com/artist/voice-archive", "voice"),
+    ("Spotify", "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", "audio"),
+]:
+    bot.copies.clear(); bot.audios.clear()
+    run_audio(8100, aurl, mtype)
+    akey = handlers._cache_key(aurl, mtype, "audio")
+    check(f"<=49MB {label}: delivered to user via Bot API", len(bot.audios) == 1 and bot.audios[0][0] == 8100)
+    check(f"<=49MB {label}: mirrored to archive channel via copy_message",
+          len(bot.copies) == 1 and bot.copies[0]["chat_id"] == ARCHIVE and bot.copies[0]["from_chat_id"] == 8100)
+    check(f"<=49MB {label}: file_id cache stored", bool(handlers.file_id_cache_get(akey)))
+    run_audio(8200, aurl, mtype)
+    check(f"<=49MB {label} repeat: served from file_id cache, archive not duplicated",
+          len(bot.audios) == 2 and len(bot.copies) == 1)
+
+# photo post
+photo_dir_marker = {}
+
+
+def fake_download_photo(url, output_dir, quality, user_id=None):
+    downloads.append((url, quality))
+    p = Path(output_dir) / "p.jpg"
+    p.write_bytes(b"\xff\xd8" + b"0" * 1000)
+    return downloader.DownloadResult([downloader.MediaItem(p, "photo")], "t")
+
+
+_saved_dl = handlers.download_video
+handlers.download_video = fake_download_photo
+bot.copies.clear(); bot.photos.clear()
+PURL = "https://www.instagram.com/p/ARCHIVEPHOTO/"
+run(8300, PURL, "best")
+check("<=49MB photo: delivered to user", len(bot.photos) == 1 and bot.photos[0][0] == 8300)
+check("<=49MB photo: mirrored to archive channel",
+      len(bot.copies) == 1 and bot.copies[0]["chat_id"] == ARCHIVE and bot.copies[0]["from_chat_id"] == 8300
+      and bot.copies[0]["message_id"] == 15)
+handlers.download_video = _saved_dl
+
+# archive mirror failure must not break user delivery or file_id cache
+bot.fail_copy_to.add(ARCHIVE)
+state["size"] = 10 * MB
+URL6 = "https://youtu.be/arch0000006"
+key6 = handlers._cache_key(URL6, "video", "720")
+bot.videos.clear(); bot.copies.clear()
+q = run(8400, URL6)
+check("mirror failure: user still received the small file", len(bot.videos) == 1 and bot.videos[0][0] == 8400)
+check("mirror failure: file_id cache still stored", handlers.file_id_cache_get(key6) == [("video", "VID_SMALL")])
+n_dl = len(downloads)
+run(8500, URL6)
+check("mirror failure: repeat still served from file_id cache", len(downloads) == n_dl and len(bot.videos) == 2)
+bot.fail_copy_to.clear()
+
+# no archive configured: small files are not mirrored anywhere
+reset_archive(None)
+bot.copies.clear(); bot.videos.clear()
+run(8600, "https://youtu.be/arch0000007")
+check("no archive: small file delivered, nothing copied", len(bot.videos) == 1 and not bot.copies)
+reset_archive(ARCHIVE)
+
+# /precache of a small file mirrors to archive too
+pc_args = ["https://youtu.be/arch0000008", "720"]
+pc_msg = FakeMsg(ADMIN_CHAT_ID)
+pc_msg.replies = []
+
+
+async def _reply(text, **kw):
+    pc_msg.replies.append(text)
+    return pc_msg
+
+
+pc_msg.reply_text = _reply
+pc_upd = SimpleNamespace(effective_message=pc_msg, effective_user=SimpleNamespace(id=ADMIN_CHAT_ID),
+                         effective_chat=SimpleNamespace(id=ADMIN_CHAT_ID))
+bot.copies.clear()
+asyncio.run(handlers.precache_command(pc_upd, SimpleNamespace(bot=bot, args=pc_args)))
+check("/precache <=49MB: mirrored to archive channel",
+      any(c["chat_id"] == ARCHIVE and c["from_chat_id"] == ADMIN_CHAT_ID for c in bot.copies))
 state["size"] = 60 * MB
+
+# large-file archive upload stays anonymous (standard promo caption only)
+mt_sends.clear()
+run(8700, "https://youtu.be/arch0000009")
+check(">49MB: archive upload caption is the standard promo caption (anonymous)",
+      mt_sends and mt_sends[0]["chat_id"] == ARCHIVE and mt_sends[0]["caption"] == PROMO)
 
 # ===================== /setarchive channel post =====================
 reset_archive(None)

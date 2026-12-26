@@ -416,6 +416,42 @@ async def _archive_large_and_deliver(
     return True
 
 
+async def mirror_small_files_to_archive(context, user_chat_id: int, message_ids: list) -> int:
+    """کپی فایل‌های تازه‌ارسال‌شده (<= ۴۹ مگابایت) از چت کاربر به کانال آرشیو با copyMessage.
+
+    بدون آپلود دوباره انجام می‌شود و رسانه و کپشن حفظ می‌شود. فقط بعد از ارسال یک دانلود تازه صدا زده
+    می‌شود (نه روی پاسخ از کش)، تا کانال آرشیو با نسخه‌های تکراری پر نشود. هر خطای آرشیو فقط لاگ می‌شود
+    و هرگز تحویل فایل به کاربر را خراب نمی‌کند. تعداد پیام‌های کپی‌شده را برمی‌گرداند.
+    """
+    archive_id = get_archive_channel_id()
+    if archive_id is None or not message_ids or int(user_chat_id) == int(archive_id):
+        return 0
+    copied = 0
+    for mid in message_ids:
+        if not isinstance(mid, int):
+            continue
+        try:
+            await context.bot.copy_message(
+                chat_id=archive_id,
+                from_chat_id=user_chat_id,
+                message_id=mid,
+            )
+            copied += 1
+        except Exception as exc:
+            logger.warning(
+                "Archive mirror failed for message %s from chat %s (%s: %s); user delivery unaffected.",
+                mid, user_chat_id, type(exc).__name__, str(exc)[:150],
+            )
+    if copied:
+        logger.info("Mirrored %d newly downloaded file(s) to archive channel %s.", copied, archive_id)
+    return copied
+
+
+def _msg_id(msg) -> Optional[int]:
+    mid = getattr(msg, "message_id", None)
+    return mid if isinstance(mid, int) else None
+
+
 _TG_RETRY_DELAYS = (0.5, 1.5)  # دو تلاش مجدد بعد از خطای شبکه‌ی گذرا
 
 
@@ -922,8 +958,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024  # سقف ارسال عکس در Bot API
 
 
-async def _send_photo_items(context, chat_id: int, items: list, caption: str) -> list:
-    """ارسال یک عکس یا آلبوم (عکس/ویدیو). کپشن تبلیغاتی فقط روی اولین مورد."""
+async def _send_photo_items(context, chat_id: int, items: list, caption: str, sent_ids: Optional[list] = None) -> list:
+    """ارسال یک عکس یا آلبوم (عکس/ویدیو). کپشن تبلیغاتی فقط روی اولین مورد.
+
+    اگر sent_ids داده شود، message_id پیام‌های ارسال‌شده (برای کپی به کانال آرشیو) به آن اضافه می‌شود.
+    """
+    def _note(m) -> None:
+        if sent_ids is not None and _msg_id(m) is not None:
+            sent_ids.append(_msg_id(m))
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
     refs: list = []
 
@@ -934,6 +976,7 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str) ->
                 sent = await context.bot.send_document(chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180)
             else:
                 sent = await context.bot.send_photo(chat_id=chat_id, photo=f, caption=caption, read_timeout=180, write_timeout=180)
+        _note(sent)
         ref = _sent_file_ref(sent)
         return [ref] if ref else []
 
@@ -961,12 +1004,16 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str) ->
                     only = group[0]
                     if isinstance(only, InputMediaVideo):
                         sent = await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, supports_streaming=True, read_timeout=180, write_timeout=180)
+                        _note(sent)
                         refs.append(_sent_file_ref(sent))
                     else:
                         sent = await context.bot.send_photo(chat_id=chat_id, photo=only.media, caption=only.caption, read_timeout=180, write_timeout=180)
+                        _note(sent)
                         refs.append(_sent_file_ref(sent))
                 else:
                     sent_group = await context.bot.send_media_group(chat_id=chat_id, media=group, read_timeout=180, write_timeout=180, connect_timeout=60)
+                    for m in (sent_group or []):
+                        _note(m)
                     refs.extend(_sent_file_ref(m) for m in (sent_group or []))
             for idx, m in enumerate(media):
                 if m is None:
@@ -976,6 +1023,7 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str) ->
                             caption=caption if (start == 0 and idx == 0 and not group) else None,
                             read_timeout=180, write_timeout=180,
                         )
+                        _note(sent)
                         refs.append(_sent_file_ref(sent))
         finally:
             for fh in handles:
@@ -1137,9 +1185,11 @@ async def _process_download(
                 # پست عکس / آلبوم (اینستاگرام یا اسلایدشوی تیک‌تاک)
                 if len(items) > 1 or items[0].kind == "photo":
                     await safe_edit_message_text(query, t(lang, "uploading"))
-                    refs = await _send_photo_items(context, chat_id, items, caption)
+                    photo_msg_ids: list = []
+                    refs = await _send_photo_items(context, chat_id, items, caption, sent_ids=photo_msg_ids)
                     if refs and len(refs) == len(items):
                         file_id_cache_put(cache_key, refs)
+                    await mirror_small_files_to_archive(context, chat_id, photo_msg_ids)
                     queue_ok = True
                     await query.message.delete()
                     return
@@ -1302,6 +1352,8 @@ async def _process_download(
             if ref:
                 file_id_cache_put(cache_key, [ref])
                 logger.info("Stored Telegram file_id in cache: %s (%s/%s, %s)", url, media_type, quality, ref[0])
+            # فایل تازه دانلودشده (<= ۴۹ مگابایت): نسخه در کانال آرشیو هم ذخیره می‌شود (کش file_id دست‌نخورده می‌ماند)
+            await mirror_small_files_to_archive(context, chat_id, [_msg_id(locals().get("sent_msg"))])
 
             queue_ok = True
             await query.message.delete()
@@ -1354,7 +1406,7 @@ def _is_admin(update: Update) -> bool:
     return ADMIN_CHAT_ID in ids
 
 
-async def _precache_send(context, chat_id: int, file_path: Path, media_type: str, caption: str) -> Optional[list]:
+async def _precache_send(context, chat_id: int, file_path: Path, media_type: str, caption: str, sent_ids: Optional[list] = None) -> Optional[list]:
     """ارسال فایل دانلودشده به چت ادمین (Bot API تا ۴۹ مگابایت، MTProto برای بزرگ‌تر) و برگرداندن مرجع کش."""
     file_size = file_path.stat().st_size
     if file_size > BOT_API_MAX_BYTES:
@@ -1427,6 +1479,8 @@ async def _precache_send(context, chat_id: int, file_path: Path, media_type: str
             msg = await context.bot.send_document(
                 chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180,
             )
+    if sent_ids is not None and _msg_id(msg) is not None:
+        sent_ids.append(_msg_id(msg))
     ref = _sent_file_ref(msg)
     return [ref] if ref else []
 
@@ -1506,22 +1560,26 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             except TelegramError:
                 pass
             return
+        precache_msg_ids: list = []
         async with download_semaphore:
             if media_type == "video":
                 result = await asyncio.to_thread(download_video, url, tmp_dir, quality, ADMIN_CHAT_ID)
                 items = result.items
                 if len(items) > 1 or items[0].kind == "photo":
-                    refs = await _send_photo_items(context, chat_id, items, t("fa", "promo_caption"))
+                    refs = await _send_photo_items(context, chat_id, items, t("fa", "promo_caption"), sent_ids=precache_msg_ids)
                 else:
-                    refs = await _precache_send(context, chat_id, items[0].path, media_type, t("fa", "promo_caption"))
+                    refs = await _precache_send(context, chat_id, items[0].path, media_type, t("fa", "promo_caption"), sent_ids=precache_msg_ids)
             else:
                 file_path, _title = await asyncio.to_thread(download_audio, url, tmp_dir, False, ADMIN_CHAT_ID)
-                refs = await _precache_send(context, chat_id, file_path, media_type, t("fa", "promo_caption"))
+                refs = await _precache_send(context, chat_id, file_path, media_type, t("fa", "promo_caption"), sent_ids=precache_msg_ids)
 
         if refs is None:
             text = "⚠️ فایل بزرگ‌تر از سقف ارسال است و پیش‌ذخیره نشد."
         elif refs and (media_type != "video" or len(refs) >= 1):
             file_id_cache_put(cache_key, refs)
+            # فایل‌های کوچک پیش‌ذخیره‌شده هم در کانال آرشیو نگه داشته می‌شوند (فایل بزرگ قبلاً مستقیم در آرشیو رفته)
+            if not (refs[0] and refs[0][0] == "copy"):
+                await mirror_small_files_to_archive(context, chat_id, precache_msg_ids)
             logger.info("Precached by admin: %s (%s/%s, %s)", url, media_type, quality, refs[0][0])
             queue_ok = True
             text = (
