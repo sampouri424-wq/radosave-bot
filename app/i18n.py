@@ -63,6 +63,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_download_failed": "❌ متأسفانه دانلود این لینک ناموفق بود. مطمئن شو لینک درسته و پست عمومیه.",
         "err_timeout": "❌ پردازش یا فشرده‌سازی فایل بیش از حد طول کشید و متوقف شد.",
         "err_unexpected": "❌ خطای غیرمنتظره‌ای رخ داد. لطفاً دوباره امتحان کن.",
+        "promo_caption": "دانلود شده توسط @RadoSave_bot\nما اینجاییم تا دانلودتو از هر پلتفرمی راحت کنیم. هرچی بخوای سریع دانلود کن، همین‌جا.",
+        "err_photo_no_audio": "🖼 این پست فقط عکس است و صدایی ندارد، بنابراین ویس یا MP3 برایش ساخته نمی‌شود. لطفاً گزینه‌ی 🎬 ویدیو را بزن تا عکس‌ها برایت فرستاده شوند.",
+        "err_unavailable": "❌ این پست در اینستاگرام برای بازدید بدون ورود به حساب نمایش داده نمی‌شود (حذف شده، خصوصی یا محدود است).",
         "force_join_prompt": (
             "📢 برای استفاده از ربات، اول باید عضو کانال {channel} بشی.\n\n"
             "بعد از عضویت، دکمه «✅ عضو شدم» رو بزن."
@@ -147,6 +150,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_download_failed": "❌ Failed to download this link. Make sure the URL is valid and public.",
         "err_timeout": "❌ Processing or compression took too long and timed out.",
         "err_unexpected": "❌ An unexpected error occurred. Please try again.",
+        "promo_caption": "Downloaded by @RadoSave_bot\nWe're here to make downloading from any platform effortless. Fast downloads, right here.",
+        "err_photo_no_audio": "🖼 This post contains only photos and has no audio, so a voice message or MP3 can't be made. Please choose 🎬 Video to receive the photos.",
+        "err_unavailable": "❌ Instagram does not show this post to visitors who aren't logged in (it was removed, is private, or is restricted).",
         "force_join_prompt": (
             "📢 To use this bot, you first need to join our channel {channel}.\n\n"
             "After joining, tap the '✅ I Joined' button."

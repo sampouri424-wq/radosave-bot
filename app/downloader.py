@@ -3,8 +3,11 @@ import json
 import logging
 import re
 import subprocess
+import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Optional
 
 import yt_dlp
@@ -109,12 +112,56 @@ def _find_downloaded_file(info: dict, ydl: yt_dlp.YoutubeDL, output_dir: Path, p
 
 
 # ---------------------------------------------------------------------------
+# Media results
+# ---------------------------------------------------------------------------
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+@dataclass
+class MediaItem:
+    path: Path
+    kind: str  # "video" | "photo"
+
+
+@dataclass
+class DownloadResult:
+    """نتیجه‌ی دانلود: یک یا چند فایل (ویدیو/عکس) به همراه عنوان."""
+    items: list
+    title: str = ""
+
+    @property
+    def path(self) -> Path:
+        return self.items[0].path
+
+    @property
+    def photos_only(self) -> bool:
+        return bool(self.items) and all(i.kind == "photo" for i in self.items)
+
+
+class PhotoOnlyError(RuntimeError):
+    """کاربر ویس/MP3 خواسته ولی پست فقط عکس است و صدایی ندارد."""
+
+
+class PostUnavailableError(RuntimeError):
+    """پست توسط خود اینستاگرام برای بازدید بدون ورود نمایش داده نمی‌شود (حذف/محدود)."""
+
+
+def _kind_for_path(path: Path) -> str:
+    return "photo" if path.suffix.lower() in IMAGE_EXTS else "video"
+
+
+def _single(path: Path, title: str) -> DownloadResult:
+    return DownloadResult([MediaItem(path, _kind_for_path(path))], title)
+
+
+# ---------------------------------------------------------------------------
 # Instagram cookie-free fallback
 # ---------------------------------------------------------------------------
 # روی آی‌پی سرورهای ابری (مثل Render) yt-dlp برای اینستاگرام اغلب خطای
 # «redirected to the login page / rate-limit» می‌گیرد. صفحه‌ی عمومی embed
 # اینستاگرام (وقتی با User-Agent خزنده‌ی پیش‌نمایش لینک درخواست شود) برای
-# پست‌ها/ریلزهای عمومی، آدرس مستقیم ویدیو (video_url) را داخل HTML دارد.
+# پست‌ها/ریلزهای عمومی، داده‌ی پست (contextJSON) شامل video_url و برای عکس‌ها
+# و آلبوم‌ها (carousel) آدرس display_url هر اسلاید را داخل HTML دارد.
 # اگر آن هم نشد، آینه‌ی عمومی kkinstagram.com امتحان می‌شود.
 
 _IG_URL_RE = re.compile(
@@ -129,6 +176,7 @@ _MEDIA_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 )
+_CONTEXT_JSON_RE = re.compile(r'"contextJSON"\s*:\s*("(?:[^"\\]|\\.)*")')
 
 
 def is_instagram_url(url: str) -> bool:
@@ -138,6 +186,10 @@ def is_instagram_url(url: str) -> bool:
 def instagram_shortcode(url: str) -> Optional[str]:
     m = _IG_URL_RE.search(url or "")
     return m.group(1) if m else None
+
+
+def is_tiktok_url(url: str) -> bool:
+    return bool(re.search(r"(?:^|//|\.)tiktok\.com/", url or "", re.IGNORECASE))
 
 
 def _http_opener() -> urllib.request.OpenerDirector:
@@ -179,19 +231,47 @@ def _find_embedded_field(page: str, key: str) -> Optional[str]:
     return value if value.startswith("http") else None
 
 
-def _looks_like_video(head: bytes, content_type: str) -> bool:
+def _sniff_kind(head: bytes, content_type: str) -> Optional[tuple[str, str]]:
+    """نوع مدیا را از بایت‌های ابتدایی/Content-Type تشخیص می‌دهد: (kind, ext) یا None."""
     if len(head) >= 12 and head[4:8] == b"ftyp":
-        return True
+        return "video", ".mp4"
     if head.startswith(b"\x1a\x45\xdf\xa3"):  # webm/mkv
-        return True
-    return content_type.startswith("video/")
+        return "video", ".webm"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "photo", ".jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "photo", ".png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "photo", ".webp"
+    if content_type.startswith("video/"):
+        return "video", ".mp4"
+    if content_type.startswith("image/jpeg"):
+        return "photo", ".jpg"
+    if content_type.startswith("image/png"):
+        return "photo", ".png"
+    if content_type.startswith("image/webp"):
+        return "photo", ".webp"
+    return None
 
 
-def _download_media_to(url: str, dest: Path, user_agent: str = _MEDIA_USER_AGENT, timeout: int = 60) -> bool:
-    """دانلود یک آدرس مستقیم مدیا؛ فقط اگر واقعاً ویدیو باشد True برمی‌گرداند."""
-    req = urllib.request.Request(url, headers={"User-Agent": user_agent, "Referer": "https://www.instagram.com/"})
-    tmp = dest.with_suffix(dest.suffix + ".part")
+def _looks_like_video(head: bytes, content_type: str) -> bool:
+    kind = _sniff_kind(head, content_type)
+    return bool(kind and kind[0] == "video")
+
+
+def _download_media_to(
+    url: str,
+    dest: Path,
+    user_agent: str = _MEDIA_USER_AGENT,
+    timeout: int = 60,
+    allow_photo: bool = False,
+    referer: str = "https://www.instagram.com/",
+) -> Optional[Path]:
+    """دانلود یک آدرس مستقیم مدیا. مسیر فایل ذخیره‌شده (با پسوند درست) یا None."""
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent, "Referer": referer})
+    tmp = dest.with_name(dest.name + ".part")
     total = 0
+    detected: Optional[tuple[str, str]] = None
     try:
         with _http_opener().open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -203,67 +283,270 @@ def _download_media_to(url: str, dest: Path, user_agent: str = _MEDIA_USER_AGENT
                         break
                     if first:
                         first = False
-                        if not _looks_like_video(chunk, ctype):
-                            logger.info("Instagram fallback: URL is not a video (content-type %s).", ctype)
-                            return False
+                        detected = _sniff_kind(chunk, ctype)
+                        if not detected or (detected[0] == "photo" and not allow_photo):
+                            logger.info("Fallback: URL is not an accepted media type (content-type %s).", ctype)
+                            return None
                     total += len(chunk)
                     if total > MAX_SOURCE_BYTES:
-                        logger.info("Instagram fallback: media exceeds MAX_SOURCE_BYTES.")
-                        return False
+                        logger.info("Fallback: media exceeds MAX_SOURCE_BYTES.")
+                        return None
                     fh.write(chunk)
-        if total <= 0:
-            return False
-        tmp.replace(dest)
-        return True
+        if total <= 0 or not detected:
+            return None
+        final = dest.with_suffix(detected[1])
+        tmp.replace(final)
+        return final
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
 
 
-def _fallback_via_embed(shortcode: str, dest: Path) -> Optional[str]:
-    for ua in _EMBED_USER_AGENTS:
-        try:
-            _, body, _ = _http_get(f"https://www.instagram.com/p/{shortcode}/embed/captioned/", ua)
-        except Exception as exc:
-            logger.info("Instagram embed fetch failed (%s): %s", ua[:20], type(exc).__name__)
+def _best_image_url(node: dict) -> Optional[str]:
+    """بزرگ‌ترین نسخه‌ی غیرمربعی عکس (display_resources) یا display_url."""
+    best = None
+    best_area = -1
+    for res in node.get("display_resources") or []:
+        src = res.get("src")
+        w = int(res.get("config_width") or 0)
+        h = int(res.get("config_height") or 0)
+        if not src or not str(src).startswith("http"):
             continue
-        page = body.decode("utf-8", "replace")
-        video_url = _find_embedded_field(page, "video_url")
-        if not video_url:
-            logger.info("Instagram embed page (%s) has no video_url for %s.", ua[:20], shortcode)
-            continue
-        try:
-            if _download_media_to(video_url, dest):
-                return "embed"
-        except Exception as exc:
-            logger.info("Instagram embed video download failed: %s", type(exc).__name__)
+        if w == h and w <= 1080:
+            # نسخه‌های مربعی برش‌خورده‌اند؛ فقط اگر چیز دیگری نبود
+            area = w * h // 4
+        else:
+            area = w * h
+        if area > best_area:
+            best_area = area
+            best = src
+    return best or node.get("display_url")
+
+
+def _node_media(node: dict) -> Optional[tuple[str, str]]:
+    if node.get("is_video") and node.get("video_url"):
+        return "video", node["video_url"]
+    if node.get("video_url") and not node.get("display_url"):
+        return "video", node["video_url"]
+    img = _best_image_url(node)
+    if img:
+        return "photo", img
+    if node.get("video_url"):
+        return "video", node["video_url"]
     return None
 
 
-def _fallback_via_kkinstagram(shortcode: str, dest: Path) -> Optional[str]:
+def _parse_embed_media(page: str) -> tuple[list, bool]:
+    """از صفحه‌ی embed لیست (kind, url) اسلایدها را استخراج می‌کند. خروجی دوم: پست حذف/غیرقابل نمایش است."""
+    unavailable = "EmbedBrokenMedia" in page
+    media: list = []
+    m = _CONTEXT_JSON_RE.search(page)
+    if m:
+        try:
+            ctx = json.loads(json.loads(m.group(1)))
+            sm = ((ctx.get("gql_data") or {}).get("shortcode_media")) or {}
+            edges = ((sm.get("edge_sidecar_to_children") or {}).get("edges")) or []
+            if edges:
+                for edge in edges:
+                    item = _node_media(edge.get("node") or {})
+                    if item:
+                        media.append(item)
+            elif sm:
+                item = _node_media(sm)
+                if item:
+                    media.append(item)
+        except Exception as exc:
+            logger.info("Instagram embed contextJSON parse failed: %s", type(exc).__name__)
+    if not media:
+        video_url = _find_embedded_field(page, "video_url")
+        if video_url:
+            media.append(("video", video_url))
+        else:
+            img = _find_embedded_field(page, "display_url")
+            if img:
+                media.append(("photo", img))
+    return media, unavailable
+
+
+def _fallback_via_embed(shortcode: str, output_dir: Path) -> tuple[Optional[list], bool]:
+    unavailable = False
+    for path in ("captioned/", ""):
+        for ua in _EMBED_USER_AGENTS:
+            try:
+                _, body, _ = _http_get(f"https://www.instagram.com/p/{shortcode}/embed/{path}", ua)
+            except Exception as exc:
+                logger.info("Instagram embed fetch failed (%s): %s", ua[:20], type(exc).__name__)
+                continue
+            page = body.decode("utf-8", "replace")
+            media, broken = _parse_embed_media(page)
+            unavailable = unavailable or broken
+            if not media:
+                logger.info("Instagram embed page (%s) has no media for %s%s.", ua[:20], shortcode, " (broken/removed)" if broken else "")
+                if broken:
+                    return None, True
+                continue
+            items = []
+            for idx, (kind, media_url) in enumerate(media):
+                dest = output_dir / f"{shortcode}_{idx + 1}.bin"
+                try:
+                    saved = _download_media_to(media_url, dest, allow_photo=True)
+                except Exception as exc:
+                    logger.info("Instagram embed media download failed: %s", type(exc).__name__)
+                    saved = None
+                if saved:
+                    items.append(MediaItem(saved, _kind_for_path(saved)))
+            if items and len(items) == len(media):
+                return items, unavailable
+            if items:
+                logger.info("Instagram embed: only %d/%d slides downloaded for %s.", len(items), len(media), shortcode)
+                return items, unavailable
+    return None, unavailable
+
+
+def _fallback_via_kkinstagram(shortcode: str, output_dir: Path) -> Optional[list]:
+    dest = output_dir / f"{shortcode}_kk.bin"
     try:
-        if _download_media_to(
-            f"https://kkinstagram.com/reel/{shortcode}/", dest, user_agent="TelegramBot (like TwitterBot)", timeout=45
-        ):
-            return "kkinstagram"
+        saved = _download_media_to(
+            f"https://kkinstagram.com/p/{shortcode}/", dest,
+            user_agent="TelegramBot (like TwitterBot)", timeout=45, allow_photo=True,
+        )
+        if saved:
+            return [MediaItem(saved, _kind_for_path(saved))]
     except Exception as exc:
         logger.info("kkinstagram fallback failed for %s: %s", shortcode, type(exc).__name__)
     return None
 
 
-def instagram_cookie_free_fallback(url: str, output_dir: Path) -> Optional[tuple[Path, str]]:
-    """تلاش برای گرفتن ویدیوی عمومی اینستاگرام بدون کوکی. در صورت شکست None."""
+def instagram_cookie_free_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
+    """گرفتن ویدیو/عکس/آلبوم عمومی اینستاگرام بدون کوکی. در صورت شکست None (یا PostUnavailableError)."""
     shortcode = instagram_shortcode(url)
     if not shortcode:
         return None
     output_dir.mkdir(parents=True, exist_ok=True)
-    dest = output_dir / f"{shortcode}.mp4"
-    for method in (_fallback_via_embed, _fallback_via_kkinstagram):
-        source = method(shortcode, dest)
-        if source and dest.is_file() and dest.stat().st_size > 0:
-            logger.info("Instagram cookie-free fallback succeeded via %s for %s (%d bytes).", source, shortcode, dest.stat().st_size)
-            return dest, f"Instagram {shortcode}"
+    unavailable = False
+    # دو دور تلاش: دور دوم بعد از کمی تأخیر (خطاهای گذرای اینستاگرام)
+    for attempt in range(2):
+        if attempt:
+            time.sleep(2)
+        items, broken = _fallback_via_embed(shortcode, output_dir)
+        unavailable = unavailable or broken
+        source = "embed"
+        if not items and not broken:
+            items = _fallback_via_kkinstagram(shortcode, output_dir)
+            source = "kkinstagram"
+        if items:
+            logger.info(
+                "Instagram cookie-free fallback succeeded via %s for %s (%d item(s): %s, %d bytes).",
+                source, shortcode, len(items), ",".join(i.kind for i in items),
+                sum(i.path.stat().st_size for i in items),
+            )
+            return DownloadResult(items, f"Instagram {shortcode}")
+        if broken:
+            break
+    if unavailable:
+        logger.warning("Instagram post %s is not viewable anonymously (embed reports broken/removed).", shortcode)
+        raise PostUnavailableError(shortcode)
     logger.warning("Instagram cookie-free fallback failed for %s.", shortcode)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# TikTok cookie-free fallback (tikwm public API)
+# ---------------------------------------------------------------------------
+def _tikwm_lookup(url: str) -> Optional[dict]:
+    api = "https://www.tikwm.com/api/"
+    data = urllib.parse.urlencode({"url": url, "hd": "1"}).encode()
+    for method in ("POST", "GET"):
+        try:
+            if method == "POST":
+                req = urllib.request.Request(api, data=data, headers={"User-Agent": _MEDIA_USER_AGENT})
+            else:
+                req = urllib.request.Request(api + "?" + data.decode(), headers={"User-Agent": _MEDIA_USER_AGENT})
+            with _http_opener().open(req, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+            if payload.get("code") == 0 and isinstance(payload.get("data"), dict):
+                return payload["data"]
+            logger.info("tikwm %s returned code %s: %s", method, payload.get("code"), str(payload.get("msg"))[:120])
+        except Exception as exc:
+            logger.info("tikwm %s failed: %s", method, type(exc).__name__)
+    return None
+
+
+def _abs_tikwm(u: Optional[str]) -> Optional[str]:
+    if not u:
+        return None
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith("/"):
+        return "https://www.tikwm.com" + u
+    return u
+
+
+def tiktok_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
+    """دانلود تیک‌تاک (ویدیو بدون واترمارک/HD یا اسلاید عکس) از طریق tikwm."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    data = _tikwm_lookup(url)
+    if not data:
+        return None
+    vid = str(data.get("id") or "tiktok")
+    title = (data.get("title") or "").strip()
+    images = data.get("images") or []
+    if images:
+        items = []
+        for idx, img in enumerate(images):
+            img_url = _abs_tikwm(img if isinstance(img, str) else (img or {}).get("url"))
+            if not img_url:
+                continue
+            try:
+                saved = _download_media_to(img_url, output_dir / f"{vid}_{idx + 1}.bin", allow_photo=True, referer="https://www.tiktok.com/")
+            except Exception as exc:
+                logger.info("tikwm image download failed: %s", type(exc).__name__)
+                saved = None
+            if saved:
+                items.append(MediaItem(saved, "photo"))
+        if items:
+            # صدای اسلایدشو را هم برای درخواست ویس/MP3 نگه می‌داریم
+            music = _abs_tikwm(data.get("music") or (data.get("music_info") or {}).get("play"))
+            if music:
+                try:
+                    _download_raw(music, output_dir / f"{vid}_music.mp3", referer="https://www.tiktok.com/")
+                except Exception as exc:
+                    logger.info("tikwm slideshow music download failed: %s", type(exc).__name__)
+            logger.info("TikTok fallback via tikwm succeeded for %s (%d photos).", vid, len(items))
+            return DownloadResult(items, title)
+        return None
+    for key in ("hdplay", "play", "wmplay"):
+        vurl = _abs_tikwm(data.get(key))
+        if not vurl:
+            continue
+        try:
+            saved = _download_media_to(vurl, output_dir / f"{vid}.bin", referer="https://www.tiktok.com/")
+        except Exception as exc:
+            logger.info("tikwm video download (%s) failed: %s", key, type(exc).__name__)
+            saved = None
+        if saved:
+            logger.info("TikTok fallback via tikwm succeeded for %s (%s, %d bytes).", vid, key, saved.stat().st_size)
+            return DownloadResult([MediaItem(saved, "video")], title)
+    return None
+
+
+def _download_raw(url: str, dest: Path, referer: str = "") -> Optional[Path]:
+    headers = {"User-Agent": _MEDIA_USER_AGENT}
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
+    with _http_opener().open(req, timeout=60) as resp:
+        data = resp.read(MAX_SOURCE_BYTES + 1)
+    if not data or len(data) > MAX_SOURCE_BYTES:
+        return None
+    dest.write_bytes(data)
+    return dest
+
+
+def _slideshow_music(output_dir: Path) -> Optional[Path]:
+    for p in output_dir.glob("*_music.mp3"):
+        if p.stat().st_size > 0:
+            return p
     return None
 
 
@@ -285,13 +568,41 @@ def _convert_audio(src: Path, output_dir: Path, as_voice: bool) -> Path:
     return out
 
 
-def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> tuple[Path, str]:
-    """دانلود ویدیو با کیفیت انتخاب‌شده توسط کاربر."""
+def _ydl_collect_files(info: dict, ydl: yt_dlp.YoutubeDL, output_dir: Path) -> list:
+    """فایل‌های دانلودشده توسط yt-dlp (شامل آلبوم‌های چنداسلایدی اینستاگرام)."""
+    entries = info.get("entries")
+    items = []
+    if entries:
+        for entry in entries:
+            if not entry:
+                continue
+            try:
+                fp = _find_downloaded_file(entry, ydl, output_dir)
+            except Exception:
+                continue
+            if fp.suffix.lower() in IMAGE_EXTS or fp.suffix.lower() in VIDEO_EXTS:
+                items.append(MediaItem(fp, _kind_for_path(fp)))
+        if items:
+            return items
+    fp = _find_downloaded_file(info, ydl, output_dir, preferred_ext=".mp4")
+    return [MediaItem(fp, _kind_for_path(fp))]
+
+
+def _platform_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
+    if is_instagram_url(url):
+        return instagram_cookie_free_fallback(url, output_dir)
+    if is_tiktok_url(url):
+        return tiktok_fallback(url, output_dir)
+    return None
+
+
+def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
+    """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
     ydl_opts = {
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
         "format": _build_video_format(quality),
         "merge_output_format": "mp4",
-        "noplaylist": True,
+        "noplaylist": not is_instagram_url(url),
         "max_filesize": MAX_SOURCE_BYTES,
         "quiet": True,
         "no_warnings": True,
@@ -302,22 +613,33 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
     }
     _apply_common_opts(ydl_opts, user_id)
 
-
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
             if not info:
                 raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
-            if "entries" in info and info["entries"]:
-                info = next((e for e in info["entries"] if e), info["entries"][0])
             title = (info.get("title") or "").strip()
-            file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=".mp4")
-            return file_path, title
+            if not title and info.get("entries"):
+                first = next((e for e in info["entries"] if e), None)
+                title = ((first or {}).get("title") or "").strip()
+            items = _ydl_collect_files(info, ydl, output_dir)
+            result = DownloadResult(items, title)
+            # پست عکس تیک‌تاک: yt-dlp ممکن است فقط صدا/کاور بدهد
+            if is_tiktok_url(url) and "/photo/" in url and result.items[0].kind != "photo":
+                alt = tiktok_fallback(url, output_dir)
+                if alt and alt.photos_only:
+                    return alt
+            return result
+    except PostUnavailableError:
+        raise
     except Exception as exc:
-        if not is_instagram_url(url):
+        if not (is_instagram_url(url) or is_tiktok_url(url)):
             raise
-        logger.warning("yt-dlp failed for Instagram URL %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
-        result = instagram_cookie_free_fallback(url, output_dir)
+        logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
+        try:
+            result = _platform_fallback(url, output_dir)
+        except PostUnavailableError:
+            raise
         if result:
             return result
         raise
@@ -348,7 +670,6 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     }
     _apply_common_opts(ydl_opts, user_id)
 
-
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -358,15 +679,28 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
                 info = next((e for e in info["entries"] if e), info["entries"][0])
             title = (info.get("title") or "").strip()
             file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext)
+            if file_path.suffix.lower() in IMAGE_EXTS:
+                raise PhotoOnlyError(url)
+    except PhotoOnlyError:
+        raise
     except Exception as exc:
-        if not is_instagram_url(url):
+        if not (is_instagram_url(url) or is_tiktok_url(url)):
             raise
-        logger.warning("yt-dlp failed for Instagram URL %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
-        result = instagram_cookie_free_fallback(url, output_dir)
+        logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
+        result = _platform_fallback(url, output_dir)
         if not result:
             raise
-        media_path, title = result
-        return _convert_audio(media_path, output_dir, as_voice), title
+        title = result.title
+        if result.photos_only:
+            videos = []
+            music = _slideshow_music(output_dir)
+            if not music:
+                raise PhotoOnlyError(url)
+            return _convert_audio(music, output_dir, as_voice), title
+        video_items = [i for i in result.items if i.kind == "video"]
+        if not video_items:
+            raise PhotoOnlyError(url)
+        return _convert_audio(video_items[0].path, output_dir, as_voice), title
 
     # برای نمایش صحیح موج صدا در تلگرام، ویس را در کانتینر .ogg با کدک libopus می‌گذاریم
     if as_voice and file_path.suffix.lower() != ".ogg":

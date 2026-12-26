@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 import yt_dlp
-from telegram import Update
+from telegram import InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
@@ -23,7 +23,11 @@ from app.config import (
 )
 from app.config import COOKIES_MAX_BYTES, cookies_dir
 from app.downloader import (
+    IMAGE_EXTS,
     VIDEO_EXTS,
+    DownloadResult,
+    PhotoOnlyError,
+    PostUnavailableError,
     user_cookies_path,
     compress_audio_to_limit,
     compress_video_to_limit,
@@ -315,6 +319,63 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await query.answer(t(lang, "invalid_option"))
 
 
+TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024  # سقف ارسال عکس در Bot API
+
+
+async def _send_photo_items(context, chat_id: int, items: list, caption: str) -> None:
+    """ارسال یک عکس یا آلبوم (عکس/ویدیو). کپشن تبلیغاتی فقط روی اولین مورد."""
+    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+
+    if len(items) == 1:
+        item = items[0]
+        with item.path.open("rb") as f:
+            if item.path.stat().st_size > TELEGRAM_PHOTO_MAX_BYTES:
+                await context.bot.send_document(chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180)
+            else:
+                await context.bot.send_photo(chat_id=chat_id, photo=f, caption=caption, read_timeout=180, write_timeout=180)
+        return
+
+    for start in range(0, len(items), 10):
+        chunk = items[start:start + 10]
+        handles = []
+        try:
+            media = []
+            for idx, item in enumerate(chunk):
+                fh = item.path.open("rb")
+                handles.append(fh)
+                cap = caption if (start == 0 and idx == 0) else None
+                if item.kind == "video":
+                    media.append(InputMediaVideo(media=fh, caption=cap, supports_streaming=True))
+                elif item.path.stat().st_size > TELEGRAM_PHOTO_MAX_BYTES:
+                    # عکس خیلی بزرگ: جدا به‌صورت فایل فرستاده می‌شود
+                    media.append(None)
+                else:
+                    media.append(InputMediaPhoto(media=fh, caption=cap))
+            group = [m for m in media if m is not None]
+            if len(group) == 1 and len(chunk) == 1:
+                pass
+            if group:
+                if len(group) == 1:
+                    only = group[0]
+                    if isinstance(only, InputMediaVideo):
+                        await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, supports_streaming=True, read_timeout=180, write_timeout=180)
+                    else:
+                        await context.bot.send_photo(chat_id=chat_id, photo=only.media, caption=only.caption, read_timeout=180, write_timeout=180)
+                else:
+                    await context.bot.send_media_group(chat_id=chat_id, media=group, read_timeout=180, write_timeout=180, connect_timeout=60)
+            for idx, m in enumerate(media):
+                if m is None:
+                    with chunk[idx].path.open("rb") as df:
+                        await context.bot.send_document(
+                            chat_id=chat_id, document=df,
+                            caption=caption if (start == 0 and idx == 0 and not group) else None,
+                            read_timeout=180, write_timeout=180,
+                        )
+        finally:
+            for fh in handles:
+                fh.close()
+
+
 async def _process_download(
     query,
     context: ContextTypes.DEFAULT_TYPE,
@@ -339,10 +400,22 @@ async def _process_download(
         async with download_semaphore:
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
+            caption = t(lang, "promo_caption")
+
             if media_type == "video":
-                file_path, title = await asyncio.to_thread(
+                result = await asyncio.to_thread(
                     download_video, url, tmp_dir, quality, query.from_user.id if query.from_user else None
                 )
+                items = result.items
+
+                # پست عکس / آلبوم (اینستاگرام یا اسلایدشوی تیک‌تاک)
+                if len(items) > 1 or items[0].kind == "photo":
+                    await safe_edit_message_text(query, t(lang, "uploading"))
+                    await _send_photo_items(context, chat_id, items, caption)
+                    await query.message.delete()
+                    return
+
+                file_path, title = items[0].path, result.title
             else:
                 file_path, title = await asyncio.to_thread(
                     download_audio, url, tmp_dir, media_type == "voice",
@@ -371,7 +444,6 @@ async def _process_download(
                     return
 
             await safe_edit_message_text(query, t(lang, "uploading"))
-            caption = title[:1000] if title else None
             meta = await asyncio.to_thread(probe_media, file_path)
 
             if media_type == "video" and file_path.suffix.lower() in VIDEO_EXTS:
@@ -407,7 +479,7 @@ async def _process_download(
                         chat_id=chat_id,
                         audio=f,
                         caption=caption,
-                        title=title[:64] if title else None,
+                        title="@RadoSave_bot",
                         duration=meta.get("duration"),
                         read_timeout=180,
                         write_timeout=180,
@@ -425,6 +497,12 @@ async def _process_download(
 
             await query.message.delete()
 
+    except PhotoOnlyError:
+        logger.info("Photo-only post requested as audio: %s", url)
+        await safe_edit_message_text(query, t(lang, "err_photo_no_audio"))
+    except PostUnavailableError:
+        logger.info("Post not viewable anonymously: %s", url)
+        await safe_edit_message_text(query, t(lang, "err_unavailable"))
     except yt_dlp.utils.DownloadError as exc:
         logger.warning("yt-dlp DownloadError for %s: %s", url, exc)
         err_text = str(exc).lower()
