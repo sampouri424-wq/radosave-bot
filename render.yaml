@@ -10,3 +10,9 @@ services:
         value: "2"
       - key: REQUIRED_CHANNEL
         value: "@RadoClub"
+      # اختیاری: کوکی Netscape اینستاگرام (اکانت فرعی) به‌صورت base64 — فقط برای پست‌های خصوصی/محدود
+      - key: COOKIES_TXT_B64
+        sync: false
+      # اختیاری: پروکسی دانلود (مثلاً پروکسی رزیدنشیال)
+      - key: PROXY_URL
+        sync: false

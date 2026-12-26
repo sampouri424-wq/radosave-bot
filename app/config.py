@@ -6,6 +6,8 @@ from pathlib import Path
 BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3"))
 COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip()
+# اختیاری: پروکسی برای yt-dlp و دانلود مستقیم (مثلاً http://user:pass@host:port یا socks5://host:port)
+PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
 ALLOWED_USER_IDS_RAW = os.getenv("ALLOWED_USER_IDS", "").strip()
 ALLOWED_USER_IDS = {

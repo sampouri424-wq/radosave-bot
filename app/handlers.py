@@ -11,7 +11,7 @@ from typing import Optional
 import yt_dlp
 from telegram import Update
 from telegram.constants import ChatAction
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from app.config import (
@@ -41,6 +41,17 @@ URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 link_store = LinkStore()
 lang_store = UserLangStore(os.getenv("USER_LANGS_FILE", "/app/data/user_langs.json"))
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+
+async def safe_edit_message_text(query, text: str, **kwargs) -> None:
+    """edit_message_text که خطای بی‌خطر «Message is not modified» را نادیده می‌گیرد."""
+    try:
+        await query.edit_message_text(text, **kwargs)
+    except BadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            logger.debug("Ignored BadRequest: message is not modified")
+            return
+        raise
 
 
 def is_authorized(user_id: Optional[int]) -> bool:
@@ -195,7 +206,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer(t(lang, "force_join_not_yet"), show_alert=True)
             return
         await query.answer("✅")
-        await query.edit_message_text(t(lang, "force_join_verified"))
+        await safe_edit_message_text(query, t(lang, "force_join_verified"))
         return
 
     # تغییر زبان (فارسی / انگلیسی)
@@ -203,7 +214,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         new_lang = parts[1]
         lang_store.set(user_id, new_lang)
         await query.answer("✅")
-        await query.edit_message_text(
+        await safe_edit_message_text(query, 
             f"{t(new_lang, 'lang_updated')}\n\n{t(new_lang, 'start')}",
             parse_mode="Markdown",
             reply_markup=language_keyboard(),
@@ -226,7 +237,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         link_store.pop(token)
         await query.answer(t(lang, "cancelled_alert"))
-        await query.edit_message_text(t(lang, "cancelled_msg"))
+        await safe_edit_message_text(query, t(lang, "cancelled_msg"))
         return
 
     if action == "back" and len(parts) == 2:
@@ -234,13 +245,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         item = link_store.get(token)
         if not item:
             await query.answer(t(lang, "expired_alert"), show_alert=True)
-            await query.edit_message_text(t(lang, "expired_msg"))
+            await safe_edit_message_text(query, t(lang, "expired_msg"))
             return
         if item.user_id != user_id:
             await query.answer(t(lang, "not_your_button"), show_alert=True)
             return
         await query.answer()
-        await query.edit_message_text(
+        await safe_edit_message_text(query, 
             t(lang, "choose_type"),
             reply_markup=media_type_keyboard(token, lang),
         )
@@ -251,7 +262,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         item = link_store.get(token)
         if not item:
             await query.answer(t(lang, "expired_alert"), show_alert=True)
-            await query.edit_message_text(t(lang, "expired_msg"))
+            await safe_edit_message_text(query, t(lang, "expired_msg"))
             return
         if item.user_id != user_id:
             await query.answer(t(lang, "not_your_button"), show_alert=True)
@@ -259,7 +270,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         if media_type == "video":
             await query.answer()
-            await query.edit_message_text(
+            await safe_edit_message_text(query, 
                 t(lang, "choose_quality"),
                 reply_markup=video_quality_keyboard(token, lang),
             )
@@ -283,7 +294,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         item = link_store.pop(token)
         if not item:
             await query.answer(t(lang, "expired_alert"), show_alert=True)
-            await query.edit_message_text(t(lang, "expired_msg"))
+            await safe_edit_message_text(query, t(lang, "expired_msg"))
             return
         if item.user_id != user_id:
             link_store._items[token] = item
@@ -316,11 +327,11 @@ async def _process_download(
     quality_label = t(lang, f"q_label_{quality}")
 
     if media_type == "video":
-        await query.edit_message_text(t(lang, "downloading_video", quality=quality_label))
+        await safe_edit_message_text(query, t(lang, "downloading_video", quality=quality_label))
     elif media_type == "voice":
-        await query.edit_message_text(t(lang, "downloading_voice"))
+        await safe_edit_message_text(query, t(lang, "downloading_voice"))
     else:
-        await query.edit_message_text(t(lang, "downloading_audio"))
+        await safe_edit_message_text(query, t(lang, "downloading_audio"))
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="tgdl_"))
 
@@ -343,23 +354,23 @@ async def _process_download(
 
             if file_size > TELEGRAM_MAX_BYTES:
                 if media_type == "video" and ext in VIDEO_EXTS:
-                    await query.edit_message_text(t(lang, "compressing_video"))
+                    await safe_edit_message_text(query, t(lang, "compressing_video"))
                     max_h = int(quality) if quality.isdigit() else None
                     file_path = await asyncio.to_thread(
                         compress_video_to_limit, file_path, tmp_dir, max_h
                     )
                 else:
-                    await query.edit_message_text(t(lang, "compressing_audio"))
+                    await safe_edit_message_text(query, t(lang, "compressing_audio"))
                     file_path = await asyncio.to_thread(
                         compress_audio_to_limit, file_path, tmp_dir, media_type == "voice"
                     )
 
                 file_size = file_path.stat().st_size
                 if file_size > TELEGRAM_MAX_BYTES:
-                    await query.edit_message_text(t(lang, "still_too_large"))
+                    await safe_edit_message_text(query, t(lang, "still_too_large"))
                     return
 
-            await query.edit_message_text(t(lang, "uploading"))
+            await safe_edit_message_text(query, t(lang, "uploading"))
             caption = title[:1000] if title else None
             meta = await asyncio.to_thread(probe_media, file_path)
 
@@ -423,13 +434,13 @@ async def _process_download(
             user_err = t(lang, "err_max_size")
         else:
             user_err = t(lang, "err_download_failed")
-        await query.edit_message_text(user_err)
+        await safe_edit_message_text(query, user_err)
     except subprocess.TimeoutExpired:
         logger.error("ffmpeg timeout for %s", url)
-        await query.edit_message_text(t(lang, "err_timeout"))
+        await safe_edit_message_text(query, t(lang, "err_timeout"))
     except Exception as exc:
         logger.exception("Unexpected error processing %s: %s", url, exc)
-        await query.edit_message_text(t(lang, "err_unexpected"))
+        await safe_edit_message_text(query, t(lang, "err_unexpected"))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

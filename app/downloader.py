@@ -1,12 +1,15 @@
+import html
 import json
 import logging
+import re
 import subprocess
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
 import yt_dlp
 
-from app.config import COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, cookies_dir, global_cookies_file
+from app.config import COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, cookies_dir, global_cookies_file
 
 logger = logging.getLogger("tg-downloader-bot.downloader")
 
@@ -105,6 +108,183 @@ def _find_downloaded_file(info: dict, ydl: yt_dlp.YoutubeDL, output_dir: Path, p
     return files[0]
 
 
+# ---------------------------------------------------------------------------
+# Instagram cookie-free fallback
+# ---------------------------------------------------------------------------
+# روی آی‌پی سرورهای ابری (مثل Render) yt-dlp برای اینستاگرام اغلب خطای
+# «redirected to the login page / rate-limit» می‌گیرد. صفحه‌ی عمومی embed
+# اینستاگرام (وقتی با User-Agent خزنده‌ی پیش‌نمایش لینک درخواست شود) برای
+# پست‌ها/ریلزهای عمومی، آدرس مستقیم ویدیو (video_url) را داخل HTML دارد.
+# اگر آن هم نشد، آینه‌ی عمومی kkinstagram.com امتحان می‌شود.
+
+_IG_URL_RE = re.compile(
+    r"(?:instagram\.com|instagr\.am)/(?:[^/?#]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+_EMBED_USER_AGENTS = (
+    "facebookexternalhit/1.1",
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+)
+_MEDIA_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+
+
+def is_instagram_url(url: str) -> bool:
+    return bool(re.search(r"(?:^|//|\.)(?:instagram\.com|instagr\.am)/", url or "", re.IGNORECASE))
+
+
+def instagram_shortcode(url: str) -> Optional[str]:
+    m = _IG_URL_RE.search(url or "")
+    return m.group(1) if m else None
+
+
+def _http_opener() -> urllib.request.OpenerDirector:
+    if PROXY_URL:
+        handler = urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL})
+    else:
+        handler = urllib.request.ProxyHandler({})  # بدون پروکسی (نادیده گرفتن متغیرهای محیطی)
+    return urllib.request.build_opener(handler)
+
+
+def _http_get(url: str, user_agent: str, timeout: int = 25) -> tuple[str, bytes, str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with _http_opener().open(req, timeout=timeout) as resp:
+        return resp.geturl(), resp.read(), (resp.headers.get("Content-Type") or "").lower()
+
+
+def _decode_embedded_url(raw: str) -> str:
+    value = raw
+    for _ in range(4):
+        if "\\/" not in value:
+            break
+        value = value.replace("\\/", "/")
+    value = value.replace("\\u0026", "&").replace("\\u0025", "%")
+    return html.unescape(value)
+
+
+def _find_embedded_field(page: str, key: str) -> Optional[str]:
+    m = re.search(r'\\*"' + re.escape(key) + r'\\*"\s*:\s*\\*"(.*?)\\*"', page)
+    if not m:
+        return None
+    value = _decode_embedded_url(m.group(1))
+    return value if value.startswith("http") else None
+
+
+def _looks_like_video(head: bytes, content_type: str) -> bool:
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return True
+    if head.startswith(b"\x1a\x45\xdf\xa3"):  # webm/mkv
+        return True
+    return content_type.startswith("video/")
+
+
+def _download_media_to(url: str, dest: Path, user_agent: str = _MEDIA_USER_AGENT, timeout: int = 60) -> bool:
+    """دانلود یک آدرس مستقیم مدیا؛ فقط اگر واقعاً ویدیو باشد True برمی‌گرداند."""
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent, "Referer": "https://www.instagram.com/"})
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    total = 0
+    try:
+        with _http_opener().open(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            first = True
+            with tmp.open("wb") as fh:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    if first:
+                        first = False
+                        if not _looks_like_video(chunk, ctype):
+                            logger.info("Instagram fallback: URL is not a video (content-type %s).", ctype)
+                            return False
+                    total += len(chunk)
+                    if total > MAX_SOURCE_BYTES:
+                        logger.info("Instagram fallback: media exceeds MAX_SOURCE_BYTES.")
+                        return False
+                    fh.write(chunk)
+        if total <= 0:
+            return False
+        tmp.replace(dest)
+        return True
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _fallback_via_embed(shortcode: str, dest: Path) -> Optional[str]:
+    for ua in _EMBED_USER_AGENTS:
+        try:
+            _, body, _ = _http_get(f"https://www.instagram.com/p/{shortcode}/embed/captioned/", ua)
+        except Exception as exc:
+            logger.info("Instagram embed fetch failed (%s): %s", ua[:20], type(exc).__name__)
+            continue
+        page = body.decode("utf-8", "replace")
+        video_url = _find_embedded_field(page, "video_url")
+        if not video_url:
+            logger.info("Instagram embed page (%s) has no video_url for %s.", ua[:20], shortcode)
+            continue
+        try:
+            if _download_media_to(video_url, dest):
+                return "embed"
+        except Exception as exc:
+            logger.info("Instagram embed video download failed: %s", type(exc).__name__)
+    return None
+
+
+def _fallback_via_kkinstagram(shortcode: str, dest: Path) -> Optional[str]:
+    try:
+        if _download_media_to(
+            f"https://kkinstagram.com/reel/{shortcode}/", dest, user_agent="TelegramBot (like TwitterBot)", timeout=45
+        ):
+            return "kkinstagram"
+    except Exception as exc:
+        logger.info("kkinstagram fallback failed for %s: %s", shortcode, type(exc).__name__)
+    return None
+
+
+def instagram_cookie_free_fallback(url: str, output_dir: Path) -> Optional[tuple[Path, str]]:
+    """تلاش برای گرفتن ویدیوی عمومی اینستاگرام بدون کوکی. در صورت شکست None."""
+    shortcode = instagram_shortcode(url)
+    if not shortcode:
+        return None
+    output_dir.mkdir(parents=True, exist_ok=True)
+    dest = output_dir / f"{shortcode}.mp4"
+    for method in (_fallback_via_embed, _fallback_via_kkinstagram):
+        source = method(shortcode, dest)
+        if source and dest.is_file() and dest.stat().st_size > 0:
+            logger.info("Instagram cookie-free fallback succeeded via %s for %s (%d bytes).", source, shortcode, dest.stat().st_size)
+            return dest, f"Instagram {shortcode}"
+    logger.warning("Instagram cookie-free fallback failed for %s.", shortcode)
+    return None
+
+
+def _apply_common_opts(ydl_opts: dict, user_id: Optional[int]) -> None:
+    cookiefile = resolve_cookiefile(user_id)
+    if cookiefile:
+        ydl_opts["cookiefile"] = cookiefile
+    if PROXY_URL:
+        ydl_opts["proxy"] = PROXY_URL
+
+
+def _convert_audio(src: Path, output_dir: Path, as_voice: bool) -> Path:
+    out = output_dir / f"{src.stem}{'.ogg' if as_voice else '.mp3'}"
+    if as_voice:
+        cmd = ["ffmpeg", "-y", "-i", str(src), "-vn", "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", str(out)]
+    else:
+        cmd = ["ffmpeg", "-y", "-i", str(src), "-vn", "-c:a", "libmp3lame", "-b:a", "192k", str(out)]
+    subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)
+    return out
+
+
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود ویدیو با کیفیت انتخاب‌شده توسط کاربر."""
     ydl_opts = {
@@ -120,19 +300,27 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
         "fragment_retries": 3,
         "concurrent_fragment_downloads": 4,
     }
-    cookiefile = resolve_cookiefile(user_id)
-    if cookiefile:
-        ydl_opts["cookiefile"] = cookiefile
+    _apply_common_opts(ydl_opts, user_id)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if not info:
-            raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
-        if "entries" in info and info["entries"]:
-            info = next((e for e in info["entries"] if e), info["entries"][0])
-        title = (info.get("title") or "").strip()
-        file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=".mp4")
-        return file_path, title
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+            if "entries" in info and info["entries"]:
+                info = next((e for e in info["entries"] if e), info["entries"][0])
+            title = (info.get("title") or "").strip()
+            file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=".mp4")
+            return file_path, title
+    except Exception as exc:
+        if not is_instagram_url(url):
+            raise
+        logger.warning("yt-dlp failed for Instagram URL %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
+        result = instagram_cookie_free_fallback(url, output_dir)
+        if result:
+            return result
+        raise
 
 
 def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
@@ -158,18 +346,27 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
             }
         ],
     }
-    cookiefile = resolve_cookiefile(user_id)
-    if cookiefile:
-        ydl_opts["cookiefile"] = cookiefile
+    _apply_common_opts(ydl_opts, user_id)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if not info:
-            raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
-        if "entries" in info and info["entries"]:
-            info = next((e for e in info["entries"] if e), info["entries"][0])
-        title = (info.get("title") or "").strip()
-        file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext)
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+            if "entries" in info and info["entries"]:
+                info = next((e for e in info["entries"] if e), info["entries"][0])
+            title = (info.get("title") or "").strip()
+            file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext)
+    except Exception as exc:
+        if not is_instagram_url(url):
+            raise
+        logger.warning("yt-dlp failed for Instagram URL %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
+        result = instagram_cookie_free_fallback(url, output_dir)
+        if not result:
+            raise
+        media_path, title = result
+        return _convert_audio(media_path, output_dir, as_voice), title
 
     # برای نمایش صحیح موج صدا در تلگرام، ویس را در کانتینر .ogg با کدک libopus می‌گذاریم
     if as_voice and file_path.suffix.lower() != ".ogg":
