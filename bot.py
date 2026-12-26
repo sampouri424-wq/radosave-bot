@@ -1,8 +1,13 @@
+import asyncio
+import hashlib
+import hmac
 import logging
 import os
+import signal
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+from telegram import Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from app.config import BOT_TOKEN
@@ -33,6 +38,11 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"OK - RadoSave_bot is running")
 
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+
     def log_message(self, format: str, *args) -> None:
         return
 
@@ -47,13 +57,8 @@ def start_health_server_if_needed() -> None:
         logger.info("Health check server listening on port %d", port)
 
 
-def main() -> None:
-    if not BOT_TOKEN:
-        raise SystemExit("خطا: متغیر محیطی TELEGRAM_BOT_TOKEN تنظیم نشده است.")
-
-    start_health_server_if_needed()
-
-    app = Application.builder().token(BOT_TOKEN).build()
+def build_application() -> Application:
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["lang", "language"], lang_command))
@@ -63,7 +68,114 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Document.ALL, handle_cookie_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link_message))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    return app
 
+
+def webhook_base_url() -> str:
+    """WEBHOOK_URL اولویت دارد؛ در غیر این صورت آدرس عمومی رندر؛ اگر هیچ‌کدام نبود -> polling."""
+    return (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+
+
+def webhook_secret_token() -> str:
+    explicit = os.getenv("WEBHOOK_SECRET", "").strip()
+    if explicit:
+        return explicit
+    return hashlib.sha256(f"radosave-wh:{BOT_TOKEN}".encode()).hexdigest()[:48]
+
+
+async def run_webhook(base_url: str) -> None:
+    from aiohttp import web
+
+    secret_token = webhook_secret_token()
+    application = build_application()
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.Response(text="OK - RadoSave_bot is running (webhook)", status=200)
+
+    async def telegram_webhook(request: web.Request) -> web.Response:
+        received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(received.encode("utf-8"), secret_token.encode("utf-8")):
+            logger.warning("Webhook request rejected: invalid secret token")
+            return web.Response(status=403, text="forbidden")
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.Response(status=400, text="bad request")
+        if not isinstance(payload, dict):
+            return web.Response(status=400, text="bad request")
+        update = Update.de_json(payload, application.bot)
+        if update is not None:
+            await application.update_queue.put(update)
+        return web.Response(status=200, text="OK")
+
+    web_app = web.Application(client_max_size=2 * 1024 * 1024)
+    web_app.router.add_get("/", health, allow_head=True)
+    web_app.router.add_post("/webhook", telegram_webhook)
+
+    runner = web.AppRunner(web_app, access_log=None)
+    await runner.setup()
+    port = int(os.getenv("PORT", "7860"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info("HTTP server (health + webhook) listening on port %d", port)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    started = False
+    initialized = False
+    try:
+        await application.initialize()
+        initialized = True
+        # initialize() خودش post_init را صدا می‌زند؛ در این پروژه post_init تعریف نشده است.
+        await application.start()
+        started = True
+
+        webhook_url = f"{base_url}/webhook"
+        await application.bot.set_webhook(
+            url=webhook_url,
+            secret_token=secret_token,
+            drop_pending_updates=False,
+        )
+        logger.info("Bot started in webhook mode at %s", webhook_url)
+
+        await stop_event.wait()
+        logger.info("Shutdown signal received; stopping (webhook stays registered).")
+    finally:
+        # نکته مهم: هرگز delete_webhook صدا زده نمی‌شود تا پیام بعدی کاربر سرویس رندر را بیدار کند.
+        try:
+            await runner.cleanup()
+        except Exception as exc:
+            logger.warning("HTTP server cleanup error: %s", type(exc).__name__)
+        if started:
+            try:
+                await application.stop()
+            except Exception as exc:
+                logger.warning("application.stop error: %s", type(exc).__name__)
+        if initialized:
+            try:
+                await application.shutdown()
+            except Exception as exc:
+                logger.warning("application.shutdown error: %s", type(exc).__name__)
+        logger.info("Bot stopped cleanly.")
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("خطا: متغیر محیطی TELEGRAM_BOT_TOKEN تنظیم نشده است.")
+
+    base_url = webhook_base_url()
+    if base_url:
+        asyncio.run(run_webhook(base_url))
+        return
+
+    start_health_server_if_needed()
+    app = build_application()
     logger.info("Bot started and polling...")
     app.run_polling(drop_pending_updates=True)
 
