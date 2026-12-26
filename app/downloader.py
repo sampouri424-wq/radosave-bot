@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -14,7 +15,7 @@ from typing import Optional
 
 import yt_dlp
 
-from app.config import COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, cookies_dir, global_cookies_file
+from app.config import COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, TELEGRAM_MAX_BYTES, cookies_dir, global_cookies_file
 
 logger = logging.getLogger("tg-downloader-bot.downloader")
 
@@ -923,6 +924,50 @@ _YT_FALLBACK_CLIENTS = ("mweb", "ios_producer", "tv_embedded", "visionos", "andr
 _YT_PYTUBEFIX_CLIENTS = ("ANDROID_VR", "VISION_OS")
 
 
+# ---------------------------------------------------------------------------
+# YouTube bot-check circuit breaker
+# ---------------------------------------------------------------------------
+# وقتی یوتیوب روی آی‌پی سرور خطای «Sign in to confirm you're not a bot» می‌دهد،
+# حداکثر دو تلاش مستقیم سریع (default و mweb با کوکی) انجام می‌شود و بلافاصله به
+# Cobalt می‌رویم. بعد از آن، به مدت ۳۰ دقیقه تلاش‌های مستقیم یوتیوب کلاً رد
+# می‌شوند و درخواست‌های بعدی مستقیم از Cobalt دانلود می‌شوند.
+_YT_BREAKER_SECONDS = float(os.getenv("YT_DIRECT_BLOCK_SECONDS", "1800"))
+_YT_DIRECT_BLOCKED_UNTIL = 0.0
+_yt_breaker_lock = threading.Lock()
+
+
+def _is_yt_bot_check(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return (
+        "not a bot" in text
+        or "detected as a bot" in text
+        or "sign in to confirm" in text
+    )
+
+
+def yt_direct_blocked() -> bool:
+    return time.monotonic() < _YT_DIRECT_BLOCKED_UNTIL
+
+
+def _trip_yt_breaker(reason: str) -> None:
+    global _YT_DIRECT_BLOCKED_UNTIL
+    with _yt_breaker_lock:
+        already = time.monotonic() < _YT_DIRECT_BLOCKED_UNTIL
+        _YT_DIRECT_BLOCKED_UNTIL = time.monotonic() + _YT_BREAKER_SECONDS
+    if not already:
+        logger.warning(
+            "YouTube direct yt-dlp blocked by bot-check (%s); skipping direct attempts for %d minutes and using Cobalt.",
+            reason[:120], int(_YT_BREAKER_SECONDS // 60),
+        )
+
+
+def _yt_fast_second_attempt_opts(ydl_opts: dict) -> dict:
+    """تلاش مستقیم دوم و سریع: کلاینت mweb (با کوکی اگر موجود باشد، PO Token از bgutil)."""
+    if "cookiefile" in ydl_opts:
+        return _yt_cookie_client_opts(ydl_opts, "mweb")
+    return _yt_client_opts(ydl_opts, "mweb")
+
+
 def is_youtube_url(url: str) -> bool:
     try:
         host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
@@ -1087,9 +1132,20 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 _YT_OFFIP_CLIENTS = ("ios_producer", "default")
-_COBALT_APIS = tuple(
-    u.strip().rstrip("/") for u in (os.getenv("COBALT_API_URLS") or "https://api.cobalt.liubquanti.click").split(",") if u.strip()
-)
+_COBALT_PRIMARY = "https://api.cobalt.liubquanti.click"
+
+
+def _ordered_cobalt_apis() -> tuple:
+    """api.cobalt.liubquanti.click همیشه اول (روی رندر موفق بوده)، بقیه‌ی نمونه‌ها به عنوان پشتیبان."""
+    raw = [u.strip().rstrip("/") for u in (os.getenv("COBALT_API_URLS") or "").split(",") if u.strip()]
+    out = [_COBALT_PRIMARY]
+    for u in raw:
+        if u not in out:
+            out.append(u)
+    return tuple(out)
+
+
+_COBALT_APIS = _ordered_cobalt_apis()
 _FREE_PROXY_SOURCES = (
     ("https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text&timeout=5000", "http"),
     ("https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=protocolipport&format=text&timeout=5000", "socks5h"),
@@ -1283,7 +1339,7 @@ def _media_ok(path: Path, need_video: bool) -> bool:
 
 def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[Path, str]:
     """mode: video | audio. خروجی: فایل خام دانلودشده از Cobalt و عنوان."""
-    q = quality if quality in {"480", "720", "1080"} else "max"
+    q = quality if quality in {"360", "480", "720", "1080"} else "max"
     payload = {"url": url, "videoQuality": q, "youtubeVideoCodec": "h264", "filenameStyle": "basic"}
     if mode == "audio":
         payload.update({"downloadMode": "audio", "audioFormat": "mp3"})
@@ -1296,7 +1352,7 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[
                 status = data.get("status")
                 if status in {"tunnel", "redirect"} and data.get("url"):
                     ext = ".mp3" if mode == "audio" else ".mp4"
-                    dest = output_dir / f"cobalt_{mode}{ext}"
+                    dest = output_dir / f"cobalt_{mode}_{q if mode == 'video' else 'audio'}{ext}"
                     _download_bridge_file(data["url"], dest)
                     if not _media_ok(dest, need_video=(mode == "video")):
                         dest.unlink(missing_ok=True)
@@ -1318,7 +1374,80 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[
     raise RuntimeError("cobalt bridge failed: " + "; ".join(errors[-3:]))
 
 
+_COBALT_QUALITY_LADDER = ("max", "1080", "720", "480", "360")
+
+
+def _cobalt_stepdown_qualities(quality: str) -> list:
+    q = quality if quality in _COBALT_QUALITY_LADDER else "max"
+    if q in {"max", "1080"}:
+        return ["720", "480", "360"]
+    idx = _COBALT_QUALITY_LADDER.index(q)
+    return list(_COBALT_QUALITY_LADDER[idx + 1:])
+
+
+def _cobalt_video_with_stepdown(url: str, output_dir: Path, quality: str) -> tuple[Path, str]:
+    """دانلود ویدیو از Cobalt با کیفیت انتخابی کاربر؛ اگر فایل از سقف ۴۹ مگابایت
+    تلگرام بزرگ‌تر بود، به‌جای فشرده‌سازی کند ffmpeg روی CPU ضعیف رندر، کیفیت را
+    از طریق خود Cobalt پله‌پله پایین می‌آوریم (720 -> 480 -> 360) تا MP4 اصلی زیر
+    ۴۹ مگابایت به دست بیاید. اگر حتی پایین‌ترین کیفیت هم بزرگ بود، کوچک‌ترین فایل
+    برگردانده می‌شود تا هندلر در صورت نیاز با ffmpeg (ultrafast) فشرده کند."""
+    path, title = _cobalt_fetch(url, output_dir, "video", quality)
+    size = path.stat().st_size
+    if size <= TELEGRAM_MAX_BYTES:
+        return path, title
+    logger.info("Cobalt video is %.1f MB (>49 MB) at quality %s for %s; stepping down quality via Cobalt.", size / 1048576, quality, url)
+    best_path, best_size = path, size
+    for lower in _cobalt_stepdown_qualities(quality):
+        try:
+            cand, cand_title = _cobalt_fetch(url, output_dir, "video", lower)
+        except Exception as exc:
+            logger.info("Cobalt step-down to %s failed for %s: %s", lower, url, str(exc)[:150])
+            continue
+        cand_size = cand.stat().st_size
+        logger.info("Cobalt step-down to %s gave %.1f MB for %s.", lower, cand_size / 1048576, url)
+        if cand_size < best_size:
+            if best_path != cand:
+                best_path.unlink(missing_ok=True)
+            best_path, best_size = cand, cand_size
+            title = title or cand_title
+        elif cand != best_path:
+            cand.unlink(missing_ok=True)
+        if best_size <= TELEGRAM_MAX_BYTES:
+            logger.info("Cobalt step-down succeeded at %s (%.1f MB) for %s.", lower, best_size / 1048576, url)
+            break
+    return best_path, title
+
+
+def _cobalt_only_video(url: str, output_dir: Path, quality: str) -> Optional[DownloadResult]:
+    _clear_dir_files(output_dir)
+    try:
+        path, title = _cobalt_video_with_stepdown(url, output_dir, quality)
+        return _single(path, title)
+    except Exception as exc:
+        logger.info("Cobalt video bridge failed for %s: %s", url, str(exc)[:200])
+    return None
+
+
+def _cobalt_only_audio(url: str, output_dir: Path, as_voice: bool) -> Optional[tuple[Path, str]]:
+    _clear_dir_files(output_dir)
+    try:
+        src, title = _cobalt_fetch(url, output_dir, "audio", "best")
+        if as_voice:
+            return _convert_audio(src, output_dir, True), title
+        if src.suffix.lower() != ".mp3":
+            return _convert_audio(src, output_dir, False), title
+        return src, title
+    except Exception as exc:
+        logger.info("Cobalt audio bridge failed for %s: %s", url, str(exc)[:200])
+    return None
+
+
 def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dict, attempt) -> Optional[DownloadResult]:
+    if yt_direct_blocked():
+        # مسیر مستقیم بلاک است: اول Cobalt (سریع)، بعد پروکسی‌ها
+        fast = _cobalt_only_video(url, output_dir, quality)
+        if fast:
+            return fast
     for proxy in _configured_proxies():
         for client in _YT_OFFIP_CLIENTS:
             _clear_dir_files(output_dir)
@@ -1328,12 +1457,10 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
                 return result
             except Exception as exc:
                 logger.info("Configured proxy %s (%s) failed for %s: %s", _proxy_label(proxy), client, url, str(exc)[:150])
-    _clear_dir_files(output_dir)
-    try:
-        path, title = _cobalt_fetch(url, output_dir, "video", quality)
-        return _single(path, title)
-    except Exception as exc:
-        logger.info("Cobalt video bridge failed for %s: %s", url, str(exc)[:200])
+    if not yt_direct_blocked():
+        cobalt = _cobalt_only_video(url, output_dir, quality)
+        if cobalt:
+            return cobalt
     tries = 0
     stage_deadline = time.time() + _FREE_PROXY_STAGE_BUDGET
     for proxy in _candidate_free_proxies():
@@ -1354,6 +1481,11 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
 
 
 def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: dict, target_ext: str) -> Optional[tuple[Path, str]]:
+    if yt_direct_blocked():
+        fast = _cobalt_only_audio(url, output_dir, as_voice)
+        if fast:
+            return fast
+
     def run(proxy: str, client: str) -> tuple[Path, str]:
         with yt_dlp.YoutubeDL(_with_pot_logger(_offip_opts(base_opts, proxy, client))) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -1372,16 +1504,10 @@ def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: 
                 return path, title
             except Exception as exc:
                 logger.info("Configured proxy %s (%s, audio) failed for %s: %s", _proxy_label(proxy), client, url, str(exc)[:150])
-    _clear_dir_files(output_dir)
-    try:
-        src, title = _cobalt_fetch(url, output_dir, "audio", "best")
-        if as_voice:
-            return _convert_audio(src, output_dir, True), title
-        if src.suffix.lower() != ".mp3":
-            return _convert_audio(src, output_dir, False), title
-        return src, title
-    except Exception as exc:
-        logger.info("Cobalt audio bridge failed for %s: %s", url, str(exc)[:200])
+    if not yt_direct_blocked():
+        cobalt = _cobalt_only_audio(url, output_dir, as_voice)
+        if cobalt:
+            return cobalt
     tries = 0
     stage_deadline = time.time() + _FREE_PROXY_STAGE_BUDGET
     for proxy in _candidate_free_proxies():
@@ -1471,11 +1597,41 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
                     return alt
             return result
 
+    if is_youtube_url(url) and yt_direct_blocked():
+        logger.info("YouTube direct attempts are circuit-broken; going straight to Cobalt for %s.", url)
+        offip = _youtube_offip_video(url, output_dir, quality, ydl_opts, _attempt)
+        if offip:
+            return offip
+        _clear_dir_files(output_dir)
+        raise RuntimeError("YouTube download failed via Cobalt and proxy fallbacks.")
+
     try:
         return _attempt(ydl_opts)
     except PostUnavailableError:
         raise
     except Exception as exc:
+        if is_youtube_url(url) and _is_yt_bot_check(exc):
+            logger.warning("YouTube bot-check on direct yt-dlp for %s (%s); one fast mweb retry, then Cobalt.", url, str(exc)[:160])
+            _clear_dir_files(output_dir)
+            try:
+                result = _attempt(_yt_fast_second_attempt_opts(ydl_opts))
+                logger.info("YouTube fast mweb retry succeeded for %s.", url)
+                return result
+            except Exception as second_exc:
+                logger.info("YouTube fast mweb retry failed for %s: %s", url, str(second_exc)[:200])
+                if _is_yt_bot_check(second_exc):
+                    _trip_yt_breaker(str(second_exc))
+                else:
+                    _trip_yt_breaker(str(exc))
+            _clear_dir_files(output_dir)
+            try:
+                offip = _youtube_offip_video(url, output_dir, quality, ydl_opts, _attempt)
+                if offip:
+                    return offip
+            except Exception as off_exc:
+                logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
+            _clear_dir_files(output_dir)
+            raise exc
         if is_youtube_url(url):
             logger.warning("yt-dlp failed for YouTube %s (%s); trying cookie-free clients.", url, str(exc)[:200])
             had_cookies = "cookiefile" in ydl_opts
@@ -1527,6 +1683,10 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
         raise
 
 
+class _YtDirectSkipped(Exception):
+    """نشانه‌ی داخلی: تلاش مستقیم یوتیوب به‌خاطر circuit breaker رد شد."""
+
+
 def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود صدا و تبدیل به ویس تلگرام (OGG Opus) یا فایل MP3."""
     if is_soundcloud_url(url):
@@ -1554,7 +1714,10 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     }
     _apply_common_opts(ydl_opts, user_id)
 
+    skip_direct = is_youtube_url(url) and yt_direct_blocked()
     try:
+        if skip_direct:
+            raise _YtDirectSkipped()
         with yt_dlp.YoutubeDL(_with_pot_logger(ydl_opts)) as ydl:
             info = ydl.extract_info(url, download=True)
             if not info:
@@ -1568,7 +1731,43 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     except PhotoOnlyError:
         raise
     except Exception as exc:
-        if is_youtube_url(url):
+        if skip_direct:
+            logger.info("YouTube direct attempts are circuit-broken; going straight to Cobalt (audio) for %s.", url)
+            offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
+            if not offip:
+                _clear_dir_files(output_dir)
+                raise RuntimeError("YouTube audio download failed via Cobalt and proxy fallbacks.")
+            file_path, title = offip
+        elif is_youtube_url(url) and _is_yt_bot_check(exc):
+            logger.warning("YouTube bot-check on direct yt-dlp (audio) for %s (%s); one fast mweb retry, then Cobalt.", url, str(exc)[:160])
+            _clear_dir_files(output_dir)
+            fast = None
+            try:
+                with yt_dlp.YoutubeDL(_with_pot_logger(_yt_fast_second_attempt_opts(ydl_opts))) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    if not info:
+                        raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+                    if "entries" in info and info["entries"]:
+                        info = next((e for e in info["entries"] if e), info["entries"][0])
+                    title = (info.get("title") or "").strip()
+                    file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext)
+                logger.info("YouTube fast mweb retry succeeded (audio) for %s.", url)
+                fast = True
+            except Exception as second_exc:
+                logger.info("YouTube fast mweb retry failed (audio) for %s: %s", url, str(second_exc)[:200])
+                _trip_yt_breaker(str(second_exc) if _is_yt_bot_check(second_exc) else str(exc))
+            if not fast:
+                _clear_dir_files(output_dir)
+                offip = None
+                try:
+                    offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
+                except Exception as off_exc:
+                    logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
+                if not offip:
+                    _clear_dir_files(output_dir)
+                    raise exc
+                file_path, title = offip
+        elif is_youtube_url(url):
             logger.warning("yt-dlp failed for YouTube %s (%s); trying cookie-free clients.", url, str(exc)[:200])
             had_cookies = "cookiefile" in ydl_opts
             cookie_client_ok = False
@@ -1659,6 +1858,9 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     return file_path, title
 
 
+_FFMPEG_COMPRESS_TIMEOUT = int(os.getenv("FFMPEG_COMPRESS_TIMEOUT", "240"))
+
+
 def compress_video_to_limit(input_path: Path, output_dir: Path, max_height: Optional[int] = None) -> Path:
     """فشرده‌سازی ویدیو با ffmpeg برای رسیدن به حجم زیر ۵۰ مگابایت."""
     meta = probe_media(input_path)
@@ -1679,7 +1881,7 @@ def compress_video_to_limit(input_path: Path, output_dir: Path, max_height: Opti
     cmd = [
         "ffmpeg", "-y", "-i", str(input_path),
         "-c:v", "libx264",
-        "-preset", "veryfast",
+        "-preset", "ultrafast",
         "-b:v", f"{video_kbps}k",
         "-maxrate", f"{int(video_kbps * 1.15)}k",
         "-bufsize", f"{int(video_kbps * 2)}k",
@@ -1690,7 +1892,7 @@ def compress_video_to_limit(input_path: Path, output_dir: Path, max_height: Opti
         str(output_path),
     ]
 
-    subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=600)
+    subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=_FFMPEG_COMPRESS_TIMEOUT)
     if not output_path.is_file():
         raise RuntimeError("خروجی فشرده‌سازی ساخته نشد.")
     return output_path

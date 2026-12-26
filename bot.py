@@ -10,6 +10,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from telegram import Update
+from telegram.request import HTTPXRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from app.config import BOT_TOKEN
@@ -96,7 +97,29 @@ def start_health_server_if_needed() -> None:
 
 
 def build_application() -> Application:
-    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
+    # تایم‌اوت‌های محکم برای ارتباط با Bot API تا خطای گذرای اتصال (httpx.ConnectError) کمتر رخ دهد
+    request = HTTPXRequest(
+        connection_pool_size=16,
+        connect_timeout=15.0,
+        read_timeout=30.0,
+        write_timeout=30.0,
+        pool_timeout=10.0,
+    )
+    updates_request = HTTPXRequest(
+        connection_pool_size=4,
+        connect_timeout=15.0,
+        read_timeout=45.0,
+        write_timeout=30.0,
+        pool_timeout=10.0,
+    )
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .request(request)
+        .get_updates_request(updates_request)
+        .build()
+    )
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["lang", "language"], lang_command))

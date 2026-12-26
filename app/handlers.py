@@ -11,7 +11,7 @@ from typing import Optional
 import yt_dlp
 from telegram import InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
 from app.config import (
@@ -57,10 +57,32 @@ flow_store = UserFlowStore()
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
 
+_TG_RETRY_DELAYS = (0.5, 1.5)  # دو تلاش مجدد بعد از خطای شبکه‌ی گذرا
+
+
+async def tg_retry(factory, what: str = "telegram call"):
+    """فراخوانی تلگرام با ۲ تلاش مجدد (۰٫۵ و ۱٫۵ ثانیه) روی NetworkError/TimedOut گذرا
+    (مثل httpx.ConnectError) تا لینک یا پاسخ کاربر به‌خاطر قطعی لحظه‌ای از دست نرود.
+    factory باید یک تابع بدون آرگومان باشد که coroutine تازه برمی‌گرداند."""
+    attempt = 0
+    while True:
+        try:
+            return await factory()
+        except (NetworkError, TimedOut) as exc:
+            # BadRequest زیرمجموعه‌ی NetworkError نیست؛ RetryAfter هم جدا مدیریت می‌شود
+            if attempt >= len(_TG_RETRY_DELAYS):
+                logger.warning("%s failed after %d retries: %s: %s", what, attempt, type(exc).__name__, str(exc)[:150])
+                raise
+            delay = _TG_RETRY_DELAYS[attempt]
+            attempt += 1
+            logger.info("%s transient error (%s: %s); retry %d in %.1fs", what, type(exc).__name__, str(exc)[:100], attempt, delay)
+            await asyncio.sleep(delay)
+
+
 async def safe_edit_message_text(query, text: str, **kwargs) -> None:
     """edit_message_text که خطای بی‌خطر «Message is not modified» را نادیده می‌گیرد."""
     try:
-        await query.edit_message_text(text, **kwargs)
+        await tg_retry(lambda: query.edit_message_text(text, **kwargs), "edit_message_text")
     except BadRequest as exc:
         if "message is not modified" in str(exc).lower():
             logger.debug("Ignored BadRequest: message is not modified")
@@ -175,7 +197,7 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     user_id = update.effective_user.id if update.effective_user else None
     lang = get_user_lang(user_id)
     if not is_authorized(user_id):
-        await message.reply_text(t(lang, "unauthorized"))
+        await tg_retry(lambda: message.reply_text(t(lang, "unauthorized")))
         return
 
     if user_id and user_id in _awaiting_cookies:
@@ -190,22 +212,22 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     url = extract_url(message.text)
     if not url:
-        await message.reply_text(t(lang, "invalid_url"))
+        await tg_retry(lambda: message.reply_text(t(lang, "invalid_url")))
         return
 
     token = link_store.put(url=url, user_id=user_id or 0)
     if is_soundcloud_url(url):
-        await message.reply_text(
+        await tg_retry(lambda: message.reply_text(
             t(lang, "choose_type_audio"),
             reply_markup=audio_only_keyboard(token, lang),
             reply_to_message_id=message.message_id,
-        )
+        ))
         return
-    await message.reply_text(
+    await tg_retry(lambda: message.reply_text(
         t(lang, "choose_type"),
         reply_markup=media_type_keyboard(token, lang),
         reply_to_message_id=message.message_id,
-    )
+    ))
 
 
 async def _gate_or_download(
