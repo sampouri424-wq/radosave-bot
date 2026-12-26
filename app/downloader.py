@@ -552,12 +552,59 @@ def _slideshow_music(output_dir: Path) -> Optional[Path]:
     return None
 
 
+def _node_js_runtime() -> dict:
+    """Node برای حل چالش‌های JS یوتیوب. yt-dlp پیش‌فرض فقط deno را فعال می‌کند و Node کمتر از ۲۲ را نمی‌پذیرد.
+    اگر node روی PATH نبود، باینری Node 24 بسته nodejs-wheel-binaries را مستقیم معرفی می‌کنیم."""
+    import shutil
+    if shutil.which("node"):
+        return {"node": {}}
+    try:
+        import nodejs_wheel  # نصب‌شده همراه yt-dlp[default]
+        cand = Path(nodejs_wheel.__file__).resolve().parent / "bin" / "node"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return {"node": {"path": str(cand)}}
+    except Exception:
+        pass
+    return {"node": {}}
+
+
+def js_runtime_status() -> str:
+    """برای لاگ استارتاپ: آیا Node قابل استفاده برای yt-dlp پیدا می‌شود (بدون هیچ اطلاعات حساس)."""
+    import shutil
+    cfg = _node_js_runtime().get("node", {})
+    path = cfg.get("path") or shutil.which("node")
+    if not path:
+        return "node JS runtime NOT found"
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception as exc:
+        return f"node JS runtime at {path} failed: {type(exc).__name__}"
+    return f"node JS runtime available: {out} ({path})"
+
+
 def _apply_common_opts(ydl_opts: dict, user_id: Optional[int]) -> None:
     cookiefile = resolve_cookiefile(user_id)
     if cookiefile:
         ydl_opts["cookiefile"] = cookiefile
     if PROXY_URL:
         ydl_opts["proxy"] = PROXY_URL
+    # حل چالش n/sig یوتیوب با Node (در غیر این صورت با کوکی: «The page needs to be reloaded»)
+    ydl_opts.setdefault("js_runtimes", _node_js_runtime())
+
+
+# کلاینت‌های پلیر که با کوکی لاگین امتحان می‌شوند (به ترتیب)
+_YT_COOKIE_CLIENTS = ("tv", "mweb", "web_embedded")
+
+
+def _yt_cookie_client_opts(ydl_opts: dict, client: str) -> dict:
+    """همان تنظیمات، با حفظ کوکی و کلاینت مشخص پلیر یوتیوب."""
+    opts = dict(ydl_opts)
+    ea = dict(opts.get("extractor_args") or {})
+    yt = dict(ea.get("youtube") or {})
+    yt["player_client"] = [client]
+    ea["youtube"] = yt
+    opts["extractor_args"] = ea
+    return opts
 
 
 def _convert_audio(src: Path, output_dir: Path, as_voice: bool) -> Path:
@@ -1366,6 +1413,15 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
         if is_youtube_url(url):
             logger.warning("yt-dlp failed for YouTube %s (%s); trying cookie-free clients.", url, str(exc)[:200])
             had_cookies = "cookiefile" in ydl_opts
+            if had_cookies:
+                for client in _YT_COOKIE_CLIENTS:
+                    _clear_dir_files(output_dir)
+                    try:
+                        result = _attempt(_yt_cookie_client_opts(ydl_opts, client))
+                        logger.info("YouTube fallback succeeded via client %s with cookies for %s.", client, url)
+                        return result
+                    except Exception as client_exc:
+                        logger.info("YouTube client %s with cookies failed for %s: %s", client, url, str(client_exc)[:200])
             clients = (["default"] if had_cookies else []) + list(_YT_FALLBACK_CLIENTS)
             for client in clients:
                 _clear_dir_files(output_dir)
@@ -1449,43 +1505,62 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
         if is_youtube_url(url):
             logger.warning("yt-dlp failed for YouTube %s (%s); trying cookie-free clients.", url, str(exc)[:200])
             had_cookies = "cookiefile" in ydl_opts
-            clients = (["default"] if had_cookies else []) + list(_YT_FALLBACK_CLIENTS)
-            for client in clients:
-                _clear_dir_files(output_dir)
-                try:
-                    opts = dict(ydl_opts)
-                    opts.pop("cookiefile", None)
-                    if client != "default":
-                        opts = _yt_client_opts(ydl_opts, client)
-                    with yt_dlp.YoutubeDL(opts) as ydl:
-                        info = ydl.extract_info(url, download=True)
-                        if not info:
-                            raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
-                        if "entries" in info and info["entries"]:
-                            info = next((e for e in info["entries"] if e), info["entries"][0])
-                        title = (info.get("title") or "").strip()
-                        file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext)
-                    logger.info("YouTube fallback succeeded via yt-dlp client %s (audio) for %s.", client, url)
-                    break
-                except Exception as client_exc:
-                    logger.info("YouTube client %s failed for %s: %s", client, url, str(client_exc)[:200])
-            else:
-                _clear_dir_files(output_dir)
-                try:
-                    return _pytubefix_audio(url, output_dir, as_voice)
-                except Exception as ptb_exc:
-                    logger.info("pytubefix audio fallback failed for %s: %s", url, str(ptb_exc)[:200])
-                _clear_dir_files(output_dir)
-                offip = None
-                try:
-                    offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
-                except Exception as off_exc:
-                    logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
-                if not offip:
+            cookie_client_ok = False
+            if had_cookies:
+                for client in _YT_COOKIE_CLIENTS:
                     _clear_dir_files(output_dir)
-                    raise exc
-                # ادامه در بخش تبدیل ویس به .ogg پایین‌تر
-                file_path, title = offip
+                    try:
+                        with yt_dlp.YoutubeDL(_yt_cookie_client_opts(ydl_opts, client)) as ydl:
+                            info = ydl.extract_info(url, download=True)
+                            if not info:
+                                raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+                            if "entries" in info and info["entries"]:
+                                info = next((e for e in info["entries"] if e), info["entries"][0])
+                            title = (info.get("title") or "").strip()
+                            file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext)
+                        logger.info("YouTube fallback succeeded via client %s with cookies (audio) for %s.", client, url)
+                        cookie_client_ok = True
+                        break
+                    except Exception as client_exc:
+                        logger.info("YouTube client %s with cookies failed for %s: %s", client, url, str(client_exc)[:200])
+            clients = [] if cookie_client_ok else ((["default"] if had_cookies else []) + list(_YT_FALLBACK_CLIENTS))
+            if not cookie_client_ok:
+                for client in clients:
+                    _clear_dir_files(output_dir)
+                    try:
+                        opts = dict(ydl_opts)
+                        opts.pop("cookiefile", None)
+                        if client != "default":
+                            opts = _yt_client_opts(ydl_opts, client)
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            info = ydl.extract_info(url, download=True)
+                            if not info:
+                                raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+                            if "entries" in info and info["entries"]:
+                                info = next((e for e in info["entries"] if e), info["entries"][0])
+                            title = (info.get("title") or "").strip()
+                            file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext)
+                        logger.info("YouTube fallback succeeded via yt-dlp client %s (audio) for %s.", client, url)
+                        break
+                    except Exception as client_exc:
+                        logger.info("YouTube client %s failed for %s: %s", client, url, str(client_exc)[:200])
+                else:
+                    _clear_dir_files(output_dir)
+                    try:
+                        return _pytubefix_audio(url, output_dir, as_voice)
+                    except Exception as ptb_exc:
+                        logger.info("pytubefix audio fallback failed for %s: %s", url, str(ptb_exc)[:200])
+                    _clear_dir_files(output_dir)
+                    offip = None
+                    try:
+                        offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
+                    except Exception as off_exc:
+                        logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
+                    if not offip:
+                        _clear_dir_files(output_dir)
+                        raise exc
+                    # ادامه در بخش تبدیل ویس به .ogg پایین‌تر
+                    file_path, title = offip
         elif not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
             raise
         else:

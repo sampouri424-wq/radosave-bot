@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import logging
 import os
+from pathlib import Path
 import signal
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -29,6 +30,30 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("tg-downloader-bot")
+
+
+def _log_startup_diagnostics() -> None:
+    """بعد از basicConfig: وضعیت کوکی سراسری (فقط وجود و حجم، هرگز محتوا) و Node برای yt-dlp."""
+    try:
+        from app.config import COOKIES_FILE, global_cookies_file
+        gf = Path(global_cookies_file) if global_cookies_file else None
+        if gf and gf.is_file() and gf.stat().st_size > 0:
+            source = "COOKIES_FILE" if COOKIES_FILE and str(gf) == COOKIES_FILE else "COOKIES_TXT_B64"
+            logger.info("Global cookies loaded from %s: file present, %d bytes.", source, gf.stat().st_size)
+        elif os.getenv("COOKIES_TXT_B64", "").strip():
+            logger.warning("COOKIES_TXT_B64 is set but no global cookies file was written (decode failed?).")
+        else:
+            logger.info("No global cookies configured.")
+    except Exception as exc:
+        logger.warning("Cookie startup check failed: %s", type(exc).__name__)
+    try:
+        from app.downloader import js_runtime_status
+        logger.info("YouTube JS runtime: %s", js_runtime_status())
+    except Exception as exc:
+        logger.warning("JS runtime startup check failed: %s", type(exc).__name__)
+
+
+_log_startup_diagnostics()
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
