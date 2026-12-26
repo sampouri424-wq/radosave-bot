@@ -103,6 +103,24 @@ async def safe_edit_message_text(query, text: str, **kwargs) -> None:
         raise
 
 
+_EXPIRED_QUERY_MARKERS = ("query is too old", "query id is invalid", "response timeout expired")
+
+
+async def _safe_answer_query(query, *args, **kwargs) -> bool:
+    """query.answer که خطای کلیک‌های منقضی‌شده (مثلاً کلیک هنگام خواب/بیدار شدن سرور رندر)
+    را نادیده می‌گیرد تا handle_callback متوقف نشود و کار دکمه (ویرایش منو، دانلود و ...) انجام شود.
+    True اگر پاسخ با موفقیت ارسال شد."""
+    try:
+        await query.answer(*args, **kwargs)
+        return True
+    except BadRequest as exc:
+        msg = str(exc).lower()
+        if any(marker in msg for marker in _EXPIRED_QUERY_MARKERS):
+            logger.info("Ignored expired callback query answer: %s", exc)
+            return False
+        raise
+
+
 def is_authorized(user_id: Optional[int]) -> bool:
     if not ALLOWED_USER_IDS:
         return True
@@ -290,7 +308,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     user_id = update.effective_user.id if update.effective_user else 0
     lang = get_user_lang(user_id)
     if not is_authorized(user_id):
-        await query.answer(t(lang, "unauthorized_alert"), show_alert=True)
+        await _safe_answer_query(query, t(lang, "unauthorized_alert"), show_alert=True)
         return
 
     parts = query.data.split(":")
@@ -299,17 +317,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # گام ۵: بررسی عضویت -> اگر عضو شده و دانلود در انتظار دارد، خودکار دانلود و ارسال
     if query.data == "check_join":
         if await must_join_channel(context, user_id):
-            await query.answer(
+            await _safe_answer_query(query,
                 t(lang, "force_join_not_yet", channel=required_channel or ""),
                 show_alert=True,
             )
             return
         pending = flow_store.pop_pending(user_id)
         if pending is None:
-            await query.answer("✅")
+            await _safe_answer_query(query, "✅")
             await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
             return
-        await query.answer(t(lang, "pending_starting"))
+        await _safe_answer_query(query, t(lang, "pending_starting"))
         media_type, quality = pending.media_type, pending.quality
         if media_type == "video" and is_soundcloud_url(pending.url):
             media_type, quality = "audio", "audio"
@@ -327,13 +345,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "lang" and len(parts) == 2 and parts[1] in SUPPORTED_LANGS:
         new_lang = parts[1]
         lang_store.set(user_id, new_lang)
-        await query.answer("✅")
+        await _safe_answer_query(query, "✅")
         await safe_edit_message_text(query, t(new_lang, "platform_menu"), reply_markup=platform_keyboard(new_lang))
         return
 
     if action == "menu" and len(parts) == 2:
         if parts[1] == "lang":
-            await query.answer()
+            await _safe_answer_query(query)
             # انتخاب زبان از داخل منوی پلتفرم‌ها باز شده: دکمه بازگشت به منوی پلتفرم‌ها دارد
             await safe_edit_message_text(
                 query, language_selection_text(), reply_markup=language_keyboard(back_lang=lang)
@@ -342,7 +360,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if parts[1] == "platforms":
             if user_id:
                 _awaiting_cookies.discard(user_id)
-            await query.answer()
+            await _safe_answer_query(query)
             await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
             return
 
@@ -351,11 +369,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         platform = parts[1]
         from app.storage import PLATFORMS
         if platform not in PLATFORMS:
-            await query.answer(t(lang, "invalid_option"))
+            await _safe_answer_query(query, t(lang, "invalid_option"))
             return
         if user_id:
             flow_store.set_platform(user_id, platform)
-        await query.answer()
+        await _safe_answer_query(query)
         await safe_edit_message_text(
             query,
             t(lang, "send_link_prompt", platform=t(lang, f"plat_{platform}")),
@@ -370,15 +388,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if len(parts) == 3:
                 item = link_store.get(parts[2])
                 if item and item.user_id != user_id:
-                    await query.answer(t(lang, "not_your_button"), show_alert=True)
+                    await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
                     return
                 link_store.pop(parts[2])
-            await query.answer()
+            await _safe_answer_query(query)
             await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
             return
         if parts[1] == "joinback":
             # بازگشت از صفحه جوین اجباری به منوی قبلی (کیفیت یا نوع فایل) یا منوی اصلی
-            await query.answer()
+            await _safe_answer_query(query)
             pending = flow_store.pop_pending(user_id) if user_id else None
             if pending is None or (pending.user_id and pending.user_id != user_id):
                 await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
@@ -404,10 +422,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         token = parts[1]
         item = link_store.get(token)
         if item and item.user_id != user_id:
-            await query.answer(t(lang, "not_your_button"), show_alert=True)
+            await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
             return
         link_store.pop(token)
-        await query.answer(t(lang, "cancelled_alert"))
+        await _safe_answer_query(query, t(lang, "cancelled_alert"))
         await safe_edit_message_text(query, t(lang, "cancelled_msg"))
         return
 
@@ -415,13 +433,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         token = parts[1]
         item = link_store.get(token)
         if not item:
-            await query.answer(t(lang, "expired_alert"), show_alert=True)
+            await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
             await safe_edit_message_text(query, t(lang, "expired_msg"))
             return
         if item.user_id != user_id:
-            await query.answer(t(lang, "not_your_button"), show_alert=True)
+            await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
             return
-        await query.answer()
+        await _safe_answer_query(query)
         if is_soundcloud_url(item.url):
             await safe_edit_message_text(query,
                 t(lang, "choose_type_audio"),
@@ -438,23 +456,23 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         media_type, token = parts[1], parts[2]
         item = link_store.get(token)
         if not item:
-            await query.answer(t(lang, "expired_alert"), show_alert=True)
+            await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
             await safe_edit_message_text(query, t(lang, "expired_msg"))
             return
         if item.user_id != user_id:
-            await query.answer(t(lang, "not_your_button"), show_alert=True)
+            await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
             return
 
         if media_type == "video" and is_soundcloud_url(item.url):
             # ساندکلود ویدیو ندارد: به‌جای منوی کیفیت، فایل MP3 فرستاده می‌شود
             link_store.pop(token)
-            await query.answer(t(lang, "starting_audio"))
+            await _safe_answer_query(query, t(lang, "starting_audio"))
             await _gate_or_download(query, context, user_id, lang, item.url, "audio", "audio")
             return
 
         if media_type == "video":
             # فقط منوی کیفیت؛ جوین اجباری بعد از انتخاب کیفیت بررسی می‌شود
-            await query.answer()
+            await _safe_answer_query(query)
             await safe_edit_message_text(query,
                 t(lang, "choose_quality"),
                 reply_markup=video_quality_keyboard(token, lang),
@@ -463,7 +481,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         if media_type in {"voice", "audio"}:
             link_store.pop(token)
-            await query.answer(t(lang, "starting_audio"))
+            await _safe_answer_query(query, t(lang, "starting_audio"))
             await _gate_or_download(query, context, user_id, lang, item.url, media_type, "audio")
             return
 
@@ -471,21 +489,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         _, media_type, quality, token = parts
         item = link_store.pop(token)
         if not item:
-            await query.answer(t(lang, "expired_alert"), show_alert=True)
+            await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
             await safe_edit_message_text(query, t(lang, "expired_msg"))
             return
         if item.user_id != user_id:
             link_store._items[token] = item
-            await query.answer(t(lang, "not_your_button"), show_alert=True)
+            await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
             return
 
-        await query.answer(t(lang, "starting_download"))
+        await _safe_answer_query(query, t(lang, "starting_download"))
         if media_type == "video" and is_soundcloud_url(item.url):
             media_type, quality = "audio", "audio"
         await _gate_or_download(query, context, user_id, lang, item.url, media_type, quality)
         return
 
-    await query.answer(t(lang, "invalid_option"))
+    await _safe_answer_query(query, t(lang, "invalid_option"))
 
 
 

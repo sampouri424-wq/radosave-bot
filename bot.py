@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from telegram import Update
 from telegram.request import HTTPXRequest
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from app.config import BOT_TOKEN
 from app.handlers import (
@@ -96,6 +96,12 @@ def start_health_server_if_needed() -> None:
         logger.info("Health check server listening on port %d", port)
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """هندلر سراسری خطا: خطاهای پردازش‌نشده را تمیز لاگ می‌کند (بدون پیام «No error handlers are registered»)."""
+    err = context.error
+    logger.error("Unhandled error while processing update: %s: %s", type(err).__name__, err, exc_info=err)
+
+
 def build_application() -> Application:
     # تایم‌اوت‌های محکم برای ارتباط با Bot API تا خطای گذرای اتصال (httpx.ConnectError) کمتر رخ دهد
     request = HTTPXRequest(
@@ -129,6 +135,7 @@ def build_application() -> Application:
     app.add_handler(MessageHandler(filters.Document.ALL, handle_cookie_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link_message))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_error_handler(on_error)
     return app
 
 
