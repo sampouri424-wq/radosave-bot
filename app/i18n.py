@@ -5,7 +5,7 @@ SUPPORTED_LANGS = {"fa", "en"}
 
 STRINGS: dict[str, dict[str, str]] = {
     "fa": {
-        'start': 'درود! 👋\nلینک پست یا ویدیو از اینستاگرام، تردز، توییتر (X)، یوتیوب، تیک\u200cتاک، ساندکلود (SoundCloud) یا هر سایت دیگه رو بفرست.\n\nبعدش خودم ازت می\u200cپرسم:\n• به صورت *ویدیو* می\u200cخوایش یا *ویس / فایل صوتی*؟\n• اگر ویدیو بود، با چه کیفیتی (۴۸۰، ۷۲۰، ۱۰۸۰ یا کیفیت اصلی)؟\n\n💡 اگر حجم فایل بالای ۵۰ مگابایت باشه، خودکار فشرده\u200cش می\u200cکنم تا تو تلگرام ارسال بشه.\n🌐 برای تغییر زبان از دکمه\u200cهای زیر یا دستور /lang استفاده کن.',
+        'start': 'درود! 👋\nلینک پست یا ویدیو از اینستاگرام، تردز، توییتر (X)، یوتیوب، تیک\u200cتاک، ساندکلود (SoundCloud)، اسپاتیفای یا هر سایت دیگه رو بفرست.\n\nبعدش خودم ازت می\u200cپرسم:\n• به صورت *ویدیو* می\u200cخوایش یا *ویس / فایل صوتی*؟\n• اگر ویدیو بود، با چه کیفیتی (۴۸۰، ۷۲۰، ۱۰۸۰ یا کیفیت اصلی)؟\n\n💡 اگر حجم فایل بالای ۵۰ مگابایت باشه، خودکار فشرده\u200cش می\u200cکنم تا تو تلگرام ارسال بشه.\n🌐 برای تغییر زبان از دکمه\u200cهای زیر یا دستور /lang استفاده کن.',
         'help': '📌 راهنمای سریع:\n۱. لینک پست یا ویدیو رو بفرست.\n۲. از دکمه\u200cهای زیر پیام انتخاب کن که ویدیو می\u200cخوای، ویس تلگرام یا فایل MP3 (برای ساندکلود فقط ویس یا MP3).\n۳. برای ویدیو، کیفیت دلخواهت (۴۸۰p، ۷۲۰p، ۱۰۸۰p یا کیفیت اصلی) رو بزن.\n۴. با دستور /lang می\u200cتونی هر وقت خواستی زبان ربات رو بین فارسی و انگلیسی عوض کنی.\n۵. فایل\u200cهای موقت بلافاصله بعد از ارسال از سرور پاک می\u200cشن.\n۶. اگر پستی خصوصی بود یا ورود به حساب لازم داشت، با /cookies کوکی خودت رو اضافه کن؛ با /clearcookies پاکش کن. 🦁☀️',
         'choose_lang': 'درود! لطفاً زبان خود را انتخاب کنید:\n\nWelcome! Please select your language:',
         'lang_updated': '✅ زبان ربات روی **فارسی** تنظیم شد.',
@@ -83,9 +83,13 @@ STRINGS: dict[str, dict[str, str]] = {
         'plat_threads': '🧵 تردز',
         'plat_x': '𝕏 ایکس (توییتر)',
         'plat_soundcloud': '☁️ ساندکلود',
+        'plat_spotify': '🎧 اسپاتیفای',
+        'choose_type_spotify': '🎧 این لینک اسپاتیفایه. به صورت ویس تلگرام می‌خوایش یا فایل MP3؟',
+        'err_spotify_unsupported': '🎧 در حال حاضر فقط دانلود تک‌آهنگ‌های اسپاتیفای پشتیبانی می‌شه؛ لطفاً لینک مستقیم خودِ آهنگ (track) رو بفرست.',
+        'err_spotify_not_found': '❌ این آهنگ اسپاتیفای پیدا نشد یا نسخهٔ قابل دانلودی ازش در دسترس نیست. لطفاً لینک مستقیم خودِ آهنگ رو بررسی کن و دوباره بفرست.',
     },
     "en": {
-        'start': "Hi! 👋\nSend me a post or video link from Instagram, Threads, X (Twitter), YouTube, TikTok, SoundCloud, or any other supported site.\n\nI'll ask you:\n• Whether you want it as a *Video*, *Voice Note*, or *MP3 Audio*\n• For videos, which quality you prefer (480p, 720p, 1080p, or Original)\n\n💡 Files over Telegram's 50 MB limit are automatically compressed before sending.\n🌐 Switch language anytime using the buttons below or /lang.",
+        'start': "Hi! 👋\nSend me a post or video link from Instagram, Threads, X (Twitter), YouTube, TikTok, SoundCloud, Spotify, or any other supported site.\n\nI'll ask you:\n• Whether you want it as a *Video*, *Voice Note*, or *MP3 Audio*\n• For videos, which quality you prefer (480p, 720p, 1080p, or Original)\n\n💡 Files over Telegram's 50 MB limit are automatically compressed before sending.\n🌐 Switch language anytime using the buttons below or /lang.",
         'help': '📌 Quick Guide:\n1. Send any video or post link.\n2. Choose Video, Telegram Voice Note, or MP3 Audio from the buttons (SoundCloud: Voice Note or MP3).\n3. For videos, pick your preferred quality (480p, 720p, 1080p, or Original).\n4. Use /lang anytime to switch between Persian and English.\n5. Temporary files are deleted automatically right after sending.\n6. If a post is private or requires login, add your own cookies with /cookies; remove them with /clearcookies. 🦁☀️',
         'choose_lang': 'درود! لطفاً زبان خود را انتخاب کنید:\n\nWelcome! Please select your language:',
         'lang_updated': '✅ Language set to **English**.',
@@ -163,6 +167,10 @@ STRINGS: dict[str, dict[str, str]] = {
         'plat_threads': '🧵 Threads',
         'plat_x': '𝕏 X (Twitter)',
         'plat_soundcloud': '☁️ SoundCloud',
+        'plat_spotify': '🎧 Spotify',
+        'choose_type_spotify': '🎧 This is a Spotify link. Do you want it as a Voice Note or an MP3 file?',
+        'err_spotify_unsupported': '🎧 Currently only single Spotify tracks are supported. Please send a direct track link.',
+        'err_spotify_not_found': '❌ This Spotify track could not be found or no downloadable version is available. Please check the direct track link and try again.',
     },
 }
 

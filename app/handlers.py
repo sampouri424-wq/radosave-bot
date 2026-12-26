@@ -44,8 +44,14 @@ from app.downloader import (
     download_video,
     normalize_twitter_url,
     is_soundcloud_url,
+    is_spotify_url,
+    prepare_spotify_url,
+    normalize_spotify_url,
+    SpotifyUnsupportedError,
+    SpotifyNotFoundError,
     probe_media,
 )
+from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, t
 from app import mtproto_uploader
 from app.keyboards import (
@@ -92,6 +98,13 @@ def _normalize_cache_url(url: str) -> str:
         m = _YT_ID_RE.search(url)
         if m:
             return "youtube:" + m.group(1)
+    if is_spotify_url(url):
+        try:
+            normalized = normalize_spotify_url(url, resolve_short=False)
+            if normalized != url or "/track/" in normalized:
+                return normalized
+        except Exception:
+            pass
     if normalize_twitter_url(url) != url or host in {"x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.x.com", "mobile.twitter.com"}:
         return normalize_twitter_url(url)
     # حذف پارامترهای ردیابی رایج
@@ -293,7 +306,10 @@ def get_user_lang(user_id: Optional[int]) -> str:
 
 
 def extract_url(text: str) -> Optional[str]:
+    uri = SPOTIFY_URI_SEARCH_RE.search(text or "")
     match = URL_REGEX.search(text or "")
+    if uri and (not match or uri.start() < match.start()):
+        return uri.group(0)
     if not match:
         return None
     return match.group(0).rstrip(".,)!?؟،»")
@@ -382,6 +398,28 @@ async def lang_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+def is_audio_only_url(url: str) -> bool:
+    """سکوهای فقط‌صدا (ساندکلود و اسپاتیفای): منوی ویس / MP3 به‌جای ویدیو."""
+    return is_soundcloud_url(url) or is_spotify_url(url)
+
+
+def _audio_choice_text(lang: str, url: str) -> str:
+    return t(lang, "choose_type_spotify" if is_spotify_url(url) else "choose_type_audio")
+
+
+async def _prepare_spotify_link(message, url: str, lang: str) -> Optional[str]:
+    """لینک اسپاتیفای را حل و نرمال می‌کند؛ اگر تک‌آهنگ نباشد پیام مؤدبانه می‌فرستد و None برمی‌گرداند."""
+    try:
+        return await asyncio.to_thread(prepare_spotify_url, url)
+    except SpotifyUnsupportedError as exc:
+        logger.info("Rejected non-track Spotify link (%s): %s", exc.kind, url)
+        await tg_retry(lambda: message.reply_text(t(lang, "err_spotify_unsupported")))
+    except Exception as exc:
+        logger.info("Spotify link could not be prepared (%s): %s", type(exc).__name__, url)
+        await tg_retry(lambda: message.reply_text(t(lang, "err_spotify_not_found")))
+    return None
+
+
 async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """گام ۳: دریافت لینک (حتی بدون انتخاب پلتفرم) و نمایش منوی نوع/کیفیت — بدون جوین اجباری."""
     message = update.effective_message
@@ -415,10 +453,16 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await tg_retry(lambda: message.reply_text(t(lang, "invalid_url")))
         return
 
+    if is_spotify_url(url):
+        prepared = await _prepare_spotify_link(message, url, lang)
+        if not prepared:
+            return
+        url = prepared
+
     token = link_store.put(url=url, user_id=user_id or 0)
-    if is_soundcloud_url(url):
+    if is_audio_only_url(url):
         await tg_retry(lambda: message.reply_text(
-            t(lang, "choose_type_audio"),
+            _audio_choice_text(lang, url),
             reply_markup=audio_only_keyboard(token, lang),
             reply_to_message_id=message.message_id,
         ))
@@ -498,7 +542,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         await _safe_answer_query(query, t(lang, "pending_starting"))
         media_type, quality = pending.media_type, pending.quality
-        if media_type == "video" and is_soundcloud_url(pending.url):
+        if media_type == "video" and is_audio_only_url(pending.url):
             media_type, quality = "audio", "audio"
         await _process_download(
             query=query,
@@ -585,9 +629,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
                 return
             token = link_store.put(url=pending.url, user_id=user_id or 0)
-            if is_soundcloud_url(pending.url):
+            if is_audio_only_url(pending.url):
                 await safe_edit_message_text(
-                    query, t(lang, "choose_type_audio"), reply_markup=audio_only_keyboard(token, lang)
+                    query, t(lang, "choose_type_spotify" if is_spotify_url(pending.url) else "choose_type_audio"), reply_markup=audio_only_keyboard(token, lang)
                 )
             elif pending.media_type == "video":
                 # صفحه قبلی: انتخاب کیفیت ویدیو
@@ -623,9 +667,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
             return
         await _safe_answer_query(query)
-        if is_soundcloud_url(item.url):
+        if is_audio_only_url(item.url):
             await safe_edit_message_text(query,
-                t(lang, "choose_type_audio"),
+                _audio_choice_text(lang, item.url),
                 reply_markup=audio_only_keyboard(token, lang),
             )
             return
@@ -646,7 +690,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
             return
 
-        if media_type == "video" and is_soundcloud_url(item.url):
+        if media_type == "video" and is_audio_only_url(item.url):
             # ساندکلود ویدیو ندارد: به‌جای منوی کیفیت، فایل MP3 فرستاده می‌شود
             link_store.pop(token)
             await _safe_answer_query(query, t(lang, "starting_audio"))
@@ -681,7 +725,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         await _safe_answer_query(query, t(lang, "starting_download"))
-        if media_type == "video" and is_soundcloud_url(item.url):
+        if media_type == "video" and is_audio_only_url(item.url):
             media_type, quality = "audio", "audio"
         await _gate_or_download(query, context, user_id, lang, item.url, media_type, quality)
         return
@@ -923,16 +967,32 @@ async def _process_download(
                     )
             elif media_type == "audio":
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
-                with file_path.open("rb") as f:
-                    sent_msg = await context.bot.send_audio(
-                        chat_id=chat_id,
-                        audio=f,
-                        caption=caption,
-                        title="@RadoSave_bot",
-                        duration=meta.get("duration"),
-                        read_timeout=180,
-                        write_timeout=180,
-                    )
+                sp_meta = load_spotify_meta(tmp_dir) if is_spotify_url(url) else None
+                audio_kwargs = {"title": "@RadoSave_bot"}
+                thumb_fh = None
+                if sp_meta:
+                    # آهنگ اسپاتیفای: عنوان، نام خواننده و کاور خود اسپاتیفای در پلیر تلگرام
+                    audio_kwargs = {"title": sp_meta.get("title") or "@RadoSave_bot"}
+                    if sp_meta.get("artist"):
+                        audio_kwargs["performer"] = sp_meta["artist"]
+                    thumb_path = Path(sp_meta.get("thumb") or "")
+                    if sp_meta.get("thumb") and thumb_path.is_file():
+                        thumb_fh = thumb_path.open("rb")
+                        audio_kwargs["thumbnail"] = thumb_fh
+                try:
+                    with file_path.open("rb") as f:
+                        sent_msg = await context.bot.send_audio(
+                            chat_id=chat_id,
+                            audio=f,
+                            caption=caption,
+                            duration=meta.get("duration"),
+                            read_timeout=180,
+                            write_timeout=180,
+                            **audio_kwargs,
+                        )
+                finally:
+                    if thumb_fh:
+                        thumb_fh.close()
             elif media_type == "video" and file_path.suffix.lower() in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}:
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
                 with file_path.open("rb") as f:
@@ -963,6 +1023,12 @@ async def _process_download(
 
             await query.message.delete()
 
+    except SpotifyUnsupportedError:
+        logger.info("Rejected non-track Spotify link during download: %s", url)
+        await safe_edit_message_text(query, t(lang, "err_spotify_unsupported"))
+    except SpotifyNotFoundError:
+        logger.info("Spotify track not found / unresolved: %s", url)
+        await safe_edit_message_text(query, t(lang, "err_spotify_not_found"))
     except CobaltRateLimitError:
         logger.info("YouTube busy (Cobalt HTTP 429); showing polite retry message for %s", url)
         await safe_edit_message_text(query, t(lang, "err_youtube_busy"))
@@ -1030,10 +1096,24 @@ async def _precache_send(context, chat_id: int, file_path: Path, media_type: str
                 read_timeout=180, write_timeout=180, connect_timeout=60,
             )
         elif media_type == "audio" or suffix in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}:
-            msg = await context.bot.send_audio(
-                chat_id=chat_id, audio=f, caption=caption, title="@RadoSave_bot",
-                duration=meta.get("duration"), read_timeout=180, write_timeout=180,
-            )
+            sp_meta = load_spotify_meta(file_path.parent)
+            kwargs = {"title": "@RadoSave_bot"}
+            thumb_fh = None
+            if sp_meta:
+                kwargs = {"title": sp_meta.get("title") or "@RadoSave_bot"}
+                if sp_meta.get("artist"):
+                    kwargs["performer"] = sp_meta["artist"]
+                if sp_meta.get("thumb") and Path(sp_meta["thumb"]).is_file():
+                    thumb_fh = Path(sp_meta["thumb"]).open("rb")
+                    kwargs["thumbnail"] = thumb_fh
+            try:
+                msg = await context.bot.send_audio(
+                    chat_id=chat_id, audio=f, caption=caption,
+                    duration=meta.get("duration"), read_timeout=180, write_timeout=180, **kwargs,
+                )
+            finally:
+                if thumb_fh:
+                    thumb_fh.close()
         else:
             msg = await context.bot.send_document(
                 chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180,
@@ -1069,6 +1149,16 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         media_type, quality = "audio", "audio"
     else:
         media_type, quality = "video", option
+    if is_spotify_url(url):
+        try:
+            url = await asyncio.to_thread(prepare_spotify_url, url)
+        except SpotifyUnsupportedError:
+            await tg_retry(lambda: message.reply_text(t("fa", "err_spotify_unsupported")))
+            return
+        except Exception:
+            await tg_retry(lambda: message.reply_text(t("fa", "err_spotify_not_found")))
+            return
+        media_type, quality = "audio", "audio"
     chat_id = message.chat_id
     cache_key = _cache_key(url, media_type, quality)
     label = "MP3" if media_type == "audio" else quality

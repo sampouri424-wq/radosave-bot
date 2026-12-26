@@ -1862,6 +1862,10 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
         # ساندکلود فقط صدا دارد: اگر حالت ویدیو خواسته شد، MP3 برمی‌گردانیم
         path, title = download_audio(url, output_dir, as_voice=False, user_id=user_id)
         return _single(path, title)
+    if is_spotify_url(url):
+        # اسپاتیفای فقط صدا دارد
+        path, title = download_audio(url, output_dir, as_voice=False, user_id=user_id)
+        return _single(path, title)
     ydl_opts = {
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
         "format": _build_video_format(quality),
@@ -1994,6 +1998,9 @@ class _YtDirectSkipped(Exception):
 
 def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود صدا و تبدیل به ویس تلگرام (OGG Opus) یا فایل MP3."""
+    if is_spotify_url(url):
+        from app.spotify import download_spotify_track
+        return download_spotify_track(url, output_dir, as_voice, user_id)
     url = normalize_twitter_url(url)
     if is_soundcloud_url(url):
         url = resolve_soundcloud_url(url)
@@ -2254,11 +2261,23 @@ def _reraise_if_cobalt_rate_limited(url: str, exc: BaseException) -> None:
         raise CobaltRateLimitError("cobalt rate limited (HTTP 429)") from exc
 
 
+# ---------------------------------------------------------------------------
+# Spotify (تک‌آهنگ؛ فقط‌صدا) — پیاده‌سازی در app/spotify.py
+# ---------------------------------------------------------------------------
+from app.spotify import (  # noqa: E402
+    SpotifyNotFoundError,
+    SpotifyUnsupportedError,
+    is_spotify_url,
+    normalize_spotify_url,
+    prepare_spotify_url,
+)
+
+
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     _cobalt_tls.rate_limited = False
     try:
         return _download_video_impl(url, output_dir, quality, user_id)
-    except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError):
+    except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError, SpotifyUnsupportedError, SpotifyNotFoundError):
         raise
     except Exception as exc:
         _reraise_if_cobalt_rate_limited(url, exc)
@@ -2269,7 +2288,7 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     _cobalt_tls.rate_limited = False
     try:
         return _download_audio_impl(url, output_dir, as_voice, user_id)
-    except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError):
+    except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError, SpotifyUnsupportedError, SpotifyNotFoundError):
         raise
     except Exception as exc:
         _reraise_if_cobalt_rate_limited(url, exc)
