@@ -1,4 +1,6 @@
 import html
+import os
+import random
 import json
 import logging
 import re
@@ -995,6 +997,328 @@ def resolve_soundcloud_url(url: str) -> str:
         logger.info("SoundCloud short link resolve failed: %s", type(exc).__name__)
     return url
 
+
+# ---------------------------------------------------------------------------
+# YouTube off-IP fallback (proxy / external bridge)
+# ---------------------------------------------------------------------------
+# آی‌پی سرور رندر (فرانکفورت) توسط یوتیوب بلاک شده و همه‌ی کلاینت‌های yt-dlp و
+# pytubefix خطای «Sign in to confirm you're not a bot» می‌گیرند. بعد از شکست
+# تلاش‌های مستقیم، دانلود از مسیر دیگری انجام می‌شود:
+#   ۱) پروکسی‌های تنظیم‌شده در PROXY_URL / PROXY_URLS (با کاما جدا شوند)
+#   ۲) سرویس واسط عمومی Cobalt (سرور Cobalt خودش از یوتیوب می‌گیرد)
+#   ۳) استخر پروکسی رایگان عمومی با بررسی موازی سریع و کش پروکسی سالم در حافظه
+# هیچ کوکی‌ای از طریق پروکسی‌های رایگان یا سرویس واسط فرستاده نمی‌شود.
+
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+_YT_OFFIP_CLIENTS = ("ios_producer", "default")
+_COBALT_APIS = tuple(
+    u.strip().rstrip("/") for u in (os.getenv("COBALT_API_URLS") or "https://api.cobalt.liubquanti.click").split(",") if u.strip()
+)
+_FREE_PROXY_SOURCES = (
+    ("https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text&timeout=5000", "http"),
+    ("https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=protocolipport&format=text&timeout=5000", "socks5h"),
+    ("https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt", "http"),
+    ("https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt", "socks5h"),
+    ("https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt", "http"),
+    ("https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt", "socks5h"),
+)
+_PROXY_LIST_TTL = 1800          # فهرست پروکسی‌ها هر ۳۰ دقیقه تازه می‌شود
+_PROXY_PROBE_BUDGET = 22.0      # حداکثر زمان بررسی پروکسی‌ها (ثانیه)
+_PROXY_PROBE_SAMPLE = 160       # تعداد پروکسی در هر دور بررسی
+_PROXY_YTDLP_TRIES = 3          # حداکثر تلاش yt-dlp با پروکسی‌های تأییدشده
+
+_proxy_lock = threading.Lock()
+_proxy_cache: dict = {"list": [], "fetched": 0.0, "good": [], "bad": {}}
+
+
+def _configured_proxies() -> list:
+    raw = ",".join([os.getenv("PROXY_URLS", ""), PROXY_URL or ""])
+    out = []
+    for p in raw.split(","):
+        p = p.strip()
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def _proxy_label(proxy: str) -> str:
+    """آدرس پروکسی بدون نام کاربری/رمز برای لاگ."""
+    try:
+        parts = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        return f"{parts.scheme}://{parts.hostname}:{parts.port}"
+    except Exception:
+        return "<proxy>"
+
+
+def _fetch_text_direct(url: str, timeout: int = 10) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def _load_free_proxy_list() -> list:
+    now = time.time()
+    with _proxy_lock:
+        if _proxy_cache["list"] and now - _proxy_cache["fetched"] < _PROXY_LIST_TTL:
+            return list(_proxy_cache["list"])
+    found = []
+
+    def fetch(src):
+        url, scheme = src
+        try:
+            return scheme, _fetch_text_direct(url, timeout=10)
+        except Exception as exc:
+            logger.info("Proxy list fetch failed for %s: %s", urllib.parse.urlsplit(url).hostname, type(exc).__name__)
+            return scheme, ""
+
+    with ThreadPoolExecutor(max_workers=len(_FREE_PROXY_SOURCES)) as ex:
+        for scheme, text in ex.map(fetch, _FREE_PROXY_SOURCES):
+            for line in text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "://" in line:
+                    sch, rest = line.split("://", 1)
+                    sch = "socks5h" if sch.startswith("socks5") else sch
+                else:
+                    sch, rest = scheme, line
+                if sch not in {"http", "https", "socks5h", "socks4"}:
+                    continue
+                p = f"{sch}://{rest}"
+                if p not in found:
+                    found.append(p)
+    if found:
+        with _proxy_lock:
+            _proxy_cache["list"] = found
+            _proxy_cache["fetched"] = now
+    logger.info("Loaded %d free proxies from public lists.", len(found))
+    return found
+
+
+def _probe_proxy_youtube(proxy: str, timeout: int = 5) -> bool:
+    """بررسی سریع: آیا پروکسی به یوتیوب وصل می‌شود؟"""
+    try:
+        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        req = urllib.request.Request("https://www.youtube.com/generate_204", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.build_opener(handler).open(req, timeout=timeout) as resp:
+            return resp.status in (200, 204)
+    except Exception:
+        return False
+
+
+def _candidate_free_proxies() -> list:
+    """پروکسی‌های سالم قبلی اول، بعد پروکسی‌های تازه‌بررسی‌شده."""
+    with _proxy_lock:
+        good = list(_proxy_cache["good"])
+        bad = dict(_proxy_cache["bad"])
+    now = time.time()
+    pool = [p for p in _load_free_proxy_list() if p not in good and now - bad.get(p, 0) > 3600]
+    random.shuffle(pool)
+    sample = pool[:_PROXY_PROBE_SAMPLE]
+    reachable = []
+    deadline = time.time() + _PROXY_PROBE_BUDGET
+    if sample:
+        ex = ThreadPoolExecutor(max_workers=40)
+        futures = {ex.submit(_probe_proxy_youtube, p): p for p in sample}
+        try:
+            for fut in as_completed(futures, timeout=_PROXY_PROBE_BUDGET):
+                try:
+                    if fut.result():
+                        reachable.append(futures[fut])
+                except Exception:
+                    pass
+                if len(reachable) >= 25 or time.time() > deadline:
+                    break
+        except Exception:
+            pass
+        ex.shutdown(wait=False, cancel_futures=True)
+    logger.info("Free proxy probe: %d/%d reachable from YouTube.", len(reachable), len(sample))
+    return good + reachable
+
+
+def _remember_proxy(proxy: str, ok: bool) -> None:
+    with _proxy_lock:
+        good = _proxy_cache["good"]
+        if proxy in good:
+            good.remove(proxy)
+        if ok:
+            good.insert(0, proxy)
+            del good[8:]
+            _proxy_cache["bad"].pop(proxy, None)
+        else:
+            _proxy_cache["bad"][proxy] = time.time()
+
+
+def _offip_opts(ydl_opts: dict, proxy: str, client: str) -> dict:
+    opts = dict(ydl_opts)
+    opts.pop("cookiefile", None)
+    opts["proxy"] = proxy
+    opts["socket_timeout"] = 15
+    opts["retries"] = 1
+    if client != "default":
+        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+    return opts
+
+
+def _cobalt_request(api: str, payload: dict) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        api + "/", data=data, method="POST",
+        headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _download_bridge_file(url: str, dest: Path, timeout: int = 60) -> Path:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp, dest.open("wb") as f:
+        total = 0
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_SOURCE_BYTES:
+                raise RuntimeError("bridge file exceeds max source size")
+            f.write(chunk)
+    if not dest.is_file() or dest.stat().st_size < 1024:
+        raise RuntimeError("bridge returned an empty file")
+    return dest
+
+
+def _media_ok(path: Path, need_video: bool) -> bool:
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        kinds = set(res.stdout.split())
+        return ("video" in kinds) if need_video else ("audio" in kinds)
+    except Exception:
+        return False
+
+
+def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[Path, str]:
+    """mode: video | audio. خروجی: فایل خام دانلودشده از Cobalt و عنوان."""
+    q = quality if quality in {"480", "720", "1080"} else "max"
+    payload = {"url": url, "videoQuality": q, "youtubeVideoCodec": "h264", "filenameStyle": "basic"}
+    if mode == "audio":
+        payload.update({"downloadMode": "audio", "audioFormat": "mp3"})
+    errors = []
+    for api in _COBALT_APIS:
+        host = urllib.parse.urlsplit(api).hostname
+        for attempt in range(4):  # بعضی سرورهای پشت Cobalt گاهی فایل خالی/۴۰۴ می‌دهند
+            try:
+                data = _cobalt_request(api, payload)
+                status = data.get("status")
+                if status in {"tunnel", "redirect"} and data.get("url"):
+                    ext = ".mp3" if mode == "audio" else ".mp4"
+                    dest = output_dir / f"cobalt_{mode}{ext}"
+                    _download_bridge_file(data["url"], dest)
+                    if not _media_ok(dest, need_video=(mode == "video")):
+                        dest.unlink(missing_ok=True)
+                        raise RuntimeError("bridge file is not playable")
+                    title = (data.get("filename") or "").rsplit(".", 1)[0]
+                    logger.info("YouTube bridge succeeded via Cobalt %s (%s) for %s.", host, mode, url)
+                    return dest, title
+                if status == "picker":
+                    items = [i for i in data.get("picker") or [] if i.get("url") and i.get("type") in {"video", "gif"}]
+                    if mode == "video" and items:
+                        dest = output_dir / "cobalt_video.mp4"
+                        _download_bridge_file(items[0]["url"], dest)
+                        if _media_ok(dest, need_video=True):
+                            return dest, ""
+                raise RuntimeError(f"cobalt status {status} {(data.get('error') or {}).get('code', '')}")
+            except Exception as exc:
+                errors.append(f"{host}: {str(exc)[:100]}")
+                logger.info("Cobalt %s attempt %d failed for %s: %s", host, attempt + 1, url, str(exc)[:150])
+    raise RuntimeError("cobalt bridge failed: " + "; ".join(errors[-3:]))
+
+
+def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dict, attempt) -> Optional[DownloadResult]:
+    for proxy in _configured_proxies():
+        for client in _YT_OFFIP_CLIENTS:
+            _clear_dir_files(output_dir)
+            try:
+                result = attempt(_offip_opts(ydl_opts, proxy, client))
+                logger.info("YouTube off-IP fallback succeeded via configured proxy %s (%s) for %s.", _proxy_label(proxy), client, url)
+                return result
+            except Exception as exc:
+                logger.info("Configured proxy %s (%s) failed for %s: %s", _proxy_label(proxy), client, url, str(exc)[:150])
+    _clear_dir_files(output_dir)
+    try:
+        path, title = _cobalt_fetch(url, output_dir, "video", quality)
+        return _single(path, title)
+    except Exception as exc:
+        logger.info("Cobalt video bridge failed for %s: %s", url, str(exc)[:200])
+    tries = 0
+    for proxy in _candidate_free_proxies():
+        if tries >= _PROXY_YTDLP_TRIES:
+            break
+        tries += 1
+        _clear_dir_files(output_dir)
+        try:
+            result = attempt(_offip_opts(ydl_opts, proxy, "ios_producer"))
+            _remember_proxy(proxy, True)
+            logger.info("YouTube off-IP fallback succeeded via free proxy %s for %s.", _proxy_label(proxy), url)
+            return result
+        except Exception as exc:
+            _remember_proxy(proxy, False)
+            logger.info("Free proxy %s failed for %s: %s", _proxy_label(proxy), url, str(exc)[:150])
+    _clear_dir_files(output_dir)
+    return None
+
+
+def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: dict, target_ext: str) -> Optional[tuple[Path, str]]:
+    def run(proxy: str, client: str) -> tuple[Path, str]:
+        with yt_dlp.YoutubeDL(_offip_opts(base_opts, proxy, client)) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+            if "entries" in info and info["entries"]:
+                info = next((e for e in info["entries"] if e), info["entries"][0])
+            return _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext), (info.get("title") or "").strip()
+
+    for proxy in _configured_proxies():
+        for client in _YT_OFFIP_CLIENTS:
+            _clear_dir_files(output_dir)
+            try:
+                path, title = run(proxy, client)
+                logger.info("YouTube off-IP fallback succeeded via configured proxy %s (%s, audio) for %s.", _proxy_label(proxy), client, url)
+                return path, title
+            except Exception as exc:
+                logger.info("Configured proxy %s (%s, audio) failed for %s: %s", _proxy_label(proxy), client, url, str(exc)[:150])
+    _clear_dir_files(output_dir)
+    try:
+        src, title = _cobalt_fetch(url, output_dir, "audio", "best")
+        if as_voice:
+            return _convert_audio(src, output_dir, True), title
+        if src.suffix.lower() != ".mp3":
+            return _convert_audio(src, output_dir, False), title
+        return src, title
+    except Exception as exc:
+        logger.info("Cobalt audio bridge failed for %s: %s", url, str(exc)[:200])
+    tries = 0
+    for proxy in _candidate_free_proxies():
+        if tries >= _PROXY_YTDLP_TRIES:
+            break
+        tries += 1
+        _clear_dir_files(output_dir)
+        try:
+            path, title = run(proxy, "ios_producer")
+            _remember_proxy(proxy, True)
+            logger.info("YouTube off-IP fallback succeeded via free proxy %s (audio) for %s.", _proxy_label(proxy), url)
+            return path, title
+        except Exception as exc:
+            _remember_proxy(proxy, False)
+            logger.info("Free proxy %s failed for %s: %s", _proxy_label(proxy), url, str(exc)[:150])
+    _clear_dir_files(output_dir)
+    return None
+
+
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
     if is_soundcloud_url(url):
@@ -1060,6 +1384,13 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
                 return _pytubefix_video(url, output_dir, quality)
             except Exception as ptb_exc:
                 logger.info("pytubefix video fallback failed for %s: %s", url, str(ptb_exc)[:200])
+            _clear_dir_files(output_dir)
+            try:
+                offip = _youtube_offip_video(url, output_dir, quality, ydl_opts, _attempt)
+                if offip:
+                    return offip
+            except Exception as off_exc:
+                logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
             _clear_dir_files(output_dir)
             raise exc
         if not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
@@ -1145,7 +1476,16 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
                 except Exception as ptb_exc:
                     logger.info("pytubefix audio fallback failed for %s: %s", url, str(ptb_exc)[:200])
                 _clear_dir_files(output_dir)
-                raise exc
+                offip = None
+                try:
+                    offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
+                except Exception as off_exc:
+                    logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
+                if not offip:
+                    _clear_dir_files(output_dir)
+                    raise exc
+                # ادامه در بخش تبدیل ویس به .ogg پایین‌تر
+                file_path, title = offip
         elif not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
             raise
         else:
