@@ -20,8 +20,11 @@ from telegram.ext import ContextTypes
 
 from app.config import (
     ALLOWED_USER_IDS,
+    BOT_API_MAX_BYTES,
     MAX_CONCURRENT_DOWNLOADS,
     TELEGRAM_MAX_BYTES,
+    effective_max_bytes,
+    is_mtproto_enabled,
     required_channel,
     required_channel_url,
 )
@@ -42,6 +45,7 @@ from app.downloader import (
     probe_media,
 )
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, t
+from app import mtproto_uploader
 from app.keyboards import (
     audio_only_keyboard,
     force_join_keyboard,
@@ -723,6 +727,20 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str) ->
     return [r for r in refs if r]
 
 
+def _mtproto_kind(media_type: str, file_path: Path) -> str:
+    """نوع ارسال MTProto، هم‌راستا با شاخه‌های ارسال Bot API."""
+    suffix = file_path.suffix.lower()
+    if media_type == "video" and suffix in VIDEO_EXTS:
+        return "video"
+    if media_type == "voice":
+        return "voice"
+    if media_type == "audio":
+        return "audio"
+    if media_type == "video" and suffix in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}:
+        return "audio"
+    return "document"
+
+
 async def _process_download(
     query,
     context: ContextTypes.DEFAULT_TYPE,
@@ -789,7 +807,35 @@ async def _process_download(
             file_size = file_path.stat().st_size
             ext = file_path.suffix.lower()
 
-            if file_size > TELEGRAM_MAX_BYTES:
+            upload_limit = effective_max_bytes()
+            mtproto_sent = False
+
+            if file_size > BOT_API_MAX_BYTES and is_mtproto_enabled() and file_size <= upload_limit:
+                # فایل بزرگ‌تر از سقف Bot API: بدون فشرده‌سازی و با همان کیفیت انتخابی، مستقیم با MTProto (تا ~۲ گیگابایت)
+                sent_kind = _mtproto_kind(media_type, file_path)
+                await safe_edit_message_text(query, t(lang, "uploading_large", size=f"{file_size / 1048576:.0f}"))
+                try:
+                    await mtproto_uploader.send_large_file(
+                        chat_id=chat_id,
+                        file_path=file_path,
+                        kind=sent_kind,
+                        caption=caption,
+                        parse_mode=None,
+                        title="@RadoSave_bot",
+                    )
+                    mtproto_sent = True
+                    logger.info("Sent large file via MTProto: %s (%s/%s, %.1f MB)", url, media_type, quality, file_size / 1048576)
+                except Exception as exc:
+                    logger.warning("MTProto large upload failed for %s: %s: %s; falling back to compression.", url, type(exc).__name__, str(exc)[:200])
+
+            if mtproto_sent:
+                try:
+                    await query.message.delete()
+                except TelegramError:
+                    pass
+                return
+
+            if file_size > BOT_API_MAX_BYTES:
                 if media_type == "video" and ext in VIDEO_EXTS:
                     await safe_edit_message_text(query, t(lang, "compressing_video"))
                     max_h = int(quality) if quality.isdigit() else None
@@ -803,7 +849,7 @@ async def _process_download(
                     )
 
                 file_size = file_path.stat().st_size
-                if file_size > TELEGRAM_MAX_BYTES:
+                if file_size > BOT_API_MAX_BYTES:
                     await safe_edit_message_text(query, t(lang, "still_too_large"))
                     return
 

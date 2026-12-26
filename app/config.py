@@ -29,6 +29,25 @@ ALLOWED_USER_IDS = {
 
 # محدودیت ۵۰ مگابایتی آپلود Bot API تلگرام
 TELEGRAM_MAX_BYTES = 49 * 1024 * 1024  # 49 MB برای حاشیه امن
+BOT_API_MAX_BYTES = TELEGRAM_MAX_BYTES  # سقف آپلود سریع Bot API (python-telegram-bot)
+MTPROTO_MAX_BYTES = 1950 * 1024 * 1024  # سقف آپلود مستقیم MTProto (~2 GB با حاشیه امن)
+
+
+def is_mtproto_enabled() -> bool:
+    """آپلود بزرگ MTProto فقط وقتی TELEGRAM_API_ID و TELEGRAM_API_HASH هر دو تنظیم شده باشند."""
+    return bool(os.getenv("TELEGRAM_API_ID", "").strip() and os.getenv("TELEGRAM_API_HASH", "").strip())
+
+
+def effective_max_bytes() -> int:
+    """سقف حجم فایل قابل ارسال: ~1.95 GB با MTProto، وگرنه 49 MB (Bot API)."""
+    return MTPROTO_MAX_BYTES if is_mtproto_enabled() else BOT_API_MAX_BYTES
+
+
+def effective_source_max_bytes() -> int:
+    """سقف حجم فایل خام دانلودی: با MTProto حداقل به اندازه سقف ارسال (~1.95 GB)."""
+    if is_mtproto_enabled():
+        return max(MAX_SOURCE_BYTES, MTPROTO_MAX_BYTES)
+    return MAX_SOURCE_BYTES
 COMPRESS_TARGET_MB = 45.0              # هدف فشرده‌سازی ویدیو
 MAX_SOURCE_BYTES = 500 * 1024 * 1024   # حداکثر حجم فایل خام دانلودی (500 MB)
 LINK_TTL_SECONDS = 1800                # اعتبار دکمه‌های هر لینک (۳۰ دقیقه)

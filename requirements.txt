@@ -4,3 +4,5 @@ pytubefix>=11.5.0
 PySocks>=1.7.1
 aiohttp>=3.9
 bgutil-ytdlp-pot-provider==2.0.2
+telethon>=1.36
+cryptg>=0.4

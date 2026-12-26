@@ -76,6 +76,25 @@ def _log_startup_diagnostics() -> None:
 threading.Thread(target=_log_startup_diagnostics, name="startup-diagnostics", daemon=True).start()
 
 
+def _log_mtproto_status() -> None:
+    """وضعیت آپلود بزرگ MTProto (فقط فعال/غیرفعال و سقف حجم؛ هیچ مقدار محرمانه‌ای لاگ نمی‌شود)."""
+    try:
+        from app.config import effective_max_bytes, is_mtproto_enabled
+        if is_mtproto_enabled():
+            import telethon
+            logger.info(
+                "MTProto large upload: enabled (Telethon %s, upload limit %.0f MB, Bot API upload up to %.0f MB).",
+                telethon.__version__, effective_max_bytes() / 1048576, 49,
+            )
+        else:
+            logger.info("MTProto large upload: disabled (TELEGRAM_API_ID/TELEGRAM_API_HASH not set); upload limit %.0f MB.", effective_max_bytes() / 1048576)
+    except Exception as exc:
+        logger.warning("MTProto startup check failed: %s", type(exc).__name__)
+
+
+_log_mtproto_status()
+
+
 class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self.send_response(200)

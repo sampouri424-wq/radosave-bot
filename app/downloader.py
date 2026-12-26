@@ -16,7 +16,8 @@ from typing import Optional
 
 import yt_dlp
 
-from app.config import COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, TELEGRAM_MAX_BYTES, cookies_dir, global_cookies_file
+from app.config import (COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, cookies_dir, global_cookies_file,
+                        effective_max_bytes, effective_source_max_bytes)
 
 logger = logging.getLogger("tg-downloader-bot.downloader")
 
@@ -292,7 +293,7 @@ def _download_media_to(
                             logger.info("Fallback: URL is not an accepted media type (content-type %s).", ctype)
                             return None
                     total += len(chunk)
-                    if total > MAX_SOURCE_BYTES:
+                    if total > effective_source_max_bytes():
                         logger.info("Fallback: media exceeds MAX_SOURCE_BYTES.")
                         return None
                     fh.write(chunk)
@@ -539,11 +540,23 @@ def _download_raw(url: str, dest: Path, referer: str = "") -> Optional[Path]:
     if referer:
         headers["Referer"] = referer
     req = urllib.request.Request(url, headers=headers)
-    with _http_opener().open(req, timeout=60) as resp:
-        data = resp.read(MAX_SOURCE_BYTES + 1)
-    if not data or len(data) > MAX_SOURCE_BYTES:
+    limit = effective_source_max_bytes()
+    total = 0
+    # قطعه‌قطعه روی دیسک نوشته می‌شود تا فایل‌های بزرگ RAM رندر (۵۱۲ مگابایت) را پر نکنند.
+    with _http_opener().open(req, timeout=60) as resp, dest.open("wb") as fh:
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                fh.close()
+                dest.unlink(missing_ok=True)
+                return None
+            fh.write(chunk)
+    if total <= 0:
+        dest.unlink(missing_ok=True)
         return None
-    dest.write_bytes(data)
     return dest
 
 
@@ -1345,7 +1358,7 @@ def _download_bridge_file(url: str, dest: Path, timeout: Optional[float] = None)
             if not chunk:
                 break
             total += len(chunk)
-            if total > MAX_SOURCE_BYTES:
+            if total > effective_source_max_bytes():
                 raise RuntimeError("bridge file exceeds max source size")
             f.write(chunk)
     if not dest.is_file() or dest.stat().st_size < 1024:
@@ -1491,9 +1504,9 @@ def _cobalt_video_with_stepdown(url: str, output_dir: Path, quality: str) -> tup
     برگردانده می‌شود تا هندلر در صورت نیاز با ffmpeg (ultrafast) فشرده کند."""
     path, title = _cobalt_fetch(url, output_dir, "video", quality)
     size = path.stat().st_size
-    if size <= TELEGRAM_MAX_BYTES:
+    if size <= effective_max_bytes():
         return path, title
-    logger.info("Cobalt video is %.1f MB (>49 MB) at quality %s for %s; stepping down quality via Cobalt.", size / 1048576, quality, url)
+    logger.info("Cobalt video is %.1f MB (>%.0f MB limit) at quality %s for %s; stepping down quality via Cobalt.", size / 1048576, effective_max_bytes() / 1048576, quality, url)
     best_path, best_size = path, size
     for lower in _cobalt_stepdown_qualities(quality):
         try:
@@ -1510,7 +1523,7 @@ def _cobalt_video_with_stepdown(url: str, output_dir: Path, quality: str) -> tup
             title = title or cand_title
         elif cand != best_path:
             cand.unlink(missing_ok=True)
-        if best_size <= TELEGRAM_MAX_BYTES:
+        if best_size <= effective_max_bytes():
             logger.info("Cobalt step-down succeeded at %s (%.1f MB) for %s.", lower, best_size / 1048576, url)
             break
     return best_path, title
@@ -1729,7 +1742,7 @@ def _download_direct_media(media_url: str, dest: Path, timeout: float = 90) -> P
             if not chunk:
                 break
             total += len(chunk)
-            if total > MAX_SOURCE_BYTES:
+            if total > effective_source_max_bytes():
                 raise RuntimeError("media exceeds max source size")
             f.write(chunk)
     if not dest.is_file() or dest.stat().st_size < 512:
@@ -1839,7 +1852,7 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
         "format": _build_video_format(quality),
         "merge_output_format": "mp4",
         "noplaylist": not is_instagram_url(url),
-        "max_filesize": MAX_SOURCE_BYTES,
+        "max_filesize": effective_source_max_bytes(),
         "quiet": True,
         "no_warnings": True,
         "socket_timeout": 30,
@@ -1976,7 +1989,7 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
         "format": "bestaudio/best",
         "noplaylist": True,
-        "max_filesize": MAX_SOURCE_BYTES,
+        "max_filesize": effective_source_max_bytes(),
         "quiet": True,
         "no_warnings": True,
         "socket_timeout": 30,
