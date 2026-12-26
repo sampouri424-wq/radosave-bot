@@ -37,14 +37,23 @@ from app.downloader import (
     probe_media,
 )
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, t
-from app.keyboards import audio_only_keyboard, force_join_keyboard, language_keyboard, media_type_keyboard, video_quality_keyboard
-from app.storage import LinkStore, UserLangStore
+from app.keyboards import (
+    audio_only_keyboard,
+    force_join_keyboard,
+    language_keyboard,
+    link_prompt_keyboard,
+    media_type_keyboard,
+    platform_keyboard,
+    video_quality_keyboard,
+)
+from app.storage import LinkStore, PendingDownload, UserFlowStore, UserLangStore
 
 logger = logging.getLogger("tg-downloader-bot.handlers")
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 link_store = LinkStore()
 lang_store = UserLangStore(os.getenv("USER_LANGS_FILE", "/app/data/user_langs.json"))
+flow_store = UserFlowStore()
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
 
@@ -117,19 +126,24 @@ async def send_force_join_prompt(message, lang: str) -> None:
     )
 
 
+def language_selection_text() -> str:
+    """پیام دوزبانه انتخاب زبان (فارسی بالا، انگلیسی پایین)."""
+    return t("fa", "choose_lang")
+
+
+async def show_platform_menu_message(message, lang: str) -> None:
+    await message.reply_text(t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """گام ۱: انتخاب زبان — بدون جوین اجباری."""
     user_id = update.effective_user.id if update.effective_user else None
     if not update.effective_message or not is_authorized(user_id):
         return
-
-    lang = get_user_lang(user_id)
     await update.effective_message.reply_text(
-        t(lang, "start"),
-        parse_mode="Markdown",
+        language_selection_text(),
         reply_markup=language_keyboard(),
     )
-    if await must_join_channel(context, user_id):
-        await send_force_join_prompt(update.effective_message, lang)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -142,18 +156,18 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def lang_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """نمایش صفحه انتخاب زبان؛ بعد از انتخاب، منوی پلتفرم‌ها نشان داده می‌شود."""
     user_id = update.effective_user.id if update.effective_user else None
     if not update.effective_message or not is_authorized(user_id):
         return
-
-    lang = get_user_lang(user_id)
     await update.effective_message.reply_text(
-        t(lang, "choose_lang"),
+        language_selection_text(),
         reply_markup=language_keyboard(),
     )
 
 
 async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """گام ۳: دریافت لینک (حتی بدون انتخاب پلتفرم) و نمایش منوی نوع/کیفیت — بدون جوین اجباری."""
     message = update.effective_message
     if not message or not message.text:
         return
@@ -162,10 +176,6 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     lang = get_user_lang(user_id)
     if not is_authorized(user_id):
         await message.reply_text(t(lang, "unauthorized"))
-        return
-
-    if await must_join_channel(context, user_id):
-        await send_force_join_prompt(message, lang)
         return
 
     if user_id and user_id in _awaiting_cookies:
@@ -198,6 +208,45 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
+async def _gate_or_download(
+    query,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    lang: str,
+    url: str,
+    media_type: str,
+    quality: str,
+) -> None:
+    """گام ۴: جوین اجباری درست قبل از دانلود. اگر عضو نیست، دانلود در انتظار ذخیره می‌شود."""
+    if await must_join_channel(context, user_id):
+        msg = query.message
+        flow_store.set_pending(
+            user_id,
+            PendingDownload(
+                url=url,
+                media_type=media_type,
+                quality=quality,
+                user_id=user_id,
+                chat_id=getattr(msg, "chat_id", None),
+                message_id=getattr(msg, "message_id", None),
+            ),
+        )
+        await safe_edit_message_text(
+            query,
+            t(lang, "force_join_prompt", channel=required_channel or ""),
+            reply_markup=_force_join_markup(lang),
+        )
+        return
+    await _process_download(
+        query=query,
+        context=context,
+        url=url,
+        media_type=media_type,
+        quality=quality,
+        lang=lang,
+    )
+
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query or not query.data:
@@ -212,33 +261,66 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     parts = query.data.split(":")
     action = parts[0]
 
-    # بررسی عضویت بعد از زدن «عضو شدم»
+    # گام ۵: بررسی عضویت -> اگر عضو شده و دانلود در انتظار دارد، خودکار دانلود و ارسال
     if query.data == "check_join":
         if await must_join_channel(context, user_id):
-            await query.answer(t(lang, "force_join_not_yet"), show_alert=True)
+            await query.answer(
+                t(lang, "force_join_not_yet", channel=required_channel or ""),
+                show_alert=True,
+            )
             return
-        await query.answer("✅")
-        await safe_edit_message_text(query, t(lang, "force_join_verified"))
+        pending = flow_store.pop_pending(user_id)
+        if pending is None:
+            await query.answer("✅")
+            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+            return
+        await query.answer(t(lang, "pending_starting"))
+        media_type, quality = pending.media_type, pending.quality
+        if media_type == "video" and is_soundcloud_url(pending.url):
+            media_type, quality = "audio", "audio"
+        await _process_download(
+            query=query,
+            context=context,
+            url=pending.url,
+            media_type=media_type,
+            quality=quality,
+            lang=lang,
+        )
         return
 
-    # تغییر زبان (فارسی / انگلیسی)
+    # گام ۱ -> گام ۲: انتخاب زبان، ذخیره، و نمایش منوی پلتفرم‌ها
     if action == "lang" and len(parts) == 2 and parts[1] in SUPPORTED_LANGS:
         new_lang = parts[1]
         lang_store.set(user_id, new_lang)
         await query.answer("✅")
-        await safe_edit_message_text(query, 
-            f"{t(new_lang, 'lang_updated')}\n\n{t(new_lang, 'start')}",
-            parse_mode="Markdown",
-            reply_markup=language_keyboard(),
-        )
-        if await must_join_channel(context, user_id):
-            await send_force_join_prompt(query.message, new_lang)
+        await safe_edit_message_text(query, t(new_lang, "platform_menu"), reply_markup=platform_keyboard(new_lang))
         return
 
-    # جوین اجباری برای بقیه دکمه‌ها (انتخاب نوع، کیفیت، لغو، بازگشت)
-    if await must_join_channel(context, user_id):
-        await query.answer(t(lang, "force_join_not_yet"), show_alert=True)
-        await send_force_join_prompt(query.message, lang)
+    if action == "menu" and len(parts) == 2:
+        if parts[1] == "lang":
+            await query.answer()
+            await safe_edit_message_text(query, language_selection_text(), reply_markup=language_keyboard())
+            return
+        if parts[1] == "platforms":
+            await query.answer()
+            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+            return
+
+    # گام ۲ -> گام ۳: انتخاب پلتفرم و درخواست لینک
+    if action == "plat" and len(parts) == 2:
+        platform = parts[1]
+        from app.storage import PLATFORMS
+        if platform not in PLATFORMS:
+            await query.answer(t(lang, "invalid_option"))
+            return
+        if user_id:
+            flow_store.set_platform(user_id, platform)
+        await query.answer()
+        await safe_edit_message_text(
+            query,
+            t(lang, "send_link_prompt", platform=t(lang, f"plat_{platform}")),
+            reply_markup=link_prompt_keyboard(lang),
+        )
         return
 
     if action == "cancel" and len(parts) == 2:
@@ -269,7 +351,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 reply_markup=audio_only_keyboard(token, lang),
             )
             return
-        await safe_edit_message_text(query, 
+        await safe_edit_message_text(query,
             t(lang, "choose_type"),
             reply_markup=media_type_keyboard(token, lang),
         )
@@ -290,19 +372,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             # ساندکلود ویدیو ندارد: به‌جای منوی کیفیت، فایل MP3 فرستاده می‌شود
             link_store.pop(token)
             await query.answer(t(lang, "starting_audio"))
-            await _process_download(
-                query=query,
-                context=context,
-                url=item.url,
-                media_type="audio",
-                quality="audio",
-                lang=lang,
-            )
+            await _gate_or_download(query, context, user_id, lang, item.url, "audio", "audio")
             return
 
         if media_type == "video":
+            # فقط منوی کیفیت؛ جوین اجباری بعد از انتخاب کیفیت بررسی می‌شود
             await query.answer()
-            await safe_edit_message_text(query, 
+            await safe_edit_message_text(query,
                 t(lang, "choose_quality"),
                 reply_markup=video_quality_keyboard(token, lang),
             )
@@ -311,14 +387,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if media_type in {"voice", "audio"}:
             link_store.pop(token)
             await query.answer(t(lang, "starting_audio"))
-            await _process_download(
-                query=query,
-                context=context,
-                url=item.url,
-                media_type=media_type,
-                quality="audio",
-                lang=lang,
-            )
+            await _gate_or_download(query, context, user_id, lang, item.url, media_type, "audio")
             return
 
     if action == "dl" and len(parts) == 4:
@@ -336,17 +405,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer(t(lang, "starting_download"))
         if media_type == "video" and is_soundcloud_url(item.url):
             media_type, quality = "audio", "audio"
-        await _process_download(
-            query=query,
-            context=context,
-            url=item.url,
-            media_type=media_type,
-            quality=quality,
-            lang=lang,
-        )
+        await _gate_or_download(query, context, user_id, lang, item.url, media_type, quality)
         return
 
     await query.answer(t(lang, "invalid_option"))
+
+
 
 
 TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024  # سقف ارسال عکس در Bot API

@@ -81,3 +81,44 @@ class UserLangStore:
             return
         self._langs[str(user_id)] = lang
         self._save()
+
+
+
+PLATFORMS = {"instagram", "tiktok", "youtube", "threads", "x", "soundcloud"}
+
+
+@dataclass
+class PendingDownload:
+    """دانلودی که کاربر انتخاب کرده ولی هنوز عضو کانال نشده است."""
+    url: str
+    media_type: str
+    quality: str
+    user_id: int
+    chat_id: Optional[int] = None
+    message_id: Optional[int] = None
+
+
+class UserFlowStore:
+    """وضعیت جریان کاربر: پلتفرم انتخاب‌شده و دانلود در انتظار عضویت (در حافظه)."""
+
+    def __init__(self) -> None:
+        self._platforms: dict[int, str] = {}
+        self._pending: dict[int, PendingDownload] = {}
+
+    def set_platform(self, user_id: int, platform: str) -> None:
+        if platform in PLATFORMS:
+            self._platforms[user_id] = platform
+
+    def get_platform(self, user_id: Optional[int]) -> Optional[str]:
+        if user_id is None:
+            return None
+        return self._platforms.get(user_id)
+
+    def set_pending(self, user_id: int, pending: PendingDownload) -> None:
+        self._pending[user_id] = pending
+
+    def get_pending(self, user_id: int) -> Optional[PendingDownload]:
+        return self._pending.get(user_id)
+
+    def pop_pending(self, user_id: int) -> Optional[PendingDownload]:
+        return self._pending.pop(user_id, None)

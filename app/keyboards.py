@@ -2,6 +2,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.i18n import t
 
+PLATFORM_ORDER = ["instagram", "tiktok", "youtube", "threads", "x", "soundcloud"]
+
 
 def language_keyboard() -> InlineKeyboardMarkup:
     """دکمه‌های انتخاب زبان فارسی / انگلیسی."""
@@ -12,6 +14,27 @@ def language_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🇬🇧 English", callback_data="lang:en"),
             ]
         ]
+    )
+
+
+def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """منوی انتخاب پلتفرم: ۶ پلتفرم (دو دکمه در هر ردیف) + تغییر زبان."""
+    rows = []
+    for i in range(0, len(PLATFORM_ORDER), 2):
+        rows.append(
+            [
+                InlineKeyboardButton(t(lang, f"plat_{p}"), callback_data=f"plat:{p}")
+                for p in PLATFORM_ORDER[i:i + 2]
+            ]
+        )
+    rows.append([InlineKeyboardButton(t(lang, "btn_change_lang"), callback_data="menu:lang")])
+    return InlineKeyboardMarkup(rows)
+
+
+def link_prompt_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """دکمه بازگشت به منوی پلتفرم‌ها زیر پیام «لینک رو بفرست»."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(t(lang, "btn_back_menu"), callback_data="menu:platforms")]]
     )
 
 
