@@ -831,6 +831,135 @@ def _platform_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# YouTube cookie-free fallback
+# ---------------------------------------------------------------------------
+# روی آی‌پی دیتاسنتر (مثل Render فرانکفورت) کلاینت‌های پیش‌فرض yt-dlp برای یوتیوب
+# خطای «Sign in to confirm you're not a bot» می‌دهند. اگر تلاش عادی (با کوکی، اگر
+# کاربر/سرور کوکی داشته باشد) شکست بخورد، همان yt-dlp با کلاینت‌های دیگری از
+# پلیر یوتیوب و بدون کوکی امتحان می‌شود (ios_producer روی همین سرور H.264/AAC
+# تمیز داد و به JS runtime نیاز ندارد). اگر همه شکست خوردند، pytubefix (در صورت
+# نصب بودن) به عنوان لایه‌ی آخر امتحان می‌شود.
+
+_YOUTUBE_HOSTS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+    "youtu.be", "www.youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com",
+}
+_YT_FALLBACK_CLIENTS = ("ios_producer", "tv_embedded", "visionos", "android_music", "android_creator")
+_YT_PYTUBEFIX_CLIENTS = ("ANDROID_VR", "VISION_OS")
+
+
+def is_youtube_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _YOUTUBE_HOSTS or host.endswith(".youtube.com")
+
+
+def _clear_dir_files(output_dir: Path) -> None:
+    for p in output_dir.iterdir():
+        try:
+            if p.is_file():
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _yt_client_opts(ydl_opts: dict, client: str) -> dict:
+    """همان تنظیمات، ولی بدون کوکی و با کلاینت مشخص پلیر یوتیوب."""
+    opts = dict(ydl_opts)
+    opts.pop("cookiefile", None)
+    opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+    return opts
+
+
+def _height_of(stream) -> int:
+    res = getattr(stream, "resolution", None) or ""
+    return int(res[:-1]) if res.endswith("p") and res[:-1].isdigit() else 0
+
+
+def _pytubefix_objects(url: str):
+    """هر کلاینت pytubefix که فهرست استریم بدهد (ANDROID_VR، بعد VISION_OS)."""
+    from pytubefix import YouTube  # اختیاری
+    found = []
+    for client in _YT_PYTUBEFIX_CLIENTS:
+        try:
+            yt = YouTube(url, client=client, proxies={"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None)
+            streams = yt.streams
+            if len(streams):
+                found.append((yt, streams, client))
+        except Exception as exc:
+            logger.info("pytubefix %s failed for %s: %s", client, url, str(exc)[:150])
+    if not found:
+        raise RuntimeError("pytubefix could not extract streams")
+    return found
+
+
+def _abr(stream) -> int:
+    raw = (getattr(stream, "abr", None) or "0kbps").replace("kbps", "").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
+def _pytubefix_video(url: str, output_dir: Path, quality: str) -> DownloadResult:
+    max_h = int(quality) if quality in {"480", "720", "1080"} else 10_000
+    errors = []
+    for yt, streams, client in _pytubefix_objects(url):
+        vid = yt.video_id
+        title = (getattr(yt, "title", "") or "").strip()
+        # اول ترکیب ویدیو+صدا (کیفیت انتخابی)، اگر نشد فایل progressive
+        videos = [s for s in streams.filter(only_video=True) if _height_of(s) <= max_h]
+        videos.sort(key=lambda s: (_height_of(s), 1 if "avc" in (s.video_codec or "") else 0), reverse=True)
+        audios = sorted(streams.filter(only_audio=True), key=lambda s: (1 if s.subtype in {"mp4", "m4a"} else 0, _abr(s)), reverse=True)
+        if videos and audios:
+            v, a = videos[0], audios[0]
+            try:
+                vp = Path(v.download(output_path=str(output_dir), filename=f"{vid}_ptb_v.{v.subtype}", skip_existing=False, timeout=60))
+                ap = Path(a.download(output_path=str(output_dir), filename=f"{vid}_ptb_a.{a.subtype}", skip_existing=False, timeout=60))
+                out = output_dir / f"{vid}_ptb.mp4"
+                copy_v = v.subtype == "mp4" and "avc" in (v.video_codec or "")
+                cmd = ["ffmpeg", "-y", "-i", str(vp), "-i", str(ap), "-map", "0:v:0", "-map", "1:a:0"]
+                cmd += ["-c:v", "copy"] if copy_v else ["-c:v", "libx264", "-preset", "veryfast"]
+                cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)]
+                subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=900)
+                vp.unlink(missing_ok=True)
+                ap.unlink(missing_ok=True)
+                logger.info("YouTube fallback succeeded via pytubefix/%s (merged %s) for %s.", client, v.resolution, url)
+                return _single(out, title)
+            except Exception as exc:
+                errors.append(f"{client} merge: {str(exc)[:100]}")
+                _clear_dir_files(output_dir)
+        progressive = [s for s in streams.filter(progressive=True, file_extension="mp4") if _height_of(s) <= max_h]             or list(streams.filter(progressive=True, file_extension="mp4"))
+        if progressive:
+            best = max(progressive, key=_height_of)
+            try:
+                path = Path(best.download(output_path=str(output_dir), filename=f"{vid}_ptb.mp4", skip_existing=False, timeout=60))
+                logger.info("YouTube fallback succeeded via pytubefix/%s (progressive %s) for %s.", client, best.resolution, url)
+                return _single(path, title)
+            except Exception as exc:
+                errors.append(f"{client} progressive: {str(exc)[:100]}")
+                _clear_dir_files(output_dir)
+    raise RuntimeError("pytubefix video failed: " + "; ".join(errors))
+
+
+def _pytubefix_audio(url: str, output_dir: Path, as_voice: bool) -> tuple[Path, str]:
+    errors = []
+    for yt, streams, client in _pytubefix_objects(url):
+        audios = list(streams.filter(only_audio=True)) or list(streams.filter(progressive=True))
+        audios.sort(key=_abr, reverse=True)
+        for a in audios[:3]:
+            try:
+                src = Path(a.download(output_path=str(output_dir), filename=f"{yt.video_id}_ptb_src.{a.subtype}", skip_existing=False, timeout=60))
+                out = _convert_audio(src, output_dir, as_voice)
+                src.unlink(missing_ok=True)
+                logger.info("YouTube fallback succeeded via pytubefix/%s (audio) for %s.", client, url)
+                return out, (getattr(yt, "title", "") or "").strip()
+            except Exception as exc:
+                errors.append(f"{client} {a.itag}: {str(exc)[:80]}")
+                _clear_dir_files(output_dir)
+    raise RuntimeError("pytubefix audio failed: " + "; ".join(errors))
+
+
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
     ydl_opts = {
@@ -848,8 +977,8 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
     }
     _apply_common_opts(ydl_opts, user_id)
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    def _attempt(opts: dict) -> DownloadResult:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
             if not info:
                 raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
@@ -865,9 +994,35 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
                 if alt and alt.photos_only:
                     return alt
             return result
+
+    try:
+        return _attempt(ydl_opts)
     except PostUnavailableError:
         raise
     except Exception as exc:
+        if is_youtube_url(url):
+            logger.warning("yt-dlp failed for YouTube %s (%s); trying cookie-free clients.", url, str(exc)[:200])
+            had_cookies = "cookiefile" in ydl_opts
+            clients = (["default"] if had_cookies else []) + list(_YT_FALLBACK_CLIENTS)
+            for client in clients:
+                _clear_dir_files(output_dir)
+                try:
+                    opts = dict(ydl_opts)
+                    opts.pop("cookiefile", None)
+                    if client != "default":
+                        opts = _yt_client_opts(ydl_opts, client)
+                    result = _attempt(opts)
+                    logger.info("YouTube fallback succeeded via yt-dlp client %s for %s.", client, url)
+                    return result
+                except Exception as client_exc:
+                    logger.info("YouTube client %s failed for %s: %s", client, url, str(client_exc)[:200])
+            _clear_dir_files(output_dir)
+            try:
+                return _pytubefix_video(url, output_dir, quality)
+            except Exception as ptb_exc:
+                logger.info("pytubefix video fallback failed for %s: %s", url, str(ptb_exc)[:200])
+            _clear_dir_files(output_dir)
+            raise exc
         if not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
             raise
         logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
@@ -919,23 +1074,54 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     except PhotoOnlyError:
         raise
     except Exception as exc:
-        if not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
+        if is_youtube_url(url):
+            logger.warning("yt-dlp failed for YouTube %s (%s); trying cookie-free clients.", url, str(exc)[:200])
+            had_cookies = "cookiefile" in ydl_opts
+            clients = (["default"] if had_cookies else []) + list(_YT_FALLBACK_CLIENTS)
+            for client in clients:
+                _clear_dir_files(output_dir)
+                try:
+                    opts = dict(ydl_opts)
+                    opts.pop("cookiefile", None)
+                    if client != "default":
+                        opts = _yt_client_opts(ydl_opts, client)
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        if not info:
+                            raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+                        if "entries" in info and info["entries"]:
+                            info = next((e for e in info["entries"] if e), info["entries"][0])
+                        title = (info.get("title") or "").strip()
+                        file_path = _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext)
+                    logger.info("YouTube fallback succeeded via yt-dlp client %s (audio) for %s.", client, url)
+                    break
+                except Exception as client_exc:
+                    logger.info("YouTube client %s failed for %s: %s", client, url, str(client_exc)[:200])
+            else:
+                _clear_dir_files(output_dir)
+                try:
+                    return _pytubefix_audio(url, output_dir, as_voice)
+                except Exception as ptb_exc:
+                    logger.info("pytubefix audio fallback failed for %s: %s", url, str(ptb_exc)[:200])
+                _clear_dir_files(output_dir)
+                raise exc
+        elif not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
             raise
-        logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
-        result = _platform_fallback(url, output_dir)
-        if not result:
-            raise
-        title = result.title
-        if result.photos_only:
-            videos = []
-            music = _slideshow_music(output_dir)
-            if not music:
-                raise PhotoOnlyError(url)
-            return _convert_audio(music, output_dir, as_voice), title
-        video_items = [i for i in result.items if i.kind == "video"]
-        if not video_items:
-            raise PhotoOnlyError(url)
-        return _convert_audio(video_items[0].path, output_dir, as_voice), title
+        else:
+                logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
+                result = _platform_fallback(url, output_dir)
+                if not result:
+                    raise
+                title = result.title
+                if result.photos_only:
+                    music = _slideshow_music(output_dir)
+                    if not music:
+                        raise PhotoOnlyError(url)
+                    return _convert_audio(music, output_dir, as_voice), title
+                video_items = [i for i in result.items if i.kind == "video"]
+                if not video_items:
+                    raise PhotoOnlyError(url)
+                return _convert_audio(video_items[0].path, output_dir, as_voice), title
 
     # برای نمایش صحیح موج صدا در تلگرام، ویس را در کانتینر .ogg با کدک libopus می‌گذاریم
     if as_voice and file_path.suffix.lower() != ".ogg":

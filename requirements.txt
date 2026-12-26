@@ -1,2 +1,3 @@
 python-telegram-bot>=21.6
-yt-dlp>=2025.1.1
+yt-dlp[default]>=2026.12.12
+pytubefix>=11.5.0
