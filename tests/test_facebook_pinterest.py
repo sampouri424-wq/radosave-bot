@@ -462,5 +462,203 @@ class IntegrationTests(unittest.TestCase):
             handlers._queue_acquire_turn = real_acquire
 
 
+# ---------------- Pinterest skips the format/quality picker and downloads directly ----------------
+class LinkMsg:
+    def __init__(self, chat_id, text):
+        self.chat_id = chat_id
+        self.message_id = 11
+        self.text = text
+        self.replies = []
+
+    async def reply_text(self, text, **kw):
+        status = StatusMsg(self.chat_id, text)
+        self.replies.append((text, kw, status))
+        return status
+
+
+class StatusMsg:
+    _next = 300
+
+    def __init__(self, chat_id, text):
+        StatusMsg._next += 1
+        self.chat_id = chat_id
+        self.message_id = StatusMsg._next
+        self.text = text
+        self.edits = []
+        self.markups = []
+        self.deleted = False
+
+    async def edit_text(self, text, **kw):
+        self.text = text
+        self.edits.append(text)
+        self.markups.append(kw.get("reply_markup"))
+        return self
+
+    async def edit_message_text(self, text, **kw):
+        return await self.edit_text(text, **kw)
+
+    async def reply_text(self, text, **kw):
+        return StatusMsg(self.chat_id, text)
+
+    async def delete(self):
+        self.deleted = True
+
+
+class CallbackQuery:
+    def __init__(self, data, message, user):
+        self.data = data
+        self.message = message
+        self.from_user = user
+        self.answers = []
+
+    async def answer(self, *a, **kw):
+        self.answers.append(a)
+        return True
+
+    async def edit_message_text(self, text, **kw):
+        return await self.message.edit_text(text, **kw)
+
+
+def _markup_callbacks(markup):
+    if markup is None:
+        return []
+    return [b.callback_data or "" for row in markup.inline_keyboard for b in row]
+
+
+class PinterestDirectFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = FakeBot()
+        self.ctx = SimpleNamespace(bot=self.bot, user_data={})
+        handlers._runtime_archive_channel_id = ARCHIVE
+        handlers.probe_media = lambda p: {}
+        self.downloads = []
+
+        def fake_dl(url, output_dir, quality, user_id=None):
+            self.downloads.append((url, quality))
+            if "pin/111222" in url:
+                p = Path(output_dir) / "p.jpg"
+                p.write_bytes(JPG)
+                return downloader.DownloadResult([downloader.MediaItem(p, "photo")], "img")
+            p = Path(output_dir) / "v.mp4"
+            p.write_bytes(MP4)
+            return downloader.DownloadResult([downloader.MediaItem(p, "video")], "vid")
+        handlers.download_video = fake_dl
+        self._orig_member = handlers.must_join_channel
+
+    def tearDown(self):
+        handlers.must_join_channel = self._orig_member
+
+    def _send(self, uid, text):
+        msg = LinkMsg(uid, text)
+        user = SimpleNamespace(id=uid, username="pinner", full_name="Pin User")
+        update = SimpleNamespace(effective_message=msg, effective_user=user,
+                                 effective_chat=SimpleNamespace(id=uid), callback_query=None)
+        asyncio.run(handlers.handle_link_message(update, self.ctx))
+        return msg
+
+    def _assert_no_picker(self, msg):
+        for _, kw, status in msg.replies:
+            cbs = _markup_callbacks(kw.get("reply_markup"))
+            self.assertFalse(any(c.startswith(("type:", "dl:")) for c in cbs), cbs)
+            for m in status.markups:
+                cbs = _markup_callbacks(m)
+                self.assertFalse(any(c.startswith(("type:", "dl:")) for c in cbs), cbs)
+        texts = [r[0] for r in msg.replies]
+        self.assertNotIn(t("fa", "choose_type"), texts)
+        self.assertNotIn(t("en", "choose_type"), texts)
+
+    def test_pinterest_links_download_directly(self):
+        async def member(context, user_id):
+            return False
+        handlers.must_join_channel = member
+        for i, url in enumerate((
+            "https://www.pinterest.com/pin/111222/",
+            "https://pin.it/abc123",
+            "https://pinterest.co.uk/pin/333/",
+            "https://jp.pinterest.com/pin/333/",
+        )):
+            uid = 7100 + i
+            msg = self._send(uid, url)
+            self._assert_no_picker(msg)
+            self.assertEqual(msg.replies[0][0], t("fa", "pinterest_starting"), url)
+        self.assertEqual(len(self.downloads), 4)
+        self.assertTrue(all(q == "best" for _, q in self.downloads), self.downloads)
+        # image pin delivered as photo, others as video
+        self.assertTrue(any(p[0] == 7100 for p in self.bot.photos), self.bot.photos)
+        self.assertTrue(any(v[0] == 7101 for v in self.bot.videos))
+        # auto-delete scheduled + archived
+        photo_mid = [p[2] for p in self.bot.photos if p[0] == 7100][-1]
+        self.assertIn((7100, photo_mid), handlers._AUTO_DELETE_PENDING)
+        self.assertTrue(any(c["chat_id"] == ARCHIVE and c["from_chat_id"] == 7100 for c in self.bot.copies))
+
+    def test_other_platforms_still_show_picker(self):
+        msg = self._send(7200, "https://www.instagram.com/reel/abc/")
+        self.assertEqual(msg.replies[0][0], t("fa", "choose_type"))
+        cbs = _markup_callbacks(msg.replies[0][1].get("reply_markup"))
+        self.assertTrue(any(c.startswith("type:video:") for c in cbs))
+        msg = self._send(7201, "https://www.facebook.com/reel/123")
+        self.assertEqual(msg.replies[0][0], t("fa", "choose_type"))
+        msg = self._send(7202, "https://soundcloud.com/a/b")
+        cbs = _markup_callbacks(msg.replies[0][1].get("reply_markup"))
+        self.assertTrue(any(c.startswith("type:audio:") for c in cbs))
+        self.assertEqual(self.downloads, [])
+
+    def test_force_join_then_check_membership_downloads(self):
+        state = {"must": True}
+
+        async def member(context, user_id):
+            return state["must"]
+        handlers.must_join_channel = member
+        uid = 7300
+        url = "https://pin.it/joincheck"
+        msg = self._send(uid, url)
+        self._assert_no_picker(msg)
+        status = msg.replies[0][2]
+        self.assertEqual(status.text, t("fa", "force_join_prompt", channel=handlers.required_channel or ""))
+        self.assertEqual(self.downloads, [])
+        pending = handlers.flow_store.pop_pending(uid)
+        self.assertIsNotNone(pending)
+        self.assertEqual((pending.media_type, pending.quality), ("video", "best"))
+        handlers.flow_store.set_pending(uid, pending)
+
+        state["must"] = False
+        user = SimpleNamespace(id=uid, username="pinner", full_name="Pin User")
+        q = CallbackQuery("check_join", status, user)
+        update = SimpleNamespace(callback_query=q, effective_user=user, effective_message=status,
+                                 effective_chat=SimpleNamespace(id=uid))
+        asyncio.run(handlers.handle_callback(update, self.ctx))
+        self.assertEqual(self.downloads, [(url, "best")])
+        self.assertTrue(any(v[0] == uid for v in self.bot.videos))
+
+    def test_pinterest_button_prompt(self):
+        for lang in ("fa", "en"):
+            uid = 7400 if lang == "fa" else 7401
+            handlers.lang_store.set(uid, lang)
+            user = SimpleNamespace(id=uid, username="pinner", full_name="Pin User")
+            status = StatusMsg(uid, "menu")
+            q = CallbackQuery("plat:pinterest", status, user)
+            update = SimpleNamespace(callback_query=q, effective_user=user, effective_message=status,
+                                     effective_chat=SimpleNamespace(id=uid))
+            asyncio.run(handlers.handle_callback(update, self.ctx))
+            prompt = status.edits[-1]
+            self.assertEqual(prompt, t(lang, "send_link_prompt_pinterest"))
+            self.assertIn("Pinterest" if lang == "en" else "پینترست", prompt)
+            self.assertIn("GIF", prompt)
+            for bad in ("MP3", "mp3", "ویس", "Voice", "موزیک"):
+                self.assertNotIn(bad, prompt, (lang, bad))
+            cbs = _markup_callbacks(status.markups[-1])
+            self.assertFalse(any(c.startswith(("type:", "dl:")) for c in cbs))
+        # other platforms keep the generic prompt
+        uid = 7402
+        handlers.lang_store.set(uid, "fa")
+        user = SimpleNamespace(id=uid)
+        status = StatusMsg(uid, "menu")
+        q = CallbackQuery("plat:facebook", status, user)
+        asyncio.run(handlers.handle_callback(
+            SimpleNamespace(callback_query=q, effective_user=user, effective_message=status,
+                            effective_chat=SimpleNamespace(id=uid)), self.ctx))
+        self.assertEqual(status.edits[-1], t("fa", "send_link_prompt", platform=t("fa", "plat_facebook")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

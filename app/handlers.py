@@ -53,6 +53,7 @@ from app.downloader import (
     SpotifyUnsupportedError,
     SpotifyNotFoundError,
     probe_media,
+    is_pinterest_url,
 )
 from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, archive_caption, busy_message, t, user_delivery_caption
@@ -903,6 +904,27 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         url = prepared
 
+    if is_pinterest_url(url):
+        # پینترست: بدون منوی نوع فایل (ویدیو / ویس / MP3) و بدون منوی کیفیت؛ مستقیم دانلود
+        # (عکس/آلبوم -> عکس اصلی، GIF -> ویدیوی MP4، ویدیو -> بهترین کیفیت MP4).
+        # جوین اجباری مثل بقیه درست قبل از دانلود بررسی می‌شود.
+        status = await tg_retry(lambda: message.reply_text(
+            t(lang, "pinterest_starting"),
+            reply_to_message_id=message.message_id,
+        ))
+        if status is None:
+            status = message
+        await _gate_or_download(
+            _MessageQuery(status, update.effective_user),
+            context,
+            user_id or 0,
+            lang,
+            url,
+            "video",
+            "best",
+        )
+        return
+
     token = link_store.put(url=url, user_id=user_id or 0)
     if is_audio_only_url(url):
         await tg_retry(lambda: message.reply_text(
@@ -916,6 +938,20 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         reply_markup=media_type_keyboard(token, lang),
         reply_to_message_id=message.message_id,
     ))
+
+
+class _MessageQuery:
+    """پیام معمولی ربات را مثل callback query قابل ویرایش می‌کند تا جریان دانلود مستقیم (بدون دکمه) ممکن شود."""
+
+    def __init__(self, message, from_user) -> None:
+        self.message = message
+        self.from_user = from_user
+
+    async def edit_message_text(self, text: str, **kwargs):
+        return await self.message.edit_text(text, **kwargs)
+
+    async def answer(self, *args, **kwargs):
+        return True
 
 
 async def _gate_or_download(
@@ -1043,9 +1079,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if user_id:
             flow_store.set_platform(user_id, platform)
         await _safe_answer_query(query)
+        if platform == "pinterest":
+            prompt = t(lang, "send_link_prompt_pinterest")
+        else:
+            prompt = t(lang, "send_link_prompt", platform=t(lang, f"plat_{platform}"))
         await safe_edit_message_text(
             query,
-            t(lang, "send_link_prompt", platform=t(lang, f"plat_{platform}")),
+            prompt,
             reply_markup=link_prompt_keyboard(lang),
         )
         return
@@ -1073,7 +1113,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
                 return
             token = link_store.put(url=pending.url, user_id=user_id or 0)
-            if is_audio_only_url(pending.url):
+            if is_pinterest_url(pending.url):
+                # پینترست منوی نوع/کیفیت ندارد: بازگشت به منوی اصلی پلتفرم‌ها
+                await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+            elif is_audio_only_url(pending.url):
                 await safe_edit_message_text(
                     query, t(lang, "choose_type_spotify" if is_spotify_url(pending.url) else "choose_type_audio"), reply_markup=audio_only_keyboard(token, lang)
                 )
