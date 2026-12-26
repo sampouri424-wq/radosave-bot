@@ -19,6 +19,7 @@ from app.handlers import (
     cookies_command,
     handle_callback,
     handle_cookie_document,
+    handle_archive_channel_post,
     handle_link_message,
     help_command,
     lang_command,
@@ -169,6 +170,8 @@ def build_application() -> Application:
         & ~filters.COMMAND,
         route_media_message,
     ))
+    # پست‌های کانال: فقط دستور /setarchive برای اتصال کانال خصوصی آرشیو
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, handle_archive_channel_post))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_error_handler(on_error)
     return app
@@ -244,6 +247,7 @@ async def run_webhook(base_url: str) -> None:
             url=webhook_url,
             secret_token=secret_token,
             drop_pending_updates=False,
+            allowed_updates=Update.ALL_TYPES,
         )
         logger.info("Bot started in webhook mode at %s", webhook_url)
 

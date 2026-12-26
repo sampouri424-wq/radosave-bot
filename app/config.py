@@ -20,6 +20,20 @@ def _admin_chat_id() -> int:
 
 ADMIN_CHAT_ID = _admin_chat_id()
 
+# کانال خصوصی آرشیو (اختیاری): فایل‌های بزرگ‌تر از ۴۹ مگابایت یک بار آنجا ذخیره می‌شوند
+# و برای درخواست‌های بعدی با copyMessage از همان کانال برای کاربر کپی می‌شوند.
+def _archive_channel_id():
+    raw = os.getenv("ARCHIVE_CHANNEL_ID", "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+ARCHIVE_CHANNEL_ID = _archive_channel_id()
+
 ALLOWED_USER_IDS_RAW = os.getenv("ALLOWED_USER_IDS", "").strip()
 ALLOWED_USER_IDS = {
     int(uid.strip())

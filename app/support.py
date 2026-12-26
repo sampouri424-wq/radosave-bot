@@ -329,7 +329,9 @@ def _chat_id(update: Update) -> Optional[int]:
 
 
 async def route_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    from app.handlers import handle_link_message
+    from app.handlers import handle_link_message, maybe_bind_archive_from_forward
+    if await maybe_bind_archive_from_forward(update, context):
+        return
     message = update.effective_message
     if message and _chat_id(update) == ADMIN_CHAT_ID and message.reply_to_message:
         await handle_admin_reply(update, context)
@@ -345,7 +347,9 @@ async def route_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def route_document_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    from app.handlers import handle_cookie_document
+    from app.handlers import handle_cookie_document, maybe_bind_archive_from_forward
+    if await maybe_bind_archive_from_forward(update, context):
+        return
     message = update.effective_message
     if message and _chat_id(update) == ADMIN_CHAT_ID and message.reply_to_message:
         await handle_admin_reply(update, context)
@@ -358,6 +362,9 @@ async def route_document_message(update: Update, context: ContextTypes.DEFAULT_T
 
 async def route_media_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """عکس، ویدیو، ویس، صدا، استیکر و ... (قبلاً هندلری نداشت)."""
+    from app.handlers import maybe_bind_archive_from_forward
+    if await maybe_bind_archive_from_forward(update, context):
+        return
     message = update.effective_message
     if message and _chat_id(update) == ADMIN_CHAT_ID and message.reply_to_message:
         await handle_admin_reply(update, context)

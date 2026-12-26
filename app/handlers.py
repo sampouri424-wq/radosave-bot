@@ -21,6 +21,7 @@ from telegram.ext import ContextTypes
 from app.config import (
     ADMIN_CHAT_ID,
     ALLOWED_USER_IDS,
+    ARCHIVE_CHANNEL_ID,
     BOT_API_MAX_BYTES,
     MAX_CONCURRENT_DOWNLOADS,
     TELEGRAM_MAX_BYTES,
@@ -126,7 +127,7 @@ def file_id_cache_get(key: tuple) -> Optional[list]:
         if not entry:
             return None
         stored_at, items = entry
-        if now - stored_at > _FILE_ID_CACHE_TTL:
+        if now - stored_at > _FILE_ID_CACHE_TTL and not (items and _is_archive_copy_ref(items[0])):
             _file_id_cache.pop(key, None)
             return None
         _file_id_cache.move_to_end(key)
@@ -231,6 +232,188 @@ async def _send_cached(context, chat_id: int, items: list, caption: str) -> bool
             await context.bot.send_document(chat_id=chat_id, document=fid, caption=cap)
     return True
 
+
+# ---------- کانال خصوصی آرشیو: کش دائمی فایل‌های بزرگ‌تر از ۴۹ مگابایت ----------
+# فایل بزرگ یک بار با MTProto در کانال خصوصی آرشیو آپلود می‌شود و سپس با copyMessage
+# (بدون تگ فوروارد و بدون نام کانال) برای کاربر فرستاده می‌شود. درخواست‌های بعدی همان لینک
+# مستقیم از کانال آرشیو کپی می‌شوند، حتی اگر کاربر پیام خودش را پاک کرده باشد.
+_runtime_archive_channel_id: Optional[int] = None
+_SETARCHIVE_RE = re.compile(r"^/setarchive(?:@\w+)?(?:\s|$)", re.IGNORECASE)
+
+
+def get_archive_channel_id() -> Optional[int]:
+    """کانال آرشیو فعال: اتصال زمان اجرا (setarchive / فوروارد ادمین) بر متغیر محیطی اولویت دارد."""
+    if _runtime_archive_channel_id is not None:
+        return _runtime_archive_channel_id
+    return ARCHIVE_CHANNEL_ID
+
+
+def set_runtime_archive_channel(chat_id: int) -> None:
+    global _runtime_archive_channel_id
+    _runtime_archive_channel_id = int(chat_id)
+
+
+def _is_archive_copy_ref(item) -> bool:
+    archive_id = get_archive_channel_id()
+    return bool(
+        archive_id is not None and item and len(item) >= 3 and item[0] == "copy" and item[1] == archive_id
+    )
+
+
+async def _bot_is_channel_admin(context, chat_id: int) -> bool:
+    try:
+        bot_id = context.bot.id
+    except Exception:
+        bot_id = None
+    if not bot_id:
+        try:
+            me = await context.bot.get_me()
+            bot_id = me.id
+        except Exception as exc:
+            logger.warning("Archive bind: could not resolve bot id (%s)", type(exc).__name__)
+            return False
+    try:
+        member = await context.bot.get_chat_member(chat_id=chat_id, user_id=bot_id)
+    except Exception as exc:
+        logger.info("Archive bind: getChatMember failed for chat %s (%s: %s)", chat_id, type(exc).__name__, str(exc)[:120])
+        return False
+    return getattr(member, "status", None) in {"administrator", "creator"}
+
+
+def _archive_bound_text(title: str, chat_id: int) -> str:
+    name = title or "بدون نام"
+    return (
+        "درود! ✅ کانال آرشیو خصوصی وصل شد.\n"
+        f"کانال: {name}\n"
+        f"آیدی عددی: {chat_id}\n\n"
+        "از این به بعد فایل‌های بزرگ‌تر از ۴۹ مگابایت یک بار در این کانال ذخیره می‌شوند و "
+        "درخواست‌های بعدی همان لینک در کمتر از یک ثانیه از همین کانال برای کاربر کپی می‌شود "
+        "(بدون تگ فوروارد و بدون نام کانال).\n\n"
+        "برای اینکه بعد از ری‌استارت یا دیپلوی هم وصل بماند، این آیدی را در تنظیمات Render "
+        f"با نام ARCHIVE_CHANNEL_ID و مقدار {chat_id} ذخیره کن."
+    )
+
+
+async def _bind_archive_channel(context, chat_id: int, title: str) -> None:
+    set_runtime_archive_channel(chat_id)
+    logger.info("ARCHIVE_CHANNEL_BOUND: chat_id=%s title=%s", chat_id, title or "")
+    try:
+        await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=_archive_bound_text(title, chat_id))
+    except TelegramError as exc:
+        logger.warning("Archive bind: could not DM admin (%s)", type(exc).__name__)
+
+
+async def handle_archive_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """پست /setarchive داخل کانالی که ربات در آن ادمین است -> اتصال کانال آرشیو."""
+    message = update.channel_post or update.effective_message
+    if not message:
+        return
+    text = (message.text or message.caption or "").strip()
+    if not _SETARCHIVE_RE.match(text):
+        return
+    chat = message.chat
+    if not chat or getattr(chat, "type", None) != "channel":
+        return
+    if not await _bot_is_channel_admin(context, chat.id):
+        logger.info("ARCHIVE_CHANNEL_REJECTED: bot is not admin of chat_id=%s title=%s", chat.id, chat.title or "")
+        return
+    await _bind_archive_channel(context, chat.id, chat.title or "")
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+def _forwarded_channel_chat(message):
+    """چت کانال مبدأ اگر پیام از یک کانال فوروارد شده باشد، وگرنه None."""
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        chat = getattr(origin, "chat", None)
+        if chat is not None and (getattr(origin, "type", None) == "channel" or getattr(chat, "type", None) == "channel"):
+            return chat
+        return None
+    # سازگاری با فیلد قدیمی forward_from_chat
+    chat = getattr(message, "forward_from_chat", None)
+    if chat is not None and getattr(chat, "type", None) == "channel":
+        return chat
+    return None
+
+
+async def maybe_bind_archive_from_forward(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """اگر صاحب ربات پیامی از یک کانال را به ربات فوروارد کند، آن کانال (در صورت ادمین بودن ربات) آرشیو می‌شود."""
+    message = update.effective_message
+    if not message or getattr(update, "channel_post", None) is not None:
+        return False
+    user = update.effective_user
+    chat_self = update.effective_chat
+    sender_ids = {getattr(user, "id", None), getattr(chat_self, "id", None)}
+    if ADMIN_CHAT_ID not in sender_ids:
+        return False
+    src = _forwarded_channel_chat(message)
+    if src is None:
+        return False
+    if not await _bot_is_channel_admin(context, src.id):
+        logger.info("ARCHIVE_CHANNEL_REJECTED: bot is not admin of chat_id=%s title=%s", src.id, getattr(src, "title", "") or "")
+        try:
+            await message.reply_text(
+                f"⚠️ ربات در کانال «{getattr(src, 'title', '') or src.id}» ادمین نیست، پس کانال آرشیو وصل نشد.\n"
+                "اول ربات را در آن کانال ادمین کن و دوباره یک پیام از کانال را فوروارد کن."
+            )
+        except TelegramError:
+            pass
+        return True
+    await _bind_archive_channel(context, src.id, getattr(src, "title", "") or "")
+    return True
+
+
+async def _archive_large_and_deliver(
+    context, user_chat_id: int, file_path: Path, kind: str, caption: str, cache_key: tuple, url: str,
+) -> bool:
+    """آپلود فایل بزرگ به کانال آرشیو و تحویل به کاربر با copyMessage.
+
+    True اگر کاربر فایل را از طریق آرشیو گرفت. اگر آپلود آرشیو یا کپی شکست بخورد False
+    برمی‌گرداند تا فراخواننده مستقیم برای کاربر آپلود کند.
+    """
+    archive_id = get_archive_channel_id()
+    if archive_id is None:
+        return False
+    try:
+        archived = await mtproto_uploader.send_large_file(
+            chat_id=archive_id,
+            file_path=file_path,
+            kind=kind,
+            caption=caption,
+            parse_mode=None,
+            title="@RadoSave_bot",
+        )
+    except Exception as exc:
+        logger.warning(
+            "Archive upload failed for %s (%s: %s); falling back to direct upload to user.",
+            url, type(exc).__name__, str(exc)[:200],
+        )
+        return False
+    ref = _mtproto_copy_ref(archived, archive_id)
+    if not ref:
+        logger.warning("Archive upload for %s returned no message id; falling back to direct upload to user.", url)
+        return False
+    ref = ("copy", int(archive_id), int(ref[2]))
+    file_id_cache_put(cache_key, [ref])
+    logger.info("Stored large file in private archive channel %s (msg %s): %s", archive_id, ref[2], url)
+    try:
+        await context.bot.copy_message(
+            chat_id=user_chat_id,
+            from_chat_id=archive_id,
+            message_id=ref[2],
+            caption=caption,
+        )
+    except Exception as exc:
+        logger.warning(
+            "copy_message from archive failed for %s (%s: %s); falling back to direct upload to user.",
+            url, type(exc).__name__, str(exc)[:200],
+        )
+        return False
+    logger.info("Delivered large file to user via copy_message from archive: %s", url)
+    return True
 
 
 _TG_RETRY_DELAYS = (0.5, 1.5)  # دو تلاش مجدد بعد از خطای شبکه‌ی گذرا
@@ -978,7 +1161,13 @@ async def _process_download(
                 # فایل بزرگ‌تر از سقف Bot API: بدون فشرده‌سازی و با همان کیفیت انتخابی، مستقیم با MTProto (تا ~۲ گیگابایت)
                 sent_kind = _mtproto_kind(media_type, file_path)
                 await safe_edit_message_text(query, t(lang, "uploading_large", size=f"{file_size / 1048576:.0f}"))
+                if get_archive_channel_id() is not None:
+                    # کانال آرشیو وصل است: یک بار در آرشیو ذخیره و با copyMessage برای کاربر ارسال می‌شود.
+                    mtproto_sent = await _archive_large_and_deliver(
+                        context, chat_id, file_path, sent_kind, caption, cache_key, url,
+                    )
                 try:
+                  if not mtproto_sent:
                     mt_sent_msg = await mtproto_uploader.send_large_file(
                         chat_id=chat_id,
                         file_path=file_path,
@@ -990,7 +1179,11 @@ async def _process_download(
                     mtproto_sent = True
                     logger.info("Sent large file via MTProto: %s (%s/%s, %.1f MB)", url, media_type, quality, file_size / 1048576)
                     copy_ref = _mtproto_copy_ref(mt_sent_msg, chat_id)
-                    if copy_ref:
+                    existing = file_id_cache_get(cache_key)
+                    if existing and _is_archive_copy_ref(existing[0]):
+                        # آرشیو ذخیره شده ولی کپی به کاربر شکست خورده بود: مرجع آرشیو حفظ می‌شود.
+                        pass
+                    elif copy_ref:
                         file_id_cache_put(cache_key, [copy_ref])
                         logger.info(
                             "Stored MTProto message ref in cache for instant copy: %s (%s/%s, msg %s)",
@@ -1167,6 +1360,30 @@ async def _precache_send(context, chat_id: int, file_path: Path, media_type: str
     if file_size > BOT_API_MAX_BYTES:
         if not (is_mtproto_enabled() and file_size <= effective_max_bytes()):
             return None
+        archive_id = get_archive_channel_id()
+        if archive_id is not None:
+            try:
+                archived = await mtproto_uploader.send_large_file(
+                    chat_id=archive_id,
+                    file_path=file_path,
+                    kind=_mtproto_kind(media_type, file_path),
+                    caption=caption,
+                    parse_mode=None,
+                    title="@RadoSave_bot",
+                )
+                ref = _mtproto_copy_ref(archived, archive_id)
+                if ref:
+                    ref = ("copy", int(archive_id), int(ref[2]))
+                    try:
+                        await context.bot.copy_message(
+                            chat_id=chat_id, from_chat_id=archive_id, message_id=ref[2], caption=caption,
+                        )
+                    except Exception as exc:
+                        logger.info("Precache: copy from archive to admin failed (%s)", type(exc).__name__)
+                    logger.info("Precache stored large file in archive channel %s (msg %s)", archive_id, ref[2])
+                    return [ref]
+            except Exception as exc:
+                logger.warning("Precache archive upload failed (%s: %s); sending to admin chat instead.", type(exc).__name__, str(exc)[:200])
         sent = await mtproto_uploader.send_large_file(
             chat_id=chat_id,
             file_path=file_path,
