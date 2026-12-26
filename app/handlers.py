@@ -262,8 +262,8 @@ def get_archive_channel_id() -> Optional[int]:
     return ARCHIVE_CHANNEL_ID
 
 
-# ---------- حذف خودکار فایل‌های ارسالی از چت کاربر بعد از ۱۵ دقیقه ----------
-# فایل‌های تحویلی به کاربر بعد از AUTO_DELETE_SECONDS (پیش‌فرض ۹۰۰ ثانیه) از چت خود کاربر پاک می‌شوند.
+# ---------- حذف خودکار فایل‌های ارسالی از چت کاربر بعد از ۱۰ دقیقه ----------
+# فایل‌های تحویلی به کاربر بعد از AUTO_DELETE_SECONDS (پیش‌فرض ۶۰۰ ثانیه) از چت خود کاربر پاک می‌شوند.
 # کانال خصوصی آرشیو (Rado Archive) هرگز هدف حذف نیست و برای همیشه دست‌نخورده می‌ماند.
 _AUTO_DELETE_TASKS: set = set()
 _AUTO_DELETE_PENDING: dict = {}  # (chat_id, message_id) -> زمان حذف (unix)
@@ -321,7 +321,7 @@ async def _auto_delete_after(bot, chat_id: int, message_id: int, delay_seconds: 
 
 
 def _schedule_auto_delete(bot, chat_id: int, message_id: int, delay_seconds: Optional[float] = None, _due: Optional[float] = None):
-    """زمان‌بندی حذف پیام رسانه‌ای از چت کاربر بعد از delay_seconds (پیش‌فرض AUTO_DELETE_SECONDS = ۹۰۰).
+    """زمان‌بندی حذف پیام رسانه‌ای از چت کاربر بعد از delay_seconds (پیش‌فرض AUTO_DELETE_SECONDS = ۶۰۰).
 
     محافظ ایمنی: اگر chat_id همان کانال آرشیو خصوصی باشد هیچ حذفی زمان‌بندی نمی‌شود.
     """
@@ -1400,7 +1400,7 @@ async def _process_download(
         async with download_semaphore:
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
-            caption = user_delivery_caption(lang)  # کپشن کاربر + یادآوری حذف ۱۵ دقیقه‌ای
+            caption = user_delivery_caption(lang)  # کپشن کاربر + یادآوری حذف ۱۰ دقیقه‌ای
             clean_caption = archive_caption(lang)  # کپشن تمیز برای کانال آرشیو
             # فقط در کانال خصوصی آرشیو: خط دانلودکننده (هرگز برای کاربران نمایش داده نمی‌شود)
             archive_post_caption = archive_caption_with_downloader(clean_caption, getattr(query, "from_user", None))

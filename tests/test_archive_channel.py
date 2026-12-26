@@ -171,7 +171,7 @@ run(1001, URL)
 check(">49MB: uploaded once via MTProto to archive channel", len(mt_sends) == 1 and mt_sends[0]["chat_id"] == ARCHIVE)
 check(">49MB: delivered to user via copy_message from archive",
       len(bot.copies) == 1 and bot.copies[0]["chat_id"] == 1001 and bot.copies[0]["from_chat_id"] == ARCHIVE)
-check(">49MB: copy_message to user carries promo caption + 15-min Saved Messages notice", bot.copies and bot.copies[0]["caption"] == USER_CAP and "۱۵ دقیقه" in USER_CAP)
+check(">49MB: copy_message to user carries promo caption + 10-min Saved Messages notice", bot.copies and bot.copies[0]["caption"] == USER_CAP and "۱۰ دقیقه" in USER_CAP)
 check(">49MB: archive upload caption has downloader line (no username -> ID)",
       mt_sends and mt_sends[0]["caption"] == PROMO + "\n\n👤 ID: 1001")
 check(">49MB: user delivery caption never contains downloader line/ID", bot.copies and "👤" not in bot.copies[0]["caption"] and "1001" not in bot.copies[0]["caption"])
@@ -243,8 +243,8 @@ check("<=49MB: sent with Bot API to user, no MTProto",
 check("<=49MB: newly downloaded file mirrored to archive via copy_message (no re-upload)",
       len(bot.copies) == 1 and bot.copies[0]["chat_id"] == ARCHIVE and bot.copies[0]["from_chat_id"] == 6006
       and bot.copies[0]["message_id"] == 11)
-check("<=49MB: archive mirror caption = clean promo + downloader line (no 15-min notice)",
-      bot.copies and bot.copies[0]["caption"] == PROMO + "\n\n👤 ID: 6006" and "۱۵ دقیقه" not in bot.copies[0]["caption"])
+check("<=49MB: archive mirror caption = clean promo + downloader line (no 10-min notice)",
+      bot.copies and bot.copies[0]["caption"] == PROMO + "\n\n👤 ID: 6006" and "۱۰ دقیقه" not in bot.copies[0]["caption"])
 check("<=49MB: no forward API used for archive mirror", not bot.forwards)
 check("<=49MB: file_id cached", handlers.file_id_cache_get(key5) == [("video", "VID_SMALL")])
 n_dl = len(downloads)

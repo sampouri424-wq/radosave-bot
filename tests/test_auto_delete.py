@@ -1,4 +1,4 @@
-"""Tests for the 15-minute auto-delete of delivered media + Saved Messages notice."""
+"""Tests for the 10-minute auto-delete of delivered media + Saved Messages notice."""
 import asyncio
 import logging
 import os
@@ -24,8 +24,8 @@ from app.i18n import archive_caption, t, user_delivery_caption  # noqa: E402
 
 MB = 1024 * 1024
 ARCHIVE = -1005911960638
-FA_NOTICE = "⚠️ لطفاً این پست رو در Saved Messages ذخیره کنید؛ تا ۱۵ دقیقه دیگه حذف می‌شود."
-EN_NOTICE = "⚠️ Please save this post to your Saved Messages because it will be automatically deleted in 15 minutes."
+FA_NOTICE = "⚠️ لطفاً این پست رو در Saved Messages ذخیره کنید؛ تا ۱۰ دقیقه دیگه حذف می‌شود."
+EN_NOTICE = "⚠️ Please save this post to your Saved Messages because it will be automatically deleted in 10 minutes."
 checks = []
 
 
@@ -170,14 +170,14 @@ async def drain(delay=0.15):
 
 
 # ---------- config + captions ----------
-check("default AUTO_DELETE_SECONDS is 900 (fixed 15 minutes)", AUTO_DELETE_SECONDS == 900)
+check("default AUTO_DELETE_SECONDS is 600 (fixed 10 minutes)", AUTO_DELETE_SECONDS == 600)
 check("FA user caption keeps promo caption", user_delivery_caption("fa").startswith(t("fa", "promo_caption")))
-check("FA user caption has exact Persian 15-minute notice", FA_NOTICE in user_delivery_caption("fa"))
+check("FA user caption has exact Persian 10-minute notice", FA_NOTICE in user_delivery_caption("fa"))
 check("EN user caption keeps promo caption", user_delivery_caption("en").startswith(t("en", "promo_caption")))
-check("EN user caption has English 15-minute notice", EN_NOTICE in user_delivery_caption("en"))
+check("EN user caption has English 10-minute notice", EN_NOTICE in user_delivery_caption("en"))
 check("user captions within 1024 chars", len(user_delivery_caption("fa")) <= 1024 and len(user_delivery_caption("en")) <= 1024)
-check("archive caption FA is clean promo (no notice)", archive_caption("fa") == t("fa", "promo_caption") and "۱۵ دقیقه" not in archive_caption("fa"))
-check("archive caption EN is clean promo (no notice)", archive_caption("en") == t("en", "promo_caption") and "15 minutes" not in archive_caption("en"))
+check("archive caption FA is clean promo (no notice)", archive_caption("fa") == t("fa", "promo_caption") and "۱۰ دقیقه" not in archive_caption("fa"))
+check("archive caption EN is clean promo (no notice)", archive_caption("en") == t("en", "promo_caption") and "10 minutes" not in archive_caption("en"))
 check("no 30-minute wording left", "۳۰ دقیقه" not in user_delivery_caption("fa") and "30 minutes" not in user_delivery_caption("en"))
 
 # ---------- scheduler unit behaviour ----------
@@ -237,13 +237,13 @@ asyncio.run(unit())
 state["size"] = 10 * MB
 run(6006, "https://youtu.be/autodel0001")
 user_mid = bot.videos[-1][2]
-check("fresh <=49MB: user video caption has 15-min notice", bot.videos[-1][1] == user_delivery_caption("fa"))
+check("fresh <=49MB: user video caption has 10-min notice", bot.videos[-1][1] == user_delivery_caption("fa"))
 mirror = [c for c in bot.copies if c["chat_id"] == ARCHIVE]
 check("fresh <=49MB: mirrored to archive with clean caption", mirror and mirror[-1]["caption"].startswith(t("fa", "promo_caption")) and "👤" in mirror[-1]["caption"])
 check("fresh <=49MB: user message scheduled for auto-delete", (6006, user_mid) in handlers._AUTO_DELETE_PENDING)
 check("fresh <=49MB: archive mirror message NOT scheduled", not any(c == ARCHIVE for c, _ in handlers._AUTO_DELETE_PENDING))
 due = handlers._AUTO_DELETE_PENDING.get((6006, user_mid), 0)
-check("fresh <=49MB: scheduled ~900s ahead", 880 < due - time.time() <= 900)
+check("fresh <=49MB: scheduled ~600s ahead", 580 < due - time.time() <= 600)
 
 # ---------- <= 49 MB cache hit ----------
 run(7007, "https://youtu.be/autodel0001", "en")
@@ -290,7 +290,7 @@ handlers._runtime_archive_channel_id = ARCHIVE
 async def fire():
     b = bot
     before = len(b.deleted)
-    # reschedule all pending user deliveries with tiny delay (simulating the 900s timer elapsing)
+    # reschedule all pending user deliveries with tiny delay (simulating the 600s timer elapsing)
     pending = list(handlers._AUTO_DELETE_PENDING.items())
     for tk in list(handlers._AUTO_DELETE_TASKS):
         tk.cancel()
@@ -308,7 +308,7 @@ pending, deleted = asyncio.run(fire())
 user_pending = [(c, m) for (c, m), _ in pending if c != ARCHIVE]
 check("timer fired: every scheduled user message deleted via delete_message", user_pending and all(k in deleted for k in user_pending))
 check("timer fired: nothing deleted in Rado Archive", not any(c == ARCHIVE for c, _ in deleted))
-check("success log line written", any(msg.startswith("Auto-deleted message ") and " in chat " in msg and msg.endswith("after 900s") for msg in cap.records))
+check("success log line written", any(msg.startswith("Auto-deleted message ") and " in chat " in msg and msg.endswith("after 600s") for msg in cap.records))
 check("pending state empty after deletions", not handlers._AUTO_DELETE_PENDING)
 
 src = Path("app/handlers.py").read_text() + Path("app/i18n.py").read_text()
