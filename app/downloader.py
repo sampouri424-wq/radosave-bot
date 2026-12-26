@@ -588,11 +588,246 @@ def _ydl_collect_files(info: dict, ydl: yt_dlp.YoutubeDL, output_dir: Path) -> l
     return [MediaItem(fp, _kind_for_path(fp))]
 
 
+
+# ---------------------------------------------------------------------------
+# Threads (threads.net / threads.com) cookie-free extraction
+# ---------------------------------------------------------------------------
+# yt-dlp (2026.12) هیچ استخراج‌کننده‌ی اختصاصی برای تردز ندارد و threads.net هم
+# به threads.com ریدایرکت می‌شود، پس همیشه «Unsupported URL» می‌دهد.
+# صفحه‌ی عمومی پست با User-Agent گوگل‌بات داده‌ی JSON پست (video_versions /
+# image_versions2 / carousel_media) را دارد و صفحه‌ی embed (/t/<code>/embed)
+# با UA خزنده‌ی پیش‌نمایش لینک، تگ‌های <video>/<img> مدیا را دارد.
+
+_THREADS_HOST_RE = re.compile(r"(?:^|//|\.)threads\.(?:net|com)(?:[:/]|$)", re.IGNORECASE)
+_THREADS_CODE_RES = (
+    re.compile(r"threads\.(?:net|com)/(?:@[^/?#]+/)?(?:post|t)/([A-Za-z0-9_-]+)", re.IGNORECASE),
+)
+_THREADS_GOOGLEBOT_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+_THREADS_REFERER = "https://www.threads.com/"
+_JSON_SCRIPT_RE = re.compile(r'<script[^>]*type="application/json"[^>]*>(.*?)<\/script>', re.DOTALL)
+
+
+def is_threads_url(url: str) -> bool:
+    try:
+        host = urllib.parse.urlsplit(url or "").hostname or ""
+    except ValueError:
+        return False
+    host = host.lower()
+    return host in {"threads.net", "threads.com"} or host.endswith(".threads.net") or host.endswith(".threads.com")
+
+
+def threads_post_code(url: str) -> Optional[str]:
+    for rx in _THREADS_CODE_RES:
+        m = rx.search(url or "")
+        if m:
+            return m.group(1)
+    return None
+
+
+def _threads_resolve_share(url: str) -> Optional[str]:
+    """لینک‌های کوتاه /share/... را دنبال می‌کند تا کد پست پیدا شود."""
+    try:
+        final, body, _ = _http_get(url, "facebookexternalhit/1.1")
+    except Exception as exc:
+        logger.info("Threads share link resolve failed: %s", type(exc).__name__)
+        return None
+    code = threads_post_code(final)
+    if code:
+        return code
+    page = body.decode("utf-8", "replace")
+    m = re.search(r'(?:canonical|og:url)"[^>]*?(?:post|t)/([A-Za-z0-9_-]+)', page) or \
+        re.search(r'content="[^"]*threads\.(?:net|com)/(?:&#064;|@)?[^"/]*/?(?:post|t)/([A-Za-z0-9_-]+)', page)
+    return m.group(1) if m else None
+
+
+def _threads_find_post(obj, code: str) -> Optional[dict]:
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("code") == code and "media_type" in cur:
+                return cur
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return None
+
+
+def _threads_best_video(node: dict) -> Optional[str]:
+    best, best_area = None, -1
+    for v in node.get("video_versions") or []:
+        u = v.get("url")
+        if not u:
+            continue
+        area = int(v.get("width") or 0) * int(v.get("height") or 0)
+        if area >= best_area:
+            best, best_area = u, area
+    return best
+
+
+def _threads_best_image(node: dict) -> Optional[str]:
+    best, best_area = None, -1
+    for c in ((node.get("image_versions2") or {}).get("candidates")) or []:
+        u = c.get("url")
+        if not u:
+            continue
+        area = int(c.get("width") or 0) * int(c.get("height") or 0)
+        if area > best_area:
+            best, best_area = u, area
+    return best
+
+
+def _threads_node_media(node: dict) -> list:
+    """لیست (kind, url) برای یک پست/اسلاید تردز (با پشتیبانی از آلبوم و پست نقل‌قول‌شده)."""
+    children = node.get("carousel_media") or []
+    if children:
+        media = []
+        for child in children:
+            media.extend(_threads_node_media(child))
+        if media:
+            return media
+    video = _threads_best_video(node)
+    if video:
+        return [("video", video)]
+    image = _threads_best_image(node)
+    if image:
+        return [("photo", image)]
+    quoted = (((node.get("text_post_app_info") or {}).get("share_info") or {}).get("quoted_post"))
+    if isinstance(quoted, dict) and quoted is not node:
+        return _threads_node_media(quoted)
+    return []
+
+
+def _threads_via_json(code: str) -> tuple[Optional[list], str]:
+    for ua in (_THREADS_GOOGLEBOT_UA, "facebookexternalhit/1.1"):
+        try:
+            _, body, _ = _http_get(f"https://www.threads.com/t/{code}", ua)
+        except Exception as exc:
+            logger.info("Threads post page fetch failed (%s): %s", ua[:20], type(exc).__name__)
+            continue
+        page = body.decode("utf-8", "replace")
+        for m in _JSON_SCRIPT_RE.finditer(page):
+            s = m.group(1)
+            if code not in s:
+                continue
+            try:
+                data = json.loads(s)
+            except Exception:
+                continue
+            post = _threads_find_post(data, code)
+            if not post:
+                continue
+            caption = ((post.get("caption") or {}).get("text") or "").strip()
+            media = _threads_node_media(post)
+            if media:
+                return media, caption
+            return None, caption
+    return None, ""
+
+
+_EMBED_MEDIA_TAG_RE = re.compile(
+    r'<div class="(?:SingleInnerMediaContainer|MediaScrollImageContainer)[^"]*"[^>]*>(.*?)(?=<div class="(?:SingleInnerMediaContainer|MediaScrollImageContainer)|$)',
+    re.DOTALL,
+)
+
+
+def _threads_via_embed(code: str) -> Optional[list]:
+    for ua in ("facebookexternalhit/1.1", _THREADS_GOOGLEBOT_UA):
+        try:
+            _, body, _ = _http_get(f"https://www.threads.com/t/{code}/embed", ua)
+        except Exception as exc:
+            logger.info("Threads embed fetch failed (%s): %s", ua[:20], type(exc).__name__)
+            continue
+        page = body.decode("utf-8", "replace")
+        media = []
+        # فقط مدیای داخل کانتینرهای مدیا (نه آواتار و آیکن‌ها)
+        for block in re.finditer(r'<div class="[^"]*(?:SingleInnerMediaContainer|MediaScrollImageContainer)[^"]*"', page):
+            start = block.end()
+            nxt = re.search(r'<div class="[^"]*(?:SingleInnerMediaContainer|MediaScrollImageContainer)[^"]*"', page[start:])
+            chunk = page[start:start + (nxt.start() if nxt else 20000)]
+            vm = re.search(r"<video\b.*?<source\b[^>]*\ssrc=\"([^\"]+)\"", chunk, re.DOTALL) or \
+                re.search(r"<video\b[^>]*\ssrc=\"([^\"]+)\"", chunk, re.DOTALL)
+            if vm:
+                media.append(("video", html.unescape(vm.group(1))))
+                continue
+            im = re.search(r"<img\b[^>]*\ssrc=\"([^\"]+)\"", chunk)
+            if im:
+                media.append(("photo", html.unescape(im.group(1))))
+        if media:
+            return media
+    return None
+
+
+def _threads_webp_to_jpeg(path: Path) -> Optional[Path]:
+    """تلگرام عکس webp را همیشه به‌صورت photo نمی‌پذیرد؛ تبدیل به JPEG."""
+    out = path.with_suffix(".jpg")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(path), "-frames:v", "1", "-q:v", "2", str(out)],
+            capture_output=True, text=True, check=True, timeout=60,
+        )
+    except Exception as exc:
+        logger.info("Threads webp->jpeg conversion failed: %s", type(exc).__name__)
+        return None
+    if out.is_file() and out.stat().st_size > 0:
+        path.unlink(missing_ok=True)
+        return out
+    return None
+
+
+def threads_cookie_free_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
+    """گرفتن ویدیو/عکس/آلبوم عمومی تردز بدون کوکی."""
+    code = threads_post_code(url)
+    if not code and re.search(r"/share/", url or "", re.IGNORECASE):
+        code = _threads_resolve_share(url)
+    if not code:
+        logger.info("Threads URL has no post code: %s", url)
+        return None
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for attempt in range(2):
+        if attempt:
+            time.sleep(2)
+        media, caption = _threads_via_json(code)
+        source = "json"
+        if not media:
+            media = _threads_via_embed(code)
+            source = "embed"
+        if not media:
+            continue
+        items = []
+        for idx, (kind, media_url) in enumerate(media):
+            try:
+                saved = _download_media_to(
+                    media_url, output_dir / f"threads_{code}_{idx + 1}.bin",
+                    allow_photo=True, referer=_THREADS_REFERER,
+                )
+            except Exception as exc:
+                logger.info("Threads media download failed: %s", type(exc).__name__)
+                saved = None
+            if saved and saved.suffix.lower() == ".webp":
+                saved = _threads_webp_to_jpeg(saved) or saved
+            if saved:
+                items.append(MediaItem(saved, _kind_for_path(saved)))
+        if items:
+            if len(items) != len(media):
+                logger.info("Threads: only %d/%d items downloaded for %s.", len(items), len(media), code)
+            logger.info(
+                "Threads fallback succeeded via %s for %s (%d item(s): %s, %d bytes).",
+                source, code, len(items), ",".join(i.kind for i in items),
+                sum(i.path.stat().st_size for i in items),
+            )
+            return DownloadResult(items, caption or f"Threads {code}")
+    logger.warning("Threads fallback failed for %s.", code)
+    return None
+
+
 def _platform_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
     if is_instagram_url(url):
         return instagram_cookie_free_fallback(url, output_dir)
     if is_tiktok_url(url):
         return tiktok_fallback(url, output_dir)
+    if is_threads_url(url):
+        return threads_cookie_free_fallback(url, output_dir)
     return None
 
 
@@ -633,7 +868,7 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
     except PostUnavailableError:
         raise
     except Exception as exc:
-        if not (is_instagram_url(url) or is_tiktok_url(url)):
+        if not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
             raise
         logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
         try:
@@ -684,7 +919,7 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     except PhotoOnlyError:
         raise
     except Exception as exc:
-        if not (is_instagram_url(url) or is_tiktok_url(url)):
+        if not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
             raise
         logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
         result = _platform_fallback(url, output_dir)

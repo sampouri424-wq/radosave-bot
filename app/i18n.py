@@ -7,7 +7,7 @@ STRINGS: dict[str, dict[str, str]] = {
     "fa": {
         "start": (
             "سلام! 👋\n"
-            "لینک پست یا ویدیو از اینستاگرام، توییتر (X)، یوتیوب، تیک‌تاک یا هر سایت دیگه رو بفرست.\n\n"
+            "لینک پست یا ویدیو از اینستاگرام، تردز، توییتر (X)، یوتیوب، تیک‌تاک یا هر سایت دیگه رو بفرست.\n\n"
             "بعدش خودم ازت می‌پرسم:\n"
             "• به صورت *ویدیو* می‌خوایش یا *ویس / فایل صوتی*؟\n"
             "• اگر ویدیو بود، با چه کیفیتی (۴۸۰، ۷۲۰، ۱۰۸۰ یا کیفیت اصلی)؟\n\n"
@@ -94,7 +94,7 @@ STRINGS: dict[str, dict[str, str]] = {
     "en": {
         "start": (
             "Hi! 👋\n"
-            "Send me a post or video link from Instagram, X (Twitter), YouTube, TikTok, or any other supported site.\n\n"
+            "Send me a post or video link from Instagram, Threads, X (Twitter), YouTube, TikTok, or any other supported site.\n\n"
             "I'll ask you:\n"
             "• Whether you want it as a *Video*, *Voice Note*, or *MP3 Audio*\n"
             "• For videos, which quality you prefer (480p, 720p, 1080p, or Original)\n\n"
