@@ -24,7 +24,7 @@ from app.i18n import archive_caption, t, user_delivery_caption  # noqa: E402
 
 MB = 1024 * 1024
 ARCHIVE = -1005911960638
-FA_NOTICE = "⚠️ لطفاً این پست رو در سیو مسیج خود ذخیره کنید چون که این پست تا ۱۵ دقیقه دیگه حذف می‌شود."
+FA_NOTICE = "⚠️ لطفاً این پست رو در Saved Messages ذخیره کنید؛ تا ۱۵ دقیقه دیگه حذف می‌شود."
 EN_NOTICE = "⚠️ Please save this post to your Saved Messages because it will be automatically deleted in 15 minutes."
 checks = []
 
