@@ -93,9 +93,22 @@ def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
                 for p in PLATFORM_ORDER[i:i + 2]
             ]
         )
+    rows.append([InlineKeyboardButton(t(lang, "btn_support"), callback_data="support:open")])
     rows.append([_ui_button(lang, "btn_change_lang", "lang", callback_data="menu:lang")])
     rows.append([_back_button(lang, "menu:lang")])
     return InlineKeyboardMarkup(rows)
+
+
+def support_cancel_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """صفحه پشتیبانی: دکمه لغو + بازگشت به منوی اصلی (خروج از حالت انتظار پیام پشتیبانی)."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                _ui_button(lang, "btn_cancel", "cancel", callback_data="support:cancel"),
+                _back_button(lang, "support:cancel"),
+            ],
+        ]
+    )
 
 
 def link_prompt_keyboard(lang: str) -> InlineKeyboardMarkup:

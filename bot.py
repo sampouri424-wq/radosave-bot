@@ -25,6 +25,12 @@ from app.handlers import (
     setcookies_command,
     start_command,
 )
+from app.support import (
+    route_document_message,
+    route_media_message,
+    route_text_message,
+    support_command,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -132,8 +138,16 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("cookies", cookies_command))
     app.add_handler(CommandHandler("setcookies", setcookies_command))
     app.add_handler(CommandHandler("clearcookies", clearcookies_command))
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_cookie_document))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link_message))
+    app.add_handler(CommandHandler("support", support_command))
+    # روترها ابتدا پاسخ ادمین به تیکت و پیام کاربر در حالت پشتیبانی را بررسی می‌کنند
+    app.add_handler(MessageHandler(filters.Document.ALL, route_document_message))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_text_message))
+    app.add_handler(MessageHandler(
+        (filters.PHOTO | filters.VIDEO | filters.VOICE | filters.AUDIO | filters.ANIMATION
+         | filters.Sticker.ALL | filters.VIDEO_NOTE | filters.LOCATION | filters.CONTACT)
+        & ~filters.COMMAND,
+        route_media_message,
+    ))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_error_handler(on_error)
     return app

@@ -320,6 +320,8 @@ async def show_platform_menu_message(message, lang: str) -> None:
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """گام ۱: انتخاب زبان — بدون جوین اجباری."""
     user_id = update.effective_user.id if update.effective_user else None
+    from app.support import clear_support_state
+    clear_support_state(context)
     if not update.effective_message or not is_authorized(user_id):
         return
     await update.effective_message.reply_text(
@@ -363,6 +365,12 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if user_id and user_id in _awaiting_cookies:
         _awaiting_cookies.discard(user_id)
         await _save_user_cookies(message, user_id, lang, message.text)
+        return
+
+    from app.support import handle_support_message, is_awaiting_support
+    if is_awaiting_support(context):
+        # کاربر در حالت پشتیبانی است: متن (حتی لینک) به‌عنوان تیکت فرستاده می‌شود
+        await handle_support_message(update, context)
         return
 
     first_line = message.text.splitlines()[0] if message.text else ""
@@ -489,8 +497,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if parts[1] == "platforms":
             if user_id:
                 _awaiting_cookies.discard(user_id)
+            from app.support import clear_support_state
+            clear_support_state(context)
             await _safe_answer_query(query)
             await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+            return
+
+    # پشتیبانی: باز کردن صفحه پشتیبانی یا بازگشت/لغو از آن
+    if action == "support" and len(parts) == 2:
+        from app.support import support_cancel_callback, support_open_callback
+        if parts[1] == "open":
+            await support_open_callback(query, context, user_id, lang)
+            return
+        if parts[1] == "cancel":
+            await support_cancel_callback(query, context, user_id, lang)
             return
 
     # گام ۲ -> گام ۳: انتخاب پلتفرم و درخواست لینک
@@ -514,6 +534,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "nav" and len(parts) >= 2:
         if parts[1] == "menu":
             # بازگشت از منوی انتخاب نوع فایل (ویدیو / ویس / MP3) به منوی اصلی پلتفرم‌ها
+            from app.support import clear_support_state
+            clear_support_state(context)
             if len(parts) == 3:
                 item = link_store.get(parts[2])
                 if item and item.user_id != user_id:

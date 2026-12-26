@@ -9,6 +9,17 @@ COOKIES_FILE = os.getenv("COOKIES_FILE", "").strip()
 # اختیاری: پروکسی برای yt-dlp و دانلود مستقیم (مثلاً http://user:pass@host:port یا socks5://host:port)
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
+# صاحب ربات (گیرنده تیکت‌های پشتیبانی): @daani1419
+def _admin_chat_id() -> int:
+    raw = os.getenv("ADMIN_CHAT_ID", "").strip()
+    try:
+        return int(raw) if raw else 2066398246
+    except ValueError:
+        return 2066398246
+
+
+ADMIN_CHAT_ID = _admin_chat_id()
+
 ALLOWED_USER_IDS_RAW = os.getenv("ALLOWED_USER_IDS", "").strip()
 ALLOWED_USER_IDS = {
     int(uid.strip())
