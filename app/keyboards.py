@@ -18,6 +18,26 @@ PLATFORM_CUSTOM_EMOJI = {
     "soundcloud": "5345844509412444249",
 }
 
+# آیکون‌های پریمیوم اختصاصی رابط کاربری از پک «RadoSave UI Icons»
+# (t.me/addemoji/radosave_ui_by_RadoSave_bot، ساخته‌شده توسط @RadoSave_bot، sticker_type=custom_emoji).
+# ترتیب و شناسه‌ها با getStickerSet و دیدن تصویر هر استیکر تأیید شده است.
+UI_CUSTOM_EMOJI = {
+    "back": "5873134259908125637",
+    "lang": "5873144142627872580",
+    "fa_lion_sun": "5873033212212553499",
+    "en_lang": "5872744178093400103",
+    "video": "5872941999992086482",
+    "voice": "5873012879837372509",
+    "mp3": "5873196940660842781",
+    "q480": "5870777551223267668",
+    "q720": "5873114962620065045",
+    "q1080": "5873148184192097704",
+    "qorig": "5873032885795038570",
+    "channel": "5872895073179410655",
+    "check": "5873208318029210958",
+    "cancel": "5873141887770043052",
+}
+
 
 def _platform_button(lang: str, platform: str) -> InlineKeyboardButton:
     """دکمه پلتفرم با لوگوی پریمیوم کنار اسم؛ ایموجی یونیکد اول متن حذف می‌شود تا دو ایموجی کنار هم نیفتد."""
@@ -28,9 +48,17 @@ def _platform_button(lang: str, platform: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(label, callback_data=f"plat:{platform}", icon_custom_emoji_id=icon)
 
 
+def _ui_button(lang: str, key: str, icon: str, **kwargs) -> InlineKeyboardButton:
+    """دکمه رابط کاربری با آیکون پریمیوم اختصاصی؛ ایموجی یونیکد اول متن حذف می‌شود."""
+    label = t(lang, key)
+    if " " in label:
+        label = label.split(" ", 1)[1]
+    return InlineKeyboardButton(label, icon_custom_emoji_id=UI_CUSTOM_EMOJI[icon], **kwargs)
+
+
 def _back_button(lang: str, callback_data: str) -> InlineKeyboardButton:
-    """دکمه دوزبانه «🔙 بازگشت» / «🔙 Back»."""
-    return InlineKeyboardButton(t(lang, "btn_back"), callback_data=callback_data)
+    """دکمه دوزبانه «بازگشت» / «Back» با آیکون پریمیوم فلش بازگشت."""
+    return _ui_button(lang, "btn_back", "back", callback_data=callback_data)
 
 
 def back_to_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
@@ -46,8 +74,8 @@ def language_keyboard(back_lang: Optional[str] = None) -> InlineKeyboardMarkup:
     """
     rows = [
         [
-            InlineKeyboardButton("🦁☀️ فارسی", callback_data="lang:fa"),
-            InlineKeyboardButton("🇬🇧 English", callback_data="lang:en"),
+            InlineKeyboardButton("فارسی", callback_data="lang:fa", icon_custom_emoji_id=UI_CUSTOM_EMOJI["fa_lion_sun"]),
+            InlineKeyboardButton("English", callback_data="lang:en", icon_custom_emoji_id=UI_CUSTOM_EMOJI["en_lang"]),
         ]
     ]
     if back_lang:
@@ -65,7 +93,7 @@ def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
                 for p in PLATFORM_ORDER[i:i + 2]
             ]
         )
-    rows.append([InlineKeyboardButton(t(lang, "btn_change_lang"), callback_data="menu:lang")])
+    rows.append([_ui_button(lang, "btn_change_lang", "lang", callback_data="menu:lang")])
     rows.append([_back_button(lang, "menu:lang")])
     return InlineKeyboardMarkup(rows)
 
@@ -82,12 +110,12 @@ def media_type_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(t(lang, "btn_video"), callback_data=f"type:video:{token}"),
-                InlineKeyboardButton(t(lang, "btn_voice"), callback_data=f"type:voice:{token}"),
+                _ui_button(lang, "btn_video", "video", callback_data=f"type:video:{token}"),
+                _ui_button(lang, "btn_voice", "voice", callback_data=f"type:voice:{token}"),
             ],
             [
-                InlineKeyboardButton(t(lang, "btn_audio"), callback_data=f"type:audio:{token}"),
-                InlineKeyboardButton(t(lang, "btn_cancel"), callback_data=f"cancel:{token}"),
+                _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
+                _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
             ],
             [_back_button(lang, f"nav:menu:{token}")],
         ]
@@ -99,16 +127,16 @@ def video_quality_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(t(lang, "btn_q_480"), callback_data=f"dl:video:480:{token}"),
-                InlineKeyboardButton(t(lang, "btn_q_720"), callback_data=f"dl:video:720:{token}"),
+                _ui_button(lang, "btn_q_480", "q480", callback_data=f"dl:video:480:{token}"),
+                _ui_button(lang, "btn_q_720", "q720", callback_data=f"dl:video:720:{token}"),
             ],
             [
-                InlineKeyboardButton(t(lang, "btn_q_1080"), callback_data=f"dl:video:1080:{token}"),
-                InlineKeyboardButton(t(lang, "btn_q_best"), callback_data=f"dl:video:best:{token}"),
+                _ui_button(lang, "btn_q_1080", "q1080", callback_data=f"dl:video:1080:{token}"),
+                _ui_button(lang, "btn_q_best", "qorig", callback_data=f"dl:video:best:{token}"),
             ],
             [
-                InlineKeyboardButton(t(lang, "btn_back"), callback_data=f"back:{token}"),
-                InlineKeyboardButton(t(lang, "btn_cancel"), callback_data=f"cancel:{token}"),
+                _back_button(lang, f"back:{token}"),
+                _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
             ],
         ]
     )
@@ -118,8 +146,8 @@ def force_join_keyboard(lang: str, channel_url: str) -> InlineKeyboardMarkup:
     """دکمه‌های جوین اجباری: عضویت در کانال + بررسی عضویت + بازگشت."""
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton(t(lang, "btn_join_channel"), url=channel_url)],
-            [InlineKeyboardButton(t(lang, "btn_check_join"), callback_data="check_join")],
+            [_ui_button(lang, "btn_join_channel", "channel", url=channel_url)],
+            [_ui_button(lang, "btn_check_join", "check", callback_data="check_join")],
             [_back_button(lang, "nav:joinback")],
         ]
     )
@@ -130,11 +158,11 @@ def audio_only_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(t(lang, "btn_voice"), callback_data=f"type:voice:{token}"),
-                InlineKeyboardButton(t(lang, "btn_audio"), callback_data=f"type:audio:{token}"),
+                _ui_button(lang, "btn_voice", "voice", callback_data=f"type:voice:{token}"),
+                _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
             ],
             [
-                InlineKeyboardButton(t(lang, "btn_cancel"), callback_data=f"cancel:{token}"),
+                _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
             ],
             [_back_button(lang, f"nav:menu:{token}")],
         ]
