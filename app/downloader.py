@@ -582,6 +582,26 @@ def js_runtime_status() -> str:
     return f"node JS runtime available: {out} ({path})"
 
 
+BGUTIL_POT_BASE_URL = (os.getenv("BGUTIL_POT_BASE_URL") or "http://127.0.0.1:4416").strip().rstrip("/")
+
+
+def pot_provider_status() -> str:
+    """برای لاگ استارتاپ: آیا سرور PO Token (bgutil HTTP) در دسترس است و افزونه‌ی yt-dlp نصب شده؟"""
+    try:
+        import importlib.metadata as md
+        plugin_version = md.version("bgutil-ytdlp-pot-provider")
+    except Exception:
+        plugin_version = None
+    plugin = f"plugin bgutil-ytdlp-pot-provider {plugin_version}" if plugin_version else "plugin bgutil-ytdlp-pot-provider NOT installed"
+    try:
+        req = urllib.request.Request(BGUTIL_POT_BASE_URL + "/ping")
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return f"bgutil PO Token server reachable at {BGUTIL_POT_BASE_URL} (server {data.get('version')}); {plugin}"
+    except Exception as exc:
+        return f"bgutil PO Token server NOT reachable at {BGUTIL_POT_BASE_URL} ({type(exc).__name__}); {plugin}"
+
+
 def _apply_common_opts(ydl_opts: dict, user_id: Optional[int]) -> None:
     cookiefile = resolve_cookiefile(user_id)
     if cookiefile:
@@ -590,10 +610,14 @@ def _apply_common_opts(ydl_opts: dict, user_id: Optional[int]) -> None:
         ydl_opts["proxy"] = PROXY_URL
     # حل چالش n/sig یوتیوب با Node (در غیر این صورت با کوکی: «The page needs to be reloaded»)
     ydl_opts.setdefault("js_runtimes", _node_js_runtime())
+    # سرور PO Token محلی bgutil (اگر بالا باشد، yt-dlp برای کلاینت‌هایی مثل mweb توکن می‌گیرد)
+    ea = dict(ydl_opts.get("extractor_args") or {})
+    ea.setdefault("youtubepot-bgutilhttp", {"base_url": [BGUTIL_POT_BASE_URL]})
+    ydl_opts["extractor_args"] = ea
 
 
 # کلاینت‌های پلیر که با کوکی لاگین امتحان می‌شوند (به ترتیب)
-_YT_COOKIE_CLIENTS = ("tv", "mweb", "web_embedded")
+_YT_COOKIE_CLIENTS = ("mweb", "tv", "web_embedded")
 
 
 def _yt_cookie_client_opts(ydl_opts: dict, client: str) -> dict:
@@ -894,7 +918,8 @@ _YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
     "youtu.be", "www.youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com",
 }
-_YT_FALLBACK_CLIENTS = ("ios_producer", "tv_embedded", "visionos", "android_music", "android_creator")
+# mweb اول: با PO Token از bgutil کار می‌کند و برای عبور از «Sign in to confirm you're not a bot» طراحی شده
+_YT_FALLBACK_CLIENTS = ("mweb", "ios_producer", "tv_embedded", "visionos", "android_music", "android_creator")
 _YT_PYTUBEFIX_CLIENTS = ("ANDROID_VR", "VISION_OS")
 
 
@@ -919,7 +944,9 @@ def _yt_client_opts(ydl_opts: dict, client: str) -> dict:
     """همان تنظیمات، ولی بدون کوکی و با کلاینت مشخص پلیر یوتیوب."""
     opts = dict(ydl_opts)
     opts.pop("cookiefile", None)
-    opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+    ea = {k: v for k, v in (opts.get("extractor_args") or {}).items() if k != "youtube"}
+    ea["youtube"] = {"player_client": [client]}
+    opts["extractor_args"] = ea
     return opts
 
 
@@ -1072,9 +1099,11 @@ _FREE_PROXY_SOURCES = (
     ("https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt", "socks5h"),
 )
 _PROXY_LIST_TTL = 1800          # فهرست پروکسی‌ها هر ۳۰ دقیقه تازه می‌شود
-_PROXY_PROBE_BUDGET = 22.0      # حداکثر زمان بررسی پروکسی‌ها (ثانیه)
-_PROXY_PROBE_SAMPLE = 160       # تعداد پروکسی در هر دور بررسی
-_PROXY_YTDLP_TRIES = 3          # حداکثر تلاش yt-dlp با پروکسی‌های تأییدشده
+_PROXY_PROBE_BUDGET = 6.0       # حداکثر زمان بررسی پروکسی‌ها (ثانیه)
+_PROXY_PROBE_SAMPLE = 60        # تعداد پروکسی در هر دور بررسی
+_PROXY_YTDLP_TRIES = 2          # حداکثر تلاش yt-dlp با پروکسی‌های تأییدشده
+_FREE_PROXY_STAGE_BUDGET = 18.0 # سقف کل مرحله‌ی پروکسی رایگان (بررسی + تلاش‌ها)، ثانیه
+_FREE_PROXY_LIST_TIMEOUT = 4    # مهلت دریافت هر فهرست پروکسی (ثانیه)
 
 _proxy_lock = threading.Lock()
 _proxy_cache: dict = {"list": [], "fetched": 0.0, "good": [], "bad": {}}
@@ -1115,7 +1144,7 @@ def _load_free_proxy_list() -> list:
     def fetch(src):
         url, scheme = src
         try:
-            return scheme, _fetch_text_direct(url, timeout=10)
+            return scheme, _fetch_text_direct(url, timeout=_FREE_PROXY_LIST_TIMEOUT)
         except Exception as exc:
             logger.info("Proxy list fetch failed for %s: %s", urllib.parse.urlsplit(url).hostname, type(exc).__name__)
             return scheme, ""
@@ -1144,7 +1173,7 @@ def _load_free_proxy_list() -> list:
     return found
 
 
-def _probe_proxy_youtube(proxy: str, timeout: int = 5) -> bool:
+def _probe_proxy_youtube(proxy: str, timeout: int = 3) -> bool:
     """بررسی سریع: آیا پروکسی به یوتیوب وصل می‌شود؟"""
     try:
         handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
@@ -1202,10 +1231,14 @@ def _offip_opts(ydl_opts: dict, proxy: str, client: str) -> dict:
     opts = dict(ydl_opts)
     opts.pop("cookiefile", None)
     opts["proxy"] = proxy
-    opts["socket_timeout"] = 15
-    opts["retries"] = 1
+    opts["socket_timeout"] = 6
+    opts["retries"] = 0
+    opts["extractor_retries"] = 0
+    opts["fragment_retries"] = 1
     if client != "default":
-        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+        ea = {k: v for k, v in (opts.get("extractor_args") or {}).items() if k != "youtube"}
+        ea["youtube"] = {"player_client": [client]}
+        opts["extractor_args"] = ea
     return opts
 
 
@@ -1215,7 +1248,7 @@ def _cobalt_request(api: str, payload: dict) -> dict:
         api + "/", data=data, method="POST",
         headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
     )
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as resp:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=8) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
@@ -1257,7 +1290,7 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[
     errors = []
     for api in _COBALT_APIS:
         host = urllib.parse.urlsplit(api).hostname
-        for attempt in range(4):  # بعضی سرورهای پشت Cobalt گاهی فایل خالی/۴۰۴ می‌دهند
+        for attempt in range(2):  # بعضی سرورهای پشت Cobalt گاهی فایل خالی/۴۰۴ می‌دهند
             try:
                 data = _cobalt_request(api, payload)
                 status = data.get("status")
@@ -1302,8 +1335,9 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
     except Exception as exc:
         logger.info("Cobalt video bridge failed for %s: %s", url, str(exc)[:200])
     tries = 0
+    stage_deadline = time.time() + _FREE_PROXY_STAGE_BUDGET
     for proxy in _candidate_free_proxies():
-        if tries >= _PROXY_YTDLP_TRIES:
+        if tries >= _PROXY_YTDLP_TRIES or time.time() > stage_deadline:
             break
         tries += 1
         _clear_dir_files(output_dir)
@@ -1321,7 +1355,7 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
 
 def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: dict, target_ext: str) -> Optional[tuple[Path, str]]:
     def run(proxy: str, client: str) -> tuple[Path, str]:
-        with yt_dlp.YoutubeDL(_offip_opts(base_opts, proxy, client)) as ydl:
+        with yt_dlp.YoutubeDL(_with_pot_logger(_offip_opts(base_opts, proxy, client))) as ydl:
             info = ydl.extract_info(url, download=True)
             if not info:
                 raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
@@ -1349,8 +1383,9 @@ def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: 
     except Exception as exc:
         logger.info("Cobalt audio bridge failed for %s: %s", url, str(exc)[:200])
     tries = 0
+    stage_deadline = time.time() + _FREE_PROXY_STAGE_BUDGET
     for proxy in _candidate_free_proxies():
-        if tries >= _PROXY_YTDLP_TRIES:
+        if tries >= _PROXY_YTDLP_TRIES or time.time() > stage_deadline:
             break
         tries += 1
         _clear_dir_files(output_dir)
@@ -1364,6 +1399,37 @@ def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: 
             logger.info("Free proxy %s failed for %s: %s", _proxy_label(proxy), url, str(exc)[:150])
     _clear_dir_files(output_dir)
     return None
+
+
+class _PotLogForwarder:
+    """پیام‌های yt-dlp درباره‌ی ساخت PO Token را در لاگ INFO ربات ثبت می‌کند (بدون هیچ مقدار حساس)."""
+
+    def debug(self, msg):
+        self._forward(msg)
+
+    def info(self, msg):
+        self._forward(msg)
+
+    def warning(self, msg, only_once=False):
+        self._forward(msg)
+
+    def error(self, msg, *args, **kwargs):
+        pass
+
+    @staticmethod
+    def _forward(msg) -> None:
+        try:
+            text = str(msg)
+            if "PO Token" in text and ("Generating" in text or "Retrieved" in text):
+                logger.info("yt-dlp %s", text.strip()[:200])
+        except Exception:
+            pass
+
+
+def _with_pot_logger(opts: dict) -> dict:
+    if "logger" not in opts:
+        opts["logger"] = _PotLogForwarder()
+    return opts
 
 
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
@@ -1388,7 +1454,7 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
     _apply_common_opts(ydl_opts, user_id)
 
     def _attempt(opts: dict) -> DownloadResult:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with yt_dlp.YoutubeDL(_with_pot_logger(opts)) as ydl:
             info = ydl.extract_info(url, download=True)
             if not info:
                 raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
@@ -1489,7 +1555,7 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     _apply_common_opts(ydl_opts, user_id)
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL(_with_pot_logger(ydl_opts)) as ydl:
             info = ydl.extract_info(url, download=True)
             if not info:
                 raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
@@ -1510,7 +1576,7 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
                 for client in _YT_COOKIE_CLIENTS:
                     _clear_dir_files(output_dir)
                     try:
-                        with yt_dlp.YoutubeDL(_yt_cookie_client_opts(ydl_opts, client)) as ydl:
+                        with yt_dlp.YoutubeDL(_with_pot_logger(_yt_cookie_client_opts(ydl_opts, client))) as ydl:
                             info = ydl.extract_info(url, download=True)
                             if not info:
                                 raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
@@ -1532,7 +1598,7 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
                         opts.pop("cookiefile", None)
                         if client != "default":
                             opts = _yt_client_opts(ydl_opts, client)
-                        with yt_dlp.YoutubeDL(opts) as ydl:
+                        with yt_dlp.YoutubeDL(_with_pot_logger(opts)) as ydl:
                             info = ydl.extract_info(url, download=True)
                             if not info:
                                 raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")

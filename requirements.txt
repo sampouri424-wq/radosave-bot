@@ -3,3 +3,4 @@ yt-dlp[default]>=2026.12.12
 pytubefix>=11.5.0
 PySocks>=1.7.1
 aiohttp>=3.9
+bgutil-ytdlp-pot-provider==2.0.2

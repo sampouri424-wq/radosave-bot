@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import signal
+import time
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -51,9 +52,21 @@ def _log_startup_diagnostics() -> None:
         logger.info("YouTube JS runtime: %s", js_runtime_status())
     except Exception as exc:
         logger.warning("JS runtime startup check failed: %s", type(exc).__name__)
+    try:
+        from app.downloader import pot_provider_status
+        # سرور bgutil کمی بعد از ربات بالا می‌آید؛ چند ثانیه برای آماده‌شدنش صبر می‌کنیم.
+        status = ""
+        for _ in range(10):
+            status = pot_provider_status()
+            if "reachable at" in status and "NOT reachable" not in status:
+                break
+            time.sleep(1)
+        logger.info("YouTube PO Token provider: %s", status)
+    except Exception as exc:
+        logger.warning("PO Token provider startup check failed: %s", type(exc).__name__)
 
 
-_log_startup_diagnostics()
+threading.Thread(target=_log_startup_diagnostics, name="startup-diagnostics", daemon=True).start()
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
