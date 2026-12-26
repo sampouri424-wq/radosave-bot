@@ -6,6 +6,27 @@ from app.i18n import t
 
 PLATFORM_ORDER = ["instagram", "tiktok", "youtube", "threads", "x", "soundcloud"]
 
+# ایموجی‌های پریمیوم (custom emoji) لوگوی هر پلتفرم از پک عمومی «Application Emoji»
+# (t.me/addemoji/ApplicationEmoji، sticker_type=custom_emoji). هر کدام با getCustomEmojiStickers
+# و با دیدن تصویر بندانگشتی تأیید شده است.
+PLATFORM_CUSTOM_EMOJI = {
+    "instagram": "5319160079465857105",
+    "tiktok": "5327982530702359565",
+    "youtube": "5334681713316479679",
+    "threads": "5334592721594105691",
+    "x": "5330337435500951363",
+    "soundcloud": "5345844509412444249",
+}
+
+
+def _platform_button(lang: str, platform: str) -> InlineKeyboardButton:
+    """دکمه پلتفرم با لوگوی پریمیوم کنار اسم؛ ایموجی یونیکد اول متن حذف می‌شود تا دو ایموجی کنار هم نیفتد."""
+    label = t(lang, f"plat_{platform}")
+    icon = PLATFORM_CUSTOM_EMOJI.get(platform)
+    if icon and " " in label:
+        label = label.split(" ", 1)[1]
+    return InlineKeyboardButton(label, callback_data=f"plat:{platform}", icon_custom_emoji_id=icon)
+
 
 def _back_button(lang: str, callback_data: str) -> InlineKeyboardButton:
     """دکمه دوزبانه «🔙 بازگشت» / «🔙 Back»."""
@@ -40,7 +61,7 @@ def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
     for i in range(0, len(PLATFORM_ORDER), 2):
         rows.append(
             [
-                InlineKeyboardButton(t(lang, f"plat_{p}"), callback_data=f"plat:{p}")
+                _platform_button(lang, p)
                 for p in PLATFORM_ORDER[i:i + 2]
             ]
         )
