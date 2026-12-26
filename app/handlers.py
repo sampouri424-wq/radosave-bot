@@ -40,6 +40,7 @@ from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, t
 from app.keyboards import (
     audio_only_keyboard,
     force_join_keyboard,
+    back_to_menu_keyboard,
     language_keyboard,
     link_prompt_keyboard,
     media_type_keyboard,
@@ -87,6 +88,15 @@ async def safe_edit_message_text(query, text: str, **kwargs) -> None:
         if "message is not modified" in str(exc).lower():
             logger.debug("Ignored BadRequest: message is not modified")
             return
+        # اگر پیام قابل ویرایش نبود (مثلاً حذف شده یا پیام رسانه‌ای است)، پیام تازه فرستاده می‌شود
+        logger.info("edit_message_text failed (%s); sending a new message instead", exc)
+        msg = getattr(query, "message", None)
+        if msg is not None:
+            try:
+                await msg.reply_text(text, **kwargs)
+                return
+            except TelegramError as exc2:
+                logger.warning("Fallback reply_text failed: %s", exc2)
         raise
 
 
@@ -321,9 +331,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "menu" and len(parts) == 2:
         if parts[1] == "lang":
             await query.answer()
-            await safe_edit_message_text(query, language_selection_text(), reply_markup=language_keyboard())
+            # انتخاب زبان از داخل منوی پلتفرم‌ها باز شده: دکمه بازگشت به منوی پلتفرم‌ها دارد
+            await safe_edit_message_text(
+                query, language_selection_text(), reply_markup=language_keyboard(back_lang=lang)
+            )
             return
         if parts[1] == "platforms":
+            if user_id:
+                _awaiting_cookies.discard(user_id)
             await query.answer()
             await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
             return
@@ -344,6 +359,43 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=link_prompt_keyboard(lang),
         )
         return
+
+    # دکمه‌های «🔙 بازگشت»
+    if action == "nav" and len(parts) >= 2:
+        if parts[1] == "menu":
+            # بازگشت از منوی انتخاب نوع فایل (ویدیو / ویس / MP3) به منوی اصلی پلتفرم‌ها
+            if len(parts) == 3:
+                item = link_store.get(parts[2])
+                if item and item.user_id != user_id:
+                    await query.answer(t(lang, "not_your_button"), show_alert=True)
+                    return
+                link_store.pop(parts[2])
+            await query.answer()
+            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+            return
+        if parts[1] == "joinback":
+            # بازگشت از صفحه جوین اجباری به منوی قبلی (کیفیت یا نوع فایل) یا منوی اصلی
+            await query.answer()
+            pending = flow_store.pop_pending(user_id) if user_id else None
+            if pending is None or (pending.user_id and pending.user_id != user_id):
+                await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+                return
+            token = link_store.put(url=pending.url, user_id=user_id or 0)
+            if is_soundcloud_url(pending.url):
+                await safe_edit_message_text(
+                    query, t(lang, "choose_type_audio"), reply_markup=audio_only_keyboard(token, lang)
+                )
+            elif pending.media_type == "video":
+                # صفحه قبلی: انتخاب کیفیت ویدیو
+                await safe_edit_message_text(
+                    query, t(lang, "choose_quality"), reply_markup=video_quality_keyboard(token, lang)
+                )
+            else:
+                # صفحه قبلی: انتخاب نوع فایل
+                await safe_edit_message_text(
+                    query, t(lang, "choose_type"), reply_markup=media_type_keyboard(token, lang)
+                )
+            return
 
     if action == "cancel" and len(parts) == 2:
         token = parts[1]
@@ -744,7 +796,9 @@ async def cookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     user_id, lang = guard
     status = t(lang, "cookies_status_saved" if _has_personal_cookies(user_id) else "cookies_status_none")
-    await update.effective_message.reply_text(t(lang, "cookies_help", status=status))
+    await update.effective_message.reply_text(
+        t(lang, "cookies_help", status=status), reply_markup=back_to_menu_keyboard(lang)
+    )
 
 
 async def setcookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -761,7 +815,7 @@ async def setcookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     if user_id:
         _awaiting_cookies.add(user_id)
-    await message.reply_text(t(lang, "setcookies_prompt"))
+    await message.reply_text(t(lang, "setcookies_prompt"), reply_markup=back_to_menu_keyboard(lang))
 
 
 async def clearcookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
