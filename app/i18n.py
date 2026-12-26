@@ -1,0 +1,131 @@
+from typing import Any
+
+DEFAULT_LANG = "fa"
+SUPPORTED_LANGS = {"fa", "en"}
+
+STRINGS: dict[str, dict[str, str]] = {
+    "fa": {
+        "start": (
+            "سلام! 👋\n"
+            "لینک پست یا ویدیو از اینستاگرام، توییتر (X)، یوتیوب، تیک‌تاک یا هر سایت دیگه رو بفرست.\n\n"
+            "بعدش خودم ازت می‌پرسم:\n"
+            "• به صورت *ویدیو* می‌خوایش یا *ویس / فایل صوتی*؟\n"
+            "• اگر ویدیو بود، با چه کیفیتی (۴۸۰، ۷۲۰، ۱۰۸۰ یا کیفیت اصلی)؟\n\n"
+            "💡 اگر حجم فایل بالای ۵۰ مگابایت باشه، خودکار فشرده‌ش می‌کنم تا تو تلگرام ارسال بشه.\n"
+            "🌐 برای تغییر زبان از دکمه‌های زیر یا دستور /lang استفاده کن."
+        ),
+        "help": (
+            "📌 راهنمای سریع:\n"
+            "۱. لینک پست یا ویدیو رو بفرست.\n"
+            "۲. از دکمه‌های زیر پیام انتخاب کن که ویدیو می‌خوای، ویس تلگرام یا فایل MP3.\n"
+            "۳. برای ویدیو، کیفیت دلخواهت (۴۸۰p، ۷۲۰p، ۱۰۸۰p یا کیفیت اصلی) رو بزن.\n"
+            "۴. با دستور /lang می‌تونی هر وقت خواستی زبان ربات رو بین فارسی و انگلیسی عوض کنی.\n"
+            "۵. فایل‌های موقت بلافاصله بعد از ارسال از سرور پاک می‌شن."
+        ),
+        "choose_lang": "🌐 لطفاً زبان ربات را انتخاب کن:",
+        "lang_updated": "✅ زبان ربات روی **فارسی** تنظیم شد.",
+        "unauthorized": "⛔️ دسترسی شما به این ربات فعال نیست.",
+        "unauthorized_alert": "⛔️ دسترسی ندارید.",
+        "invalid_url": "لطفاً یک لینک معتبر (شروع‌شده با http یا https) بفرست.",
+        "choose_type": "این لینک رو چطوری برات دانلود کنم؟",
+        "choose_quality": "🎬 ویدیو با چه کیفیتی دانلود بشه؟",
+        "btn_video": "🎬 ویدیو",
+        "btn_voice": "🎙️ ویس تلگرام",
+        "btn_audio": "🎵 فایل صوتی (MP3)",
+        "btn_cancel": "❌ لغو",
+        "btn_back": "🔙 بازگشت",
+        "btn_q_480": "📱 ۴۸۰p",
+        "btn_q_720": "📺 ۷۲۰p",
+        "btn_q_1080": "🎬 ۱۰۸۰p",
+        "btn_q_best": "✨ کیفیت اصلی",
+        "q_label_480": "۴۸۰p",
+        "q_label_720": "۷۲۰p (HD)",
+        "q_label_1080": "۱۰۸۰p (Full HD)",
+        "q_label_best": "کیفیت اصلی",
+        "not_your_button": "این دکمه‌ها برای پیام کاربر دیگه‌ایه.",
+        "cancelled_alert": "لغو شد.",
+        "cancelled_msg": "❌ درخواست لغو شد.",
+        "expired_alert": "مهلت این لینک تموم شده؛ دوباره بفرست.",
+        "expired_msg": "⌛️ مهلت انتخاب تموم شد. لطفاً لینک رو دوباره بفرست.",
+        "invalid_option": "گزینه نامعتبر است.",
+        "starting_download": "شروع دانلود...",
+        "starting_audio": "شروع دانلود صدا...",
+        "downloading_video": "⏳ در حال دانلود ویدیو با کیفیت {quality}... لطفاً کمی صبر کن.",
+        "downloading_voice": "⏳ در حال استخراج صدا و تبدیل به ویس تلگرام...",
+        "downloading_audio": "⏳ در حال استخراج فایل صوتی (MP3)...",
+        "compressing_video": "⚙️ حجم ویدیو بالای ۵۰ مگابایته؛ در حال فشرده‌سازی برای ارسال در تلگرام...",
+        "compressing_audio": "⚙️ حجم صدا بالای ۵۰ مگابایته؛ در حال فشرده‌سازی برای ارسال در تلگرام...",
+        "still_too_large": "❌ حتی بعد از فشرده‌سازی هم حجم فایل بیشتر از سقف ۵۰ مگابایتی تلگرام شد.",
+        "uploading": "📤 دانلود تموم شد! در حال ارسال فایل...",
+        "err_private": "❌ این پست خصوصی یا نیازمند ورود به حساب کاربریه و بدون کوکی قابل دانلود نیست.",
+        "err_max_size": "❌ حجم فایل اصلی خیلی زیاده (بیشتر از ۵۰۰ مگابایت) و دانلودش متوقف شد.",
+        "err_download_failed": "❌ متأسفانه دانلود این لینک ناموفق بود. مطمئن شو لینک درسته و پست عمومیه.",
+        "err_timeout": "❌ پردازش یا فشرده‌سازی فایل بیش از حد طول کشید و متوقف شد.",
+        "err_unexpected": "❌ خطای غیرمنتظره‌ای رخ داد. لطفاً دوباره امتحان کن.",
+    },
+    "en": {
+        "start": (
+            "Hi! 👋\n"
+            "Send me a post or video link from Instagram, X (Twitter), YouTube, TikTok, or any other supported site.\n\n"
+            "I'll ask you:\n"
+            "• Whether you want it as a *Video*, *Voice Note*, or *MP3 Audio*\n"
+            "• For videos, which quality you prefer (480p, 720p, 1080p, or Original)\n\n"
+            "💡 Files over Telegram's 50 MB limit are automatically compressed before sending.\n"
+            "🌐 Switch language anytime using the buttons below or /lang."
+        ),
+        "help": (
+            "📌 Quick Guide:\n"
+            "1. Send any video or post link.\n"
+            "2. Choose Video, Telegram Voice Note, or MP3 Audio from the buttons.\n"
+            "3. For videos, pick your preferred quality (480p, 720p, 1080p, or Original).\n"
+            "4. Use /lang anytime to switch between Persian and English.\n"
+            "5. Temporary files are deleted automatically right after sending."
+        ),
+        "choose_lang": "🌐 Please choose your language:",
+        "lang_updated": "✅ Language set to **English**.",
+        "unauthorized": "⛔️ You don't have access to this bot.",
+        "unauthorized_alert": "⛔️ Access denied.",
+        "invalid_url": "Please send a valid link starting with http or https.",
+        "choose_type": "How would you like to download this link?",
+        "choose_quality": "🎬 Which video quality would you like?",
+        "btn_video": "🎬 Video",
+        "btn_voice": "🎙️ Voice Note",
+        "btn_audio": "🎵 Audio (MP3)",
+        "btn_cancel": "❌ Cancel",
+        "btn_back": "🔙 Back",
+        "btn_q_480": "📱 480p",
+        "btn_q_720": "📺 720p",
+        "btn_q_1080": "🎬 1080p",
+        "btn_q_best": "✨ Original",
+        "q_label_480": "480p",
+        "q_label_720": "720p (HD)",
+        "q_label_1080": "1080p (Full HD)",
+        "q_label_best": "Original Quality",
+        "not_your_button": "These buttons belong to another user's request.",
+        "cancelled_alert": "Cancelled.",
+        "cancelled_msg": "❌ Request cancelled.",
+        "expired_alert": "This link has expired. Please send it again.",
+        "expired_msg": "⌛️ Selection expired. Please send the link again.",
+        "invalid_option": "Invalid option.",
+        "starting_download": "Starting download...",
+        "starting_audio": "Extracting audio...",
+        "downloading_video": "⏳ Downloading video in {quality}... Please wait.",
+        "downloading_voice": "⏳ Extracting audio and converting to a Telegram voice note...",
+        "downloading_audio": "⏳ Extracting MP3 audio...",
+        "compressing_video": "⚙️ Video is over 50 MB; compressing to fit Telegram's limit...",
+        "compressing_audio": "⚙️ Audio is over 50 MB; compressing to fit Telegram's limit...",
+        "still_too_large": "❌ Even after compression, the file still exceeds Telegram's 50 MB limit.",
+        "uploading": "📤 Download complete! Uploading file...",
+        "err_private": "❌ This post is private or requires login and cannot be downloaded without cookies.",
+        "err_max_size": "❌ The source file is too large (over 500 MB) and was skipped.",
+        "err_download_failed": "❌ Failed to download this link. Make sure the URL is valid and public.",
+        "err_timeout": "❌ Processing or compression took too long and timed out.",
+        "err_unexpected": "❌ An unexpected error occurred. Please try again.",
+    },
+}
+
+
+def t(lang: str, key: str, **kwargs: Any) -> str:
+    table = STRINGS.get(lang, STRINGS[DEFAULT_LANG])
+    text = table.get(key) or STRINGS[DEFAULT_LANG].get(key, key)
+    return text.format(**kwargs) if kwargs else text

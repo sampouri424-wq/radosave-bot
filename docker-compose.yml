@@ -1,0 +1,11 @@
+services:
+  downloader-bot:
+    build: .
+    container_name: tg-downloader-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      # اگر برای اینستاگرام یا یوتیوب نیاز به کوکی داشتی، خط زیر را از کامنت خارج کن:
+      # - ./cookies.txt:/app/cookies.txt:ro

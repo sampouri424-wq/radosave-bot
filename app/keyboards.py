@@ -1,0 +1,51 @@
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from app.i18n import t
+
+
+def language_keyboard() -> InlineKeyboardMarkup:
+    """دکمه‌های انتخاب زبان فارسی / انگلیسی."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🦁☀️ فارسی", callback_data="lang:fa"),
+                InlineKeyboardButton("🇬🇧 English", callback_data="lang:en"),
+            ]
+        ]
+    )
+
+
+def media_type_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
+    """دکمه‌های انتخاب نوع فایل: ویدیو، ویس یا فایل صوتی."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(t(lang, "btn_video"), callback_data=f"type:video:{token}"),
+                InlineKeyboardButton(t(lang, "btn_voice"), callback_data=f"type:voice:{token}"),
+            ],
+            [
+                InlineKeyboardButton(t(lang, "btn_audio"), callback_data=f"type:audio:{token}"),
+                InlineKeyboardButton(t(lang, "btn_cancel"), callback_data=f"cancel:{token}"),
+            ],
+        ]
+    )
+
+
+def video_quality_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
+    """دکمه‌های انتخاب کیفیت ویدیو."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(t(lang, "btn_q_480"), callback_data=f"dl:video:480:{token}"),
+                InlineKeyboardButton(t(lang, "btn_q_720"), callback_data=f"dl:video:720:{token}"),
+            ],
+            [
+                InlineKeyboardButton(t(lang, "btn_q_1080"), callback_data=f"dl:video:1080:{token}"),
+                InlineKeyboardButton(t(lang, "btn_q_best"), callback_data=f"dl:video:best:{token}"),
+            ],
+            [
+                InlineKeyboardButton(t(lang, "btn_back"), callback_data=f"back:{token}"),
+                InlineKeyboardButton(t(lang, "btn_cancel"), callback_data=f"cancel:{token}"),
+            ],
+        ]
+    )
