@@ -59,3 +59,18 @@ def force_join_keyboard(lang: str, channel_url: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(t(lang, "btn_check_join"), callback_data="check_join")],
         ]
     )
+
+
+def audio_only_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
+    """برای سکوهای فقط‌صدا مثل ساندکلود: فقط ویس تلگرام و فایل MP3 (بدون دکمه‌های کیفیت ویدیو)."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(t(lang, "btn_voice"), callback_data=f"type:voice:{token}"),
+                InlineKeyboardButton(t(lang, "btn_audio"), callback_data=f"type:audio:{token}"),
+            ],
+            [
+                InlineKeyboardButton(t(lang, "btn_cancel"), callback_data=f"cancel:{token}"),
+            ],
+        ]
+    )

@@ -33,10 +33,11 @@ from app.downloader import (
     compress_video_to_limit,
     download_audio,
     download_video,
+    is_soundcloud_url,
     probe_media,
 )
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, t
-from app.keyboards import force_join_keyboard, language_keyboard, media_type_keyboard, video_quality_keyboard
+from app.keyboards import audio_only_keyboard, force_join_keyboard, language_keyboard, media_type_keyboard, video_quality_keyboard
 from app.storage import LinkStore, UserLangStore
 
 logger = logging.getLogger("tg-downloader-bot.handlers")
@@ -183,6 +184,13 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     token = link_store.put(url=url, user_id=user_id or 0)
+    if is_soundcloud_url(url):
+        await message.reply_text(
+            t(lang, "choose_type_audio"),
+            reply_markup=audio_only_keyboard(token, lang),
+            reply_to_message_id=message.message_id,
+        )
+        return
     await message.reply_text(
         t(lang, "choose_type"),
         reply_markup=media_type_keyboard(token, lang),
@@ -255,6 +263,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer(t(lang, "not_your_button"), show_alert=True)
             return
         await query.answer()
+        if is_soundcloud_url(item.url):
+            await safe_edit_message_text(query,
+                t(lang, "choose_type_audio"),
+                reply_markup=audio_only_keyboard(token, lang),
+            )
+            return
         await safe_edit_message_text(query, 
             t(lang, "choose_type"),
             reply_markup=media_type_keyboard(token, lang),
@@ -270,6 +284,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         if item.user_id != user_id:
             await query.answer(t(lang, "not_your_button"), show_alert=True)
+            return
+
+        if media_type == "video" and is_soundcloud_url(item.url):
+            # ساندکلود ویدیو ندارد: به‌جای منوی کیفیت، فایل MP3 فرستاده می‌شود
+            link_store.pop(token)
+            await query.answer(t(lang, "starting_audio"))
+            await _process_download(
+                query=query,
+                context=context,
+                url=item.url,
+                media_type="audio",
+                quality="audio",
+                lang=lang,
+            )
             return
 
         if media_type == "video":
@@ -306,6 +334,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         await query.answer(t(lang, "starting_download"))
+        if media_type == "video" and is_soundcloud_url(item.url):
+            media_type, quality = "audio", "audio"
         await _process_download(
             query=query,
             context=context,
@@ -473,6 +503,18 @@ async def _process_download(
                         write_timeout=180,
                     )
             elif media_type == "audio":
+                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
+                with file_path.open("rb") as f:
+                    await context.bot.send_audio(
+                        chat_id=chat_id,
+                        audio=f,
+                        caption=caption,
+                        title="@RadoSave_bot",
+                        duration=meta.get("duration"),
+                        read_timeout=180,
+                        write_timeout=180,
+                    )
+            elif media_type == "video" and file_path.suffix.lower() in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}:
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
                 with file_path.open("rb") as f:
                     await context.bot.send_audio(

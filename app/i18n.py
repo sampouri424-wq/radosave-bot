@@ -7,7 +7,7 @@ STRINGS: dict[str, dict[str, str]] = {
     "fa": {
         "start": (
             "سلام! 👋\n"
-            "لینک پست یا ویدیو از اینستاگرام، تردز، توییتر (X)، یوتیوب، تیک‌تاک یا هر سایت دیگه رو بفرست.\n\n"
+            "لینک پست یا ویدیو از اینستاگرام، تردز، توییتر (X)، یوتیوب، تیک‌تاک، ساندکلود (SoundCloud) یا هر سایت دیگه رو بفرست.\n\n"
             "بعدش خودم ازت می‌پرسم:\n"
             "• به صورت *ویدیو* می‌خوایش یا *ویس / فایل صوتی*؟\n"
             "• اگر ویدیو بود، با چه کیفیتی (۴۸۰، ۷۲۰، ۱۰۸۰ یا کیفیت اصلی)؟\n\n"
@@ -17,7 +17,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "help": (
             "📌 راهنمای سریع:\n"
             "۱. لینک پست یا ویدیو رو بفرست.\n"
-            "۲. از دکمه‌های زیر پیام انتخاب کن که ویدیو می‌خوای، ویس تلگرام یا فایل MP3.\n"
+            "۲. از دکمه‌های زیر پیام انتخاب کن که ویدیو می‌خوای، ویس تلگرام یا فایل MP3 (برای ساندکلود فقط ویس یا MP3).\n"
             "۳. برای ویدیو، کیفیت دلخواهت (۴۸۰p، ۷۲۰p، ۱۰۸۰p یا کیفیت اصلی) رو بزن.\n"
             "۴. با دستور /lang می‌تونی هر وقت خواستی زبان ربات رو بین فارسی و انگلیسی عوض کنی.\n"
             "۵. فایل‌های موقت بلافاصله بعد از ارسال از سرور پاک می‌شن.\n"
@@ -29,6 +29,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "unauthorized_alert": "⛔️ دسترسی ندارید.",
         "invalid_url": "لطفاً یک لینک معتبر (شروع‌شده با http یا https) بفرست.",
         "choose_type": "این لینک رو چطوری برات دانلود کنم؟",
+        "choose_type_audio": "🎧 این لینک ساندکلوده. به صورت ویس تلگرام می‌خوایش یا فایل MP3؟",
         "choose_quality": "🎬 ویدیو با چه کیفیتی دانلود بشه؟",
         "btn_video": "🎬 ویدیو",
         "btn_voice": "🎙️ ویس تلگرام",
@@ -94,7 +95,7 @@ STRINGS: dict[str, dict[str, str]] = {
     "en": {
         "start": (
             "Hi! 👋\n"
-            "Send me a post or video link from Instagram, Threads, X (Twitter), YouTube, TikTok, or any other supported site.\n\n"
+            "Send me a post or video link from Instagram, Threads, X (Twitter), YouTube, TikTok, SoundCloud, or any other supported site.\n\n"
             "I'll ask you:\n"
             "• Whether you want it as a *Video*, *Voice Note*, or *MP3 Audio*\n"
             "• For videos, which quality you prefer (480p, 720p, 1080p, or Original)\n\n"
@@ -104,7 +105,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "help": (
             "📌 Quick Guide:\n"
             "1. Send any video or post link.\n"
-            "2. Choose Video, Telegram Voice Note, or MP3 Audio from the buttons.\n"
+            "2. Choose Video, Telegram Voice Note, or MP3 Audio from the buttons (SoundCloud: Voice Note or MP3).\n"
             "3. For videos, pick your preferred quality (480p, 720p, 1080p, or Original).\n"
             "4. Use /lang anytime to switch between Persian and English.\n"
             "5. Temporary files are deleted automatically right after sending.\n"
@@ -116,6 +117,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "unauthorized_alert": "⛔️ Access denied.",
         "invalid_url": "Please send a valid link starting with http or https.",
         "choose_type": "How would you like to download this link?",
+        "choose_type_audio": "🎧 This is a SoundCloud link. Do you want it as a Voice Note or an MP3 file?",
         "choose_quality": "🎬 Which video quality would you like?",
         "btn_video": "🎬 Video",
         "btn_voice": "🎙️ Voice Note",

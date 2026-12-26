@@ -960,8 +960,47 @@ def _pytubefix_audio(url: str, output_dir: Path, as_voice: bool) -> tuple[Path, 
     raise RuntimeError("pytubefix audio failed: " + "; ".join(errors))
 
 
+
+# ---------------------------------------------------------------------------
+# SoundCloud (سکوی فقط‌صدا)
+# ---------------------------------------------------------------------------
+# yt-dlp ترک‌های عمومی ساندکلود را بدون کوکی از استریم HLS (AAC) می‌گیرد.
+# لینک‌های کوتاه اشتراک‌گذاری اپ (on.soundcloud.com/...) استخراج‌کننده‌ی مستقیم
+# ندارند، پس اول ریدایرکت آن‌ها تا آدرس اصلی ترک دنبال می‌شود.
+
+def is_soundcloud_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "soundcloud.com" or host.endswith(".soundcloud.com")
+
+
+def resolve_soundcloud_url(url: str) -> str:
+    try:
+        host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return url
+    if host != "on.soundcloud.com":
+        return url
+    try:
+        opener = _http_opener()
+        req = urllib.request.Request(url, headers={"User-Agent": _MEDIA_USER_AGENT})
+        with opener.open(req, timeout=20) as resp:
+            final = resp.geturl()
+        if final and is_soundcloud_url(final) and (urllib.parse.urlsplit(final).hostname or "").lower() != "on.soundcloud.com":
+            logger.info("Resolved SoundCloud short link to %s", final.split("?")[0])
+            return final
+    except Exception as exc:
+        logger.info("SoundCloud short link resolve failed: %s", type(exc).__name__)
+    return url
+
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
+    if is_soundcloud_url(url):
+        # ساندکلود فقط صدا دارد: اگر حالت ویدیو خواسته شد، MP3 برمی‌گردانیم
+        path, title = download_audio(url, output_dir, as_voice=False, user_id=user_id)
+        return _single(path, title)
     ydl_opts = {
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
         "format": _build_video_format(quality),
@@ -1037,6 +1076,8 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
 
 def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود صدا و تبدیل به ویس تلگرام (OGG Opus) یا فایل MP3."""
+    if is_soundcloud_url(url):
+        url = resolve_soundcloud_url(url)
     target_codec = "opus" if as_voice else "mp3"
     target_ext = ".opus" if as_voice else ".mp3"
 
