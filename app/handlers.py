@@ -53,7 +53,7 @@ from app.downloader import (
     probe_media,
 )
 from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
-from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, t
+from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, busy_message, t
 from app import mtproto_uploader
 from app.youtube_queue import QueueFullError, download_queue, is_cobalt_backed_url
 from app.keyboards import (
@@ -1366,7 +1366,7 @@ async def _process_download(
         await safe_edit_message_text(query, t(lang, "err_spotify_not_found"))
     except CobaltRateLimitError:
         logger.info("YouTube busy (Cobalt HTTP 429); showing polite retry message for %s", url)
-        await safe_edit_message_text(query, t(lang, "err_youtube_busy"))
+        await safe_edit_message_text(query, busy_message(lang, url))
     except PhotoOnlyError:
         logger.info("Photo-only post requested as audio: %s", url)
         await safe_edit_message_text(query, t(lang, "err_photo_no_audio"))
@@ -1591,7 +1591,7 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except Exception as exc:
         logger.warning("Precache failed for %s: %s: %s", url, type(exc).__name__, str(exc)[:200])
         if isinstance(exc, CobaltRateLimitError):
-            text = t("fa", "err_youtube_busy")
+            text = busy_message("fa", url)
         else:
             text = "❌ پیش‌ذخیره ناموفق بود. لینک یا لاگ سرور را بررسی کنید."
     finally:

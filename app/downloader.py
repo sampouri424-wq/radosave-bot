@@ -1436,7 +1436,7 @@ def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow
     return (data.get("filename") or "").rsplit(".", 1)[0]
 
 
-def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[Path, str]:
+def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: Optional[int] = None) -> tuple[Path, str]:
     """mode: video | audio. خروجی: فایل خام دانلودشده از Cobalt و عنوان.
     مسابقه‌ی موازی: در هر دور تا ۳ نمونه همزمان درخواست می‌شوند و اولین فایل معتبر برنده است.
     روی 429 / 5xx / تایم‌اوت / فایل خالی تا ۳ دور با مکث کوتاه دوباره تلاش می‌شود."""
@@ -1448,7 +1448,8 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[
     apis = _cobalt_ranked_apis()
     errors: list = []
     rate_limited: set = set()  # نمونه‌هایی که در همین درخواست 429 داده‌اند؛ دوباره صدا زده نمی‌شوند
-    for rnd in range(_COBALT_ROUNDS):
+    max_rounds = _COBALT_ROUNDS if rounds is None else max(1, int(rounds))
+    for rnd in range(max_rounds):
         # نمونه‌ای که 429 داده در دورهای بعدی همین درخواست کنار گذاشته می‌شود تا پنجره‌ی محدودیتش تمدید نشود
         apis = [a for a in apis if a not in rate_limited]
         if not apis:
@@ -1495,7 +1496,7 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[
             dest.replace(final)
             logger.info("YouTube bridge succeeded via Cobalt %s (%s, round %d, raced %d) for %s.", host, mode, rnd + 1, len(group), url)
             return final, title
-        if rnd < _COBALT_ROUNDS - 1:
+        if rnd < max_rounds - 1:
             time.sleep(_COBALT_BACKOFF[min(rnd, len(_COBALT_BACKOFF) - 1)])
     raise RuntimeError("cobalt bridge failed: " + "; ".join(errors[-3:]))
 

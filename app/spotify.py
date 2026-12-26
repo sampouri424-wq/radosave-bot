@@ -340,15 +340,16 @@ def parse_youtube_search(page: str) -> list[dict]:
 
 
 _BAD_WORDS = ("karaoke", "instrumental", "cover", "remix", "slowed", "sped up", "nightcore", "8d audio",
-              "reaction", "live", "tutorial", "1 hour", "10 hours", "loop")
+              "reaction", "live", "tutorial", "1 hour", "10 hours", "loop", "version")
 
 
 def _norm(s: str) -> str:
     return re.sub(r"[^\w\s]", " ", (s or "").lower())
 
 
-def pick_best_youtube(results: list[dict], title: str, artist: str, duration: Optional[int]) -> Optional[str]:
-    best_id, best_score = None, float("-inf")
+def score_youtube_results(results: list[dict], title: str, artist: str, duration: Optional[int]) -> list[tuple[float, dict]]:
+    """نتایج دارای مدت را امتیاز می‌دهد و از بهترین به بدترین مرتب برمی‌گرداند: [(score, result)]."""
+    scored: list[tuple[float, dict]] = []
     title_words = [w for w in _norm(title).split() if len(w) > 1]
     first_artist = _norm((artist or "").split(",")[0]).strip()
     for rank, r in enumerate(results):
@@ -382,12 +383,51 @@ def pick_best_youtube(results: list[dict], title: str, artist: str, duration: Op
                 score += 1.5
             elif diff > 60:
                 score -= 4.0
-        if score > best_score:
-            best_id, best_score = r["id"], score
-    if best_id is None and results:
+        scored.append((score, r))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored
+
+
+def pick_best_youtube(results: list[dict], title: str, artist: str, duration: Optional[int]) -> Optional[str]:
+    scored = score_youtube_results(results, title, artist, duration)
+    if scored:
+        return scored[0][1]["id"]
+    if results:
         # همه بدون مدت بودند؛ اولین نتیجه
-        best_id = results[0]["id"]
-    return best_id
+        return results[0]["id"]
+    return None
+
+
+def _title_matches(candidate_title: str, title: str) -> bool:
+    """آیا عنوان نتیجه، نام آهنگ اسپاتیفای را دارد؟ (برای اینکه کاندیدای دوم آهنگ دیگری نباشد)"""
+    words = [w for w in _norm(title).split() if len(w) > 1]
+    if not words:
+        return True
+    ct = _norm(candidate_title)
+    ct_words = set(ct.split())
+    hit = sum(1 for w in words if w in ct_words or w in ct)
+    return hit / len(words) >= 0.6
+
+
+def rank_youtube_candidates(results: list[dict], title: str, artist: str, duration: Optional[int],
+                            limit: int = 2) -> list[str]:
+    """بهترین کاندیداها به ترتیب امتیاز؛ فقط نتایجی که نام آهنگ را دارند (حداکثر limit مورد).
+    نسخه‌های ریمیکس/اجرای زنده/اینسترومنتال کنار گذاشته می‌شوند مگر خود آهنگ چنین باشد."""
+    out: list[str] = []
+    norm_title = _norm(title)
+    for score, r in score_youtube_results(results, title, artist, duration):
+        vid_title = _norm(r.get("title", ""))
+        if not _title_matches(r.get("title", ""), title):
+            continue
+        if any(bad in vid_title and bad not in norm_title for bad in _BAD_WORDS):
+            continue
+        if score < 2.0:
+            continue
+        if r["id"] not in out:
+            out.append(r["id"])
+        if len(out) >= limit:
+            break
+    return out
 
 
 def search_youtube_html(query: str) -> list[dict]:
@@ -422,7 +462,8 @@ def search_youtube_ytdlp(query: str, limit: int = 6) -> list[dict]:
     return out
 
 
-def find_youtube_for_track(meta: SpotifyTrack) -> str:
+def find_youtube_candidates_for_track(meta: SpotifyTrack, limit: int = 2) -> list[str]:
+    """تا limit شناسهٔ ویدیوی یوتیوب به ترتیب تناسب (بهترین اول)."""
     artist = meta.artist or ""
     queries = [f"{artist} - {meta.title} official audio".strip(" -"), f"{artist} {meta.title} audio".strip()]
     for query in queries:
@@ -436,10 +477,17 @@ def find_youtube_for_track(meta: SpotifyTrack) -> str:
                 results = search_youtube_ytdlp(query)
             except Exception as exc:
                 logger.info("yt-dlp search fallback failed (%s): %s", query, str(exc)[:150])
-        vid = pick_best_youtube(results, meta.title, artist, meta.duration)
-        if vid:
-            logger.info("Spotify %s -> YouTube %s (%d candidates)", meta.track_id, vid, len(results))
-            return f"https://www.youtube.com/watch?v={vid}"
+        vids = rank_youtube_candidates(results, meta.title, artist, meta.duration, limit=limit)
+        if vids:
+            logger.info("Spotify %s -> YouTube %s (%d candidates)", meta.track_id, vids[0], len(results))
+            return vids
+    return []
+
+
+def find_youtube_for_track(meta: SpotifyTrack) -> str:
+    vids = find_youtube_candidates_for_track(meta, limit=1)
+    if vids:
+        return f"https://www.youtube.com/watch?v={vids[0]}"
     raise SpotifyNotFoundError(meta.track_id)
 
 
@@ -537,16 +585,13 @@ def load_spotify_meta(directory: Path) -> Optional[dict]:
 
 
 def download_spotify_track(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
-    from app.downloader import download_audio
-
     normalized = normalize_spotify_url(url, resolve_short=True)
     track_id = spotify_track_id(normalized)
     if not track_id:
         raise SpotifyNotFoundError(url)
     meta = fetch_spotify_metadata(track_id)
     logger.info("Spotify track %s: %s - %s", track_id, meta.artist, meta.title)
-    yt_url = find_youtube_for_track(meta)
-    src, _yt_title = download_audio(yt_url, output_dir, as_voice=False, user_id=user_id)
+    src = fetch_spotify_source_audio(meta, output_dir)
 
     cover = _download_cover(meta.cover_url, output_dir)
     display_title = meta.title
@@ -568,3 +613,195 @@ def download_spotify_track(url: str, output_dir: Path, as_voice: bool, user_id: 
     (output_dir / META_FILE).write_text(json.dumps(sidecar, ensure_ascii=False), encoding="utf-8")
     label = f"{meta.artist} - {meta.title}" if meta.artist else meta.title
     return path, label
+
+
+# ---------------------------------------------------------------------------
+# Audio sources: YouTube via Cobalt (max 2 candidates, 1 attempt each) -> SoundCloud
+# ---------------------------------------------------------------------------
+# روی رندر، Cobalt برای بعضی ویدیوها فایل خالی (content-length: 0) برمی‌گرداند و تکرار
+# همان ویدیو فقط سهمیهٔ ۵ درخواست در ۱۸۰ ثانیه را مصرف می‌کند و به 429 می‌رسد.
+# پس برای هر کاندیدای یوتیوب فقط یک تلاش Cobalt انجام می‌شود و بعد ساندکلود
+# (مستقیم با yt-dlp، بدون Cobalt و بدون بررسی ربات یوتیوب) امتحان می‌شود.
+
+_MAX_YT_CANDIDATES = 2
+_SC_MIN_SECONDS = 35  # پیش‌نمایش‌های ۳۰ ثانیه‌ای Go+/DRM
+
+
+def _probe_duration(path: Path) -> Optional[float]:
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        return float(res.stdout.strip())
+    except Exception:
+        return None
+
+
+def _duration_plausible(path: Path, expected: Optional[int]) -> bool:
+    dur = _probe_duration(path)
+    if dur is None:
+        return True
+    if dur <= _SC_MIN_SECONDS:
+        return False
+    if expected and expected > 60 and abs(dur - expected) > max(45, expected * 0.35):
+        return False
+    return True
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    return getattr(exc, "code", None) == 429 or "429" in str(exc) or "rate limited" in str(exc).lower()
+
+
+def _fetch_youtube_candidate_audio(video_id: str, output_dir: Path) -> Path:
+    """یک تلاش Cobalt (حالت صدا) برای یک ویدیو؛ بدون تکرار همان ویدیو."""
+    from app.downloader import _cobalt_fetch
+
+    sub = output_dir / f"yt_{video_id}"
+    sub.mkdir(parents=True, exist_ok=True)
+    src, _title = _cobalt_fetch(f"https://www.youtube.com/watch?v={video_id}", sub, "audio", "best", rounds=1)
+    dest = output_dir / f"spotify_src_yt_{video_id}{src.suffix.lower() or '.mp3'}"
+    src.replace(dest)
+    return dest
+
+
+def search_soundcloud(query: str, limit: int = 5) -> list[dict]:
+    import yt_dlp
+
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True,
+            "noplaylist": True, "socket_timeout": 15}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
+    out = []
+    for e in (info or {}).get("entries") or []:
+        if not e:
+            continue
+        link = e.get("webpage_url") or e.get("url") or ""
+        if not link.startswith("http") or "api.soundcloud.com" in link:
+            continue
+        dur = e.get("duration")
+        out.append({
+            "id": str(e.get("id") or link),
+            "title": e.get("title") or "",
+            "channel": e.get("uploader") or e.get("channel") or "",
+            "duration": int(dur) if dur else None,
+            "url": link,
+        })
+    return out
+
+
+def pick_soundcloud_matches(results: list[dict], title: str, artist: str, duration: Optional[int],
+                            limit: int = 2) -> list[dict]:
+    """نتایج ساندکلود را فیلتر (پیش‌نمایش <=۳۵ ثانیه، نام آهنگ، ریمیکس/اجرای زنده) و مرتب می‌کند."""
+    usable = []
+    norm_title = _norm(title)
+    for r in results:
+        d = r.get("duration")
+        if d is not None and d <= _SC_MIN_SECONDS:
+            continue
+        if not _title_matches(r.get("title", ""), title):
+            continue
+        vt = _norm(r.get("title", ""))
+        if any(bad in vt and bad not in norm_title for bad in _BAD_WORDS):
+            continue
+        usable.append(r)
+    scored = score_youtube_results(usable, title, artist, duration)
+    # امتیاز آپلودکنندهٔ خود هنرمند
+    artists = [_norm(a).strip() for a in (artist or "").split(",") if a.strip()]
+    ranked = []
+    for score, r in scored:
+        up = _norm(r.get("channel", ""))
+        if any(a and a in up for a in artists):
+            score += 2.0
+        ranked.append((score, r))
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    return [r for _s, r in ranked[:limit]]
+
+
+def _download_soundcloud(link: str, output_dir: Path, tag: str) -> Path:
+    import yt_dlp
+
+    sub = output_dir / f"sc_{tag}"
+    sub.mkdir(parents=True, exist_ok=True)
+    opts = {
+        "outtmpl": str(sub / "%(id)s.%(ext)s"),
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 2,
+        "fragment_retries": 2,
+        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.extract_info(link, download=True)
+    files = [p for p in sub.iterdir() if p.is_file() and p.suffix.lower() in {".mp3", ".m4a", ".opus", ".ogg", ".aac"}]
+    if not files:
+        raise RuntimeError("soundcloud download produced no audio file")
+    src = max(files, key=lambda p: p.stat().st_size)
+    dest = output_dir / f"spotify_src_sc_{tag}{src.suffix.lower()}"
+    src.replace(dest)
+    return dest
+
+
+def fetch_soundcloud_for_track(meta: SpotifyTrack, output_dir: Path) -> Optional[Path]:
+    artist = meta.artist or ""
+    query = f"{artist} {meta.title}".strip()
+    try:
+        results = search_soundcloud(query, 5)
+    except Exception as exc:
+        logger.info("SoundCloud search failed for Spotify %s: %s", meta.track_id, str(exc)[:150])
+        return None
+    matches = pick_soundcloud_matches(results, meta.title, artist, meta.duration)
+    logger.info("Spotify %s: SoundCloud search returned %d results, %d usable", meta.track_id, len(results), len(matches))
+    for i, m in enumerate(matches):
+        try:
+            path = _download_soundcloud(m["url"], output_dir, str(i))
+        except Exception as exc:
+            logger.info("SoundCloud download failed for %s: %s", m["url"], str(exc)[:150])
+            continue
+        if not _duration_plausible(path, meta.duration):
+            logger.info("SoundCloud result %s rejected (preview or wrong duration) for Spotify %s", m["url"], meta.track_id)
+            path.unlink(missing_ok=True)
+            continue
+        logger.info("Spotify %s: audio fetched from SoundCloud %s (%s - %s)", meta.track_id, m["url"], m.get("channel"), m.get("title"))
+        return path
+    return None
+
+
+def fetch_spotify_source_audio(meta: SpotifyTrack, output_dir: Path) -> Path:
+    """صدای آهنگ را پیدا می‌کند: حداکثر ۲ کاندیدای یوتیوب (هر کدام یک تلاش Cobalt)،
+    و اگر Cobalt خطا/فایل خالی/429 داد، جستجو و دانلود مستقیم از ساندکلود."""
+    from app.downloader import CobaltRateLimitError, _cobalt_rate_limited
+
+    try:
+        candidates = find_youtube_candidates_for_track(meta, limit=_MAX_YT_CANDIDATES)
+    except Exception as exc:
+        logger.info("YouTube candidate search failed for Spotify %s: %s", meta.track_id, str(exc)[:150])
+        candidates = []
+    rate_limited = False
+    for idx, vid in enumerate(candidates[:_MAX_YT_CANDIDATES]):
+        try:
+            src = _fetch_youtube_candidate_audio(vid, output_dir)
+            if not _duration_plausible(src, None):
+                raise RuntimeError("youtube candidate audio too short")
+            logger.info("Spotify %s: audio fetched from YouTube %s (candidate %d)", meta.track_id, vid, idx + 1)
+            return src
+        except Exception as exc:
+            if _is_rate_limit_error(exc) or _cobalt_rate_limited():
+                rate_limited = True
+            logger.info(
+                "Spotify %s: YouTube candidate %d (%s) failed via Cobalt: %s%s",
+                meta.track_id, idx + 1, vid, str(exc)[:150],
+                "; skipping remaining YouTube candidates" if rate_limited else "",
+            )
+            if rate_limited:
+                break  # Cobalt محدود شده؛ کاندیدای بعدی هم 429 می‌گیرد -> مستقیم ساندکلود
+    logger.info("Spotify %s: trying SoundCloud fallback", meta.track_id)
+    sc = fetch_soundcloud_for_track(meta, output_dir)
+    if sc:
+        return sc
+    if rate_limited:
+        raise CobaltRateLimitError("cobalt rate limited (HTTP 429) and SoundCloud fallback failed")
+    raise SpotifyNotFoundError(meta.track_id)

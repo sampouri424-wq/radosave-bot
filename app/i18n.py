@@ -1,3 +1,4 @@
+import urllib.parse
 from typing import Any
 
 DEFAULT_LANG = "fa"
@@ -49,7 +50,8 @@ STRINGS: dict[str, dict[str, str]] = {
         'err_download_failed': '❌ متأسفانه دانلود این لینک ناموفق بود. مطمئن شو لینک درسته و پست عمومیه.',
         'err_timeout': '❌ پردازش یا فشرده\u200cسازی فایل بیش از حد طول کشید و متوقف شد.',
         'err_unexpected': '❌ خطای غیرمنتظره\u200cای رخ داد. لطفاً دوباره امتحان کن.',
-        'err_youtube_busy': '⏳ الان سرور دانلود یوتیوب کمی شلوغه؛ لطفاً ۲ تا ۳ دقیقه دیگه دوباره امتحان کن.',
+        'err_youtube_busy': '⏳ الان سرور دانلود {platform} کمی شلوغه؛ لطفاً ۲ تا ۳ دقیقه دیگه دوباره امتحان کن.',
+        'err_download_busy': '⏳ الان سرور دانلود کمی شلوغه؛ لطفاً ۲ تا ۳ دقیقه دیگه دوباره امتحان کن.',
         'queued': '⏳ لینکت تو صف دانلود قرار گرفت (نفر {position} در صف).\nبه‌محض تموم شدن دانلود قبلی، خودکار شروع می‌شه.',
         'queue_full': '⏳ صف دانلود الان پره؛ لطفاً یکی دو دقیقه دیگه دوباره امتحان کن.',
         'queue_duplicate': '⏳ همین لینک با همین کیفیت الان در حال آماده‌شدنه؛ به‌محض آماده شدن، خودکار برات ارسال می‌شه.',
@@ -136,7 +138,8 @@ STRINGS: dict[str, dict[str, str]] = {
         'err_download_failed': '❌ Failed to download this link. Make sure the URL is valid and public.',
         'err_timeout': '❌ Processing or compression took too long and timed out.',
         'err_unexpected': '❌ An unexpected error occurred. Please try again.',
-        'err_youtube_busy': '⏳ The YouTube download server is temporarily busy right now. Please try again in 2–3 minutes.',
+        'err_youtube_busy': '⏳ The {platform} download server is a bit busy right now. Please try again in 2–3 minutes.',
+        'err_download_busy': '⏳ The download server is a bit busy right now. Please try again in 2–3 minutes.',
         'queued': '⏳ Your link is in the download queue (position #{position}).\nIt will start automatically as soon as the current download finishes.',
         'queue_full': '⏳ The download queue is currently full. Please try again in a minute or two.',
         'queue_duplicate': '⏳ This same link and quality is already being prepared; it will be sent to you automatically as soon as it is ready.',
@@ -185,3 +188,58 @@ def t(lang: str, key: str, **kwargs: Any) -> str:
     table = STRINGS.get(lang, STRINGS[DEFAULT_LANG])
     text = table.get(key) or STRINGS[DEFAULT_LANG].get(key, key)
     return text.format(**kwargs) if kwargs else text
+
+
+# ---------- پیام «سرور شلوغ» با نام پلتفرم اصلی لینک کاربر ----------
+_BUSY_PLATFORM_NAMES = {
+    "spotify": {"fa": "اسپاتیفای", "en": "Spotify"},
+    "youtube": {"fa": "یوتیوب", "en": "YouTube"},
+    "instagram": {"fa": "اینستاگرام", "en": "Instagram"},
+    "twitter": {"fa": "ایکس (توییتر)", "en": "X (Twitter)"},
+    "soundcloud": {"fa": "ساندکلود", "en": "SoundCloud"},
+    "tiktok": {"fa": "تیک‌تاک", "en": "TikTok"},
+    "threads": {"fa": "تردز", "en": "Threads"},
+}
+
+
+def platform_key_for_url(url: str) -> str:
+    """پلتفرم لینکی که خود کاربر فرستاده (نه لینک واسط داخلی مثل یوتیوب برای اسپاتیفای)."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if url.lower().startswith("spotify:"):
+        return "spotify"
+    try:
+        host = (urllib.parse.urlsplit(url if "://" in url else "https://" + url).hostname or "").lower()
+    except ValueError:
+        return ""
+    host = host[4:] if host.startswith("www.") else host
+
+    def is_(domain: str) -> bool:
+        return host == domain or host.endswith("." + domain)
+
+    if is_("spotify.com") or is_("spotify.link") or is_("spotify.app.link"):
+        return "spotify"
+    if is_("youtube.com") or is_("youtu.be") or is_("youtube-nocookie.com"):
+        return "youtube"
+    if is_("instagram.com") or is_("instagr.am") or is_("ddinstagram.com") or is_("kkinstagram.com"):
+        return "instagram"
+    if is_("x.com") or is_("twitter.com") or is_("t.co") or is_("fxtwitter.com") or is_("vxtwitter.com") or is_("fixvx.com"):
+        return "twitter"
+    if is_("soundcloud.com"):
+        return "soundcloud"
+    if is_("tiktok.com"):
+        return "tiktok"
+    if is_("threads.net") or is_("threads.com"):
+        return "threads"
+    return ""
+
+
+def busy_message(lang: str, url: str = "") -> str:
+    """پیام مؤدبانهٔ «سرور شلوغ» با نام پلتفرم لینک اصلی کاربر؛ اگر پلتفرم نامشخص بود، پیام عمومی."""
+    lang = lang if lang in STRINGS else DEFAULT_LANG
+    key = platform_key_for_url(url)
+    if not key:
+        return t(lang, "err_download_busy")
+    name = _BUSY_PLATFORM_NAMES[key].get(lang) or _BUSY_PLATFORM_NAMES[key]["en"]
+    return t(lang, "err_youtube_busy", platform=name)

@@ -1,3 +1,8 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import json
 import unittest
 from unittest.mock import patch
@@ -207,6 +212,192 @@ class SpotifyKeyboardTests(unittest.TestCase):
     def test_rows_are_pairs(self):
         rows = platform_keyboard("fa").inline_keyboard
         self.assertEqual([b.callback_data for b in rows[3]], ["plat:spotify"])
+
+
+PARANOIA = "https://open.spotify.com/track/5FaDR2VkVrZDH56mN4KQgT"
+
+
+class BusyMessagePlatformTests(unittest.TestCase):
+    CASES = {
+        PARANOIA: ("اسپاتیفای", "Spotify"),
+        "spotify:track:5FaDR2VkVrZDH56mN4KQgT": ("اسپاتیفای", "Spotify"),
+        "https://spotify.link/abc": ("اسپاتیفای", "Spotify"),
+        "https://youtu.be/A7tjY_9a1Jc": ("یوتیوب", "YouTube"),
+        "https://www.youtube.com/watch?v=A7tjY_9a1Jc": ("یوتیوب", "YouTube"),
+        "https://www.instagram.com/reel/abc/": ("اینستاگرام", "Instagram"),
+        "https://x.com/a/status/1": ("ایکس (توییتر)", "X (Twitter)"),
+        "https://twitter.com/a/status/1": ("ایکس (توییتر)", "X (Twitter)"),
+        "https://soundcloud.com/a/b": ("ساندکلود", "SoundCloud"),
+        "https://vt.tiktok.com/abc/": ("تیک‌تاک", "TikTok"),
+        "https://www.threads.net/@a/post/abc": ("تردز", "Threads"),
+    }
+
+    def test_platform_name_is_dynamic(self):
+        from app.i18n import busy_message
+        for url, (fa, en) in self.CASES.items():
+            self.assertEqual(busy_message("fa", url),
+                             f"⏳ الان سرور دانلود {fa} کمی شلوغه؛ لطفاً ۲ تا ۳ دقیقه دیگه دوباره امتحان کن.", url)
+            self.assertEqual(busy_message("en", url),
+                             f"⏳ The {en} download server is a bit busy right now. Please try again in 2–3 minutes.", url)
+
+    def test_spotify_never_says_youtube(self):
+        from app.i18n import busy_message
+        for lang in ("fa", "en"):
+            msg = busy_message(lang, PARANOIA)
+            self.assertNotIn("یوتیوب", msg)
+            self.assertNotIn("YouTube", msg)
+            self.assertNotIn("{platform}", msg)
+
+    def test_unknown_platform_is_generic(self):
+        from app.i18n import busy_message
+        self.assertEqual(busy_message("fa", "https://example.com/x"), "⏳ الان سرور دانلود کمی شلوغه؛ لطفاً ۲ تا ۳ دقیقه دیگه دوباره امتحان کن.")
+        self.assertEqual(busy_message("en", ""), "⏳ The download server is a bit busy right now. Please try again in 2–3 minutes.")
+
+    def test_standing_rules(self):
+        from app.i18n import busy_message
+        for url in list(self.CASES) + [""]:
+            for lang in ("fa", "en"):
+                msg = busy_message(lang, url)
+                self.assertNotIn("سلام", msg)
+                self.assertNotIn("\U0001F1EE\U0001F1F7", msg)
+
+    def test_handler_shows_spotify_busy_message(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from app import handlers
+        from app.downloader import CobaltRateLimitError
+        from app.i18n import busy_message
+
+        shown = []
+
+        async def fake_edit(query, text, *a, **k):
+            shown.append(text)
+
+        query = MagicMock()
+        query.message.chat_id = 1
+        query.message.delete = AsyncMock()
+        query.message.edit_text = AsyncMock()
+        context = MagicMock()
+        context.bot.send_chat_action = AsyncMock()
+
+        def boom(*a, **k):
+            raise CobaltRateLimitError("429")
+
+        with patch.object(handlers, "safe_edit_message_text", side_effect=fake_edit), \
+                patch.object(handlers, "download_audio", side_effect=boom), \
+                patch.object(handlers, "file_id_cache_get", return_value=None):
+            try:
+                asyncio.run(handlers._process_download(query, context, PARANOIA, "audio", "audio", "fa"))
+            except Exception:
+                pass
+        self.assertTrue(any(busy_message("fa", PARANOIA) == s for s in shown), shown)
+        self.assertFalse(any("یوتیوب" in s for s in shown), shown)
+
+
+class SpotifyFallbackTests(unittest.TestCase):
+    def _meta(self):
+        return spotify.SpotifyTrack("5FaDR2VkVrZDH56mN4KQgT", "Paranoia",
+                                    "Arman Miladi, Hoomaan, Koorosh, Arown", "", 220)
+
+    def _run(self, candidates, cobalt, soundcloud):
+        import tempfile
+        from pathlib import Path
+        d = Path(tempfile.mkdtemp())
+        with patch.object(spotify, "find_youtube_candidates_for_track", return_value=candidates), \
+                patch.object(spotify, "_fetch_youtube_candidate_audio", side_effect=cobalt) as yt, \
+                patch.object(spotify, "fetch_soundcloud_for_track", side_effect=soundcloud) as sc, \
+                patch.object(spotify, "_duration_plausible", return_value=True):
+            try:
+                res = spotify.fetch_spotify_source_audio(self._meta(), d)
+                err = None
+            except Exception as exc:
+                res, err = None, exc
+        return res, err, yt, sc
+
+    def test_empty_file_moves_to_next_candidate_once(self):
+        from pathlib import Path
+        calls = []
+
+        def cobalt(vid, d):
+            calls.append(vid)
+            if vid == "A7tjY_9a1Jc":
+                raise RuntimeError("cobalt bridge failed: api.cobalt.liubquanti.click: bridge returned an empty file")
+            return Path("/tmp/second.mp3")
+
+        res, err, yt, sc = self._run(["A7tjY_9a1Jc", "SECOND", "THIRD"], cobalt, lambda m, d: None)
+        self.assertIsNone(err)
+        self.assertEqual(str(res), "/tmp/second.mp3")
+        self.assertEqual(calls, ["A7tjY_9a1Jc", "SECOND"])  # never retries the same broken video, max 2 candidates
+        sc.assert_not_called()
+
+    def test_falls_back_to_soundcloud_when_candidates_empty(self):
+        from pathlib import Path
+
+        def cobalt(vid, d):
+            raise RuntimeError("bridge returned an empty file")
+
+        res, err, yt, sc = self._run(["A7tjY_9a1Jc", "SECOND"], cobalt, lambda m, d: Path("/tmp/sc.mp3"))
+        self.assertIsNone(err)
+        self.assertEqual(str(res), "/tmp/sc.mp3")
+        self.assertEqual(yt.call_count, 2)
+
+    def test_429_skips_remaining_youtube_and_uses_soundcloud(self):
+        import urllib.error
+        from pathlib import Path
+
+        def cobalt(vid, d):
+            raise urllib.error.HTTPError("https://api.cobalt.liubquanti.click/", 429, "Too Many Requests", {}, None)
+
+        res, err, yt, sc = self._run(["A7tjY_9a1Jc", "SECOND"], cobalt, lambda m, d: Path("/tmp/sc.mp3"))
+        self.assertIsNone(err)
+        self.assertEqual(str(res), "/tmp/sc.mp3")
+        self.assertEqual(yt.call_count, 1)
+
+    def test_429_and_no_soundcloud_raises_rate_limit(self):
+        from app.downloader import CobaltRateLimitError
+
+        def cobalt(vid, d):
+            raise RuntimeError("cobalt bridge failed: HTTP Error 429: Too Many Requests")
+
+        res, err, yt, sc = self._run(["A7tjY_9a1Jc"], cobalt, lambda m, d: None)
+        self.assertIsInstance(err, CobaltRateLimitError)
+
+    def test_no_youtube_candidates_uses_soundcloud(self):
+        from pathlib import Path
+        res, err, yt, sc = self._run([], lambda v, d: None, lambda m, d: Path("/tmp/sc.mp3"))
+        self.assertIsNone(err)
+        self.assertEqual(str(res), "/tmp/sc.mp3")
+        yt.assert_not_called()
+
+    def test_soundcloud_matching_filters_previews_and_other_songs(self):
+        results = [
+            {"id": "1", "title": "Paranoia (feat. Koorosh, Arown, Hoomaan)", "channel": "Arman Miladi", "duration": 219,
+             "url": "https://soundcloud.com/arman-miladi/paranoia"},
+            {"id": "2", "title": "Freakam (feat. Koorosh, Hoomaan, Arown)", "channel": "Arman Miladi", "duration": 154,
+             "url": "https://soundcloud.com/arman-miladi/freakam"},
+            {"id": "3", "title": "Paranoia - Koorosh, Arown, Hoomaan (khashah Remix)", "channel": "Khashah", "duration": 98,
+             "url": "https://soundcloud.com/khashah/x"},
+            {"id": "4", "title": "Paranoia preview", "channel": "Someone", "duration": 30,
+             "url": "https://soundcloud.com/someone/p"},
+        ]
+        m = self._meta()
+        picked = spotify.pick_soundcloud_matches(results, m.title, m.artist, m.duration)
+        self.assertEqual([p["id"] for p in picked], ["1"])
+
+    def test_youtube_second_candidate_must_be_same_song(self):
+        results = [
+            {"id": "A7tjY_9a1Jc", "title": "Arman Miladi - Paranoia ft. Koorosh | OFFICIAL MUSIC VIDEO", "channel": "Koorosh", "duration": 277},
+            {"id": "other", "title": "Arman Miladi - 24/7 ft. Arta x Arown | OFFICIAL VISUALIZER", "channel": "Koorosh", "duration": 180},
+            {"id": "mwon", "title": "Koorosh, Arman Miladi - Paranoia (Mwon Version)", "channel": "Mahdi", "duration": 195},
+            {"id": "alt", "title": "Arman Miladi - Paranoia (Official Audio)", "channel": "Arman Miladi - Topic", "duration": 220},
+        ]
+        m = self._meta()
+        self.assertEqual(spotify.rank_youtube_candidates(results, m.title, m.artist, m.duration), ["alt", "A7tjY_9a1Jc"])
+
+    def test_cobalt_fetch_accepts_single_round(self):
+        import inspect
+        from app import downloader
+        self.assertIn("rounds", inspect.signature(downloader._cobalt_fetch).parameters)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ from telethon.tl.types import InputFileBig  # noqa: E402
 
 from app import downloader, handlers, mtproto_uploader  # noqa: E402
 from app.config import ADMIN_CHAT_ID  # noqa: E402
-from app.i18n import t  # noqa: E402
+from app.i18n import busy_message, t  # noqa: E402
 
 MB = 1024 * 1024
 checks = []
@@ -345,8 +345,8 @@ except RuntimeError:
     check("non-429 failure unchanged", True)
 downloader._download_video_impl = orig_impl
 
-check("FA busy message exact", t("fa", "err_youtube_busy") == "⏳ الان سرور دانلود یوتیوب کمی شلوغه؛ لطفاً ۲ تا ۳ دقیقه دیگه دوباره امتحان کن.")
-check("EN busy message exact", t("en", "err_youtube_busy") == "⏳ The YouTube download server is temporarily busy right now. Please try again in 2–3 minutes.")
+check("FA busy message exact", busy_message("fa", "https://youtu.be/pHiAhsvKjCE") == "⏳ الان سرور دانلود یوتیوب کمی شلوغه؛ لطفاً ۲ تا ۳ دقیقه دیگه دوباره امتحان کن.")
+check("EN busy message exact", busy_message("en", "https://youtu.be/pHiAhsvKjCE") == "⏳ The YouTube download server is a bit busy right now. Please try again in 2–3 minutes.")
 
 # handler shows polite message instead of unexpected error
 handlers.download_video = lambda *a, **k: (_ for _ in ()).throw(downloader.CobaltRateLimitError("429"))
@@ -354,9 +354,9 @@ for lang in ("fa", "en"):
     q = FakeQuery(5005)
     asyncio.run(handlers._process_download(q, ctx, "https://youtu.be/ddddddddddd", "video", "480", lang))
     edits = q.message.edits
-    check(f"handler shows polite {lang} busy message", t(lang, "err_youtube_busy") in edits and t(lang, "err_unexpected") not in edits)
+    check(f"handler shows polite {lang} busy message", busy_message(lang, "https://youtu.be/ddddddddddd") in edits and t(lang, "err_unexpected") not in edits)
 
-all_txt = t("fa", "err_youtube_busy") + t("en", "err_youtube_busy")
+all_txt = busy_message("fa", "https://youtu.be/x") + busy_message("en", "https://youtu.be/x")
 check("standing rules: no salam, no IR flag emoji", "سلام" not in all_txt and "\U0001F1EE\U0001F1F7" not in all_txt)
 
 failed = [n for n, ok in checks if not ok]
