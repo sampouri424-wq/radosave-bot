@@ -20,7 +20,8 @@ STRINGS: dict[str, dict[str, str]] = {
             "۲. از دکمه‌های زیر پیام انتخاب کن که ویدیو می‌خوای، ویس تلگرام یا فایل MP3.\n"
             "۳. برای ویدیو، کیفیت دلخواهت (۴۸۰p، ۷۲۰p، ۱۰۸۰p یا کیفیت اصلی) رو بزن.\n"
             "۴. با دستور /lang می‌تونی هر وقت خواستی زبان ربات رو بین فارسی و انگلیسی عوض کنی.\n"
-            "۵. فایل‌های موقت بلافاصله بعد از ارسال از سرور پاک می‌شن."
+            "۵. فایل‌های موقت بلافاصله بعد از ارسال از سرور پاک می‌شن.\n"
+            "۶. اگر پستی خصوصی بود یا ورود به حساب لازم داشت، با /cookies کوکی خودت رو اضافه کن؛ با /clearcookies پاکش کن. 🦁☀️"
         ),
         "choose_lang": "🌐 لطفاً زبان ربات را انتخاب کن:",
         "lang_updated": "✅ زبان ربات روی **فارسی** تنظیم شد.",
@@ -62,6 +63,30 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_download_failed": "❌ متأسفانه دانلود این لینک ناموفق بود. مطمئن شو لینک درسته و پست عمومیه.",
         "err_timeout": "❌ پردازش یا فشرده‌سازی فایل بیش از حد طول کشید و متوقف شد.",
         "err_unexpected": "❌ خطای غیرمنتظره‌ای رخ داد. لطفاً دوباره امتحان کن.",
+        "force_join_prompt": (
+            "📢 برای استفاده از ربات، اول باید عضو کانال {channel} بشی.\n\n"
+            "بعد از عضویت، دکمه «✅ عضو شدم» رو بزن."
+        ),
+        "btn_join_channel": "📢 عضویت در کانال",
+        "btn_check_join": "✅ عضو شدم",
+        "force_join_not_yet": "هنوز عضو کانال نشدی. اول عضو کانال شو، بعد دوباره «عضو شدم» رو بزن.",
+        "force_join_verified": "✅ عضویتت تأیید شد! ممنون که همراه ما هستی. 🦁☀️\n\nحالا لینک مورد نظرت رو بفرست تا برات دانلود کنم.",
+        "cookies_help": (
+            "🍪 کوکی برای پست‌های خصوصی یا نیازمند ورود 🦁☀️\n\n"
+            "وضعیت فعلی: {status}\n\n"
+            "روش ۱: فایل cookies.txt (فرمت Netscape، حداکثر ۵۱۲ کیلوبایت) رو مستقیم همین‌جا برای ربات بفرست.\n"
+            "روش ۲: دستور /setcookies رو بفرست و بعد متن کوکی رو پیست کن.\n\n"
+            "کوکی تو فقط برای دانلودهای خودت استفاده می‌شه و هیچ کاربر دیگه‌ای بهش دسترسی نداره.\n"
+            "برای پاک کردن کوکی ذخیره‌شده: /clearcookies"
+        ),
+        "cookies_status_saved": "✅ کوکی شخصی تو ذخیره شده.",
+        "cookies_status_none": "ℹ️ هنوز کوکی شخصی ذخیره نکردی.",
+        "setcookies_prompt": "🍪 حالا متن کوکی (فرمت Netscape cookies.txt) رو همین‌جا پیست کن و بفرست، یا فایل cookies.txt رو ارسال کن.",
+        "cookies_saved": "✅ کوکی تو ذخیره شد و فقط برای دانلودهای خودت استفاده می‌شه. حالا لینک رو دوباره بفرست.",
+        "cookies_invalid": "❌ این محتوا فرمت معتبر Netscape cookies.txt نداره. لطفاً فایل یا متن خروجی افزونه‌هایی مثل «Get cookies.txt» رو بفرست.",
+        "cookies_too_large": "❌ حجم فایل کوکی بیشتر از ۵۱۲ کیلوبایته.",
+        "cookies_cleared": "🗑 کوکی شخصی تو پاک شد.",
+        "cookies_none_to_clear": "ℹ️ کوکی شخصی ذخیره‌شده‌ای نداشتی.",
     },
     "en": {
         "start": (
@@ -79,7 +104,8 @@ STRINGS: dict[str, dict[str, str]] = {
             "2. Choose Video, Telegram Voice Note, or MP3 Audio from the buttons.\n"
             "3. For videos, pick your preferred quality (480p, 720p, 1080p, or Original).\n"
             "4. Use /lang anytime to switch between Persian and English.\n"
-            "5. Temporary files are deleted automatically right after sending."
+            "5. Temporary files are deleted automatically right after sending.\n"
+            "6. If a post is private or requires login, add your own cookies with /cookies; remove them with /clearcookies. 🦁☀️"
         ),
         "choose_lang": "🌐 Please choose your language:",
         "lang_updated": "✅ Language set to **English**.",
@@ -121,6 +147,30 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_download_failed": "❌ Failed to download this link. Make sure the URL is valid and public.",
         "err_timeout": "❌ Processing or compression took too long and timed out.",
         "err_unexpected": "❌ An unexpected error occurred. Please try again.",
+        "force_join_prompt": (
+            "📢 To use this bot, you first need to join our channel {channel}.\n\n"
+            "After joining, tap the '✅ I Joined' button."
+        ),
+        "btn_join_channel": "📢 Join Channel",
+        "btn_check_join": "✅ I Joined",
+        "force_join_not_yet": "You haven't joined the channel yet. Please join first, then tap 'I Joined' again.",
+        "force_join_verified": "✅ Your membership is confirmed! Thanks for joining. 🦁☀️\n\nNow send me the link you want to download.",
+        "cookies_help": (
+            "🍪 Cookies for private posts or posts that require login 🦁☀️\n\n"
+            "Current status: {status}\n\n"
+            "Option 1: Send your cookies.txt file (Netscape format, max 512 KB) directly here in the chat.\n"
+            "Option 2: Send /setcookies, then paste the cookie text.\n\n"
+            "Your cookies are used only for your own downloads and are never shared with other users.\n"
+            "To delete your saved cookies: /clearcookies"
+        ),
+        "cookies_status_saved": "✅ Your personal cookies are saved.",
+        "cookies_status_none": "ℹ️ You haven't saved personal cookies yet.",
+        "setcookies_prompt": "🍪 Now paste the cookie text (Netscape cookies.txt format) here, or send the cookies.txt file.",
+        "cookies_saved": "✅ Your cookies are saved and will be used only for your own downloads. Now send the link again.",
+        "cookies_invalid": "❌ This content is not a valid Netscape cookies.txt file. Please send the file or text exported by an extension such as \"Get cookies.txt\".",
+        "cookies_too_large": "❌ The cookies file is larger than 512 KB.",
+        "cookies_cleared": "🗑 Your personal cookies have been deleted.",
+        "cookies_none_to_clear": "ℹ️ You had no saved personal cookies.",
     },
 }
 

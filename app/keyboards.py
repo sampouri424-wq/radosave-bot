@@ -49,3 +49,13 @@ def video_quality_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def force_join_keyboard(lang: str, channel_url: str) -> InlineKeyboardMarkup:
+    """دکمه‌های جوین اجباری: عضویت در کانال + بررسی عضویت."""
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(t(lang, "btn_join_channel"), url=channel_url)],
+            [InlineKeyboardButton(t(lang, "btn_check_join"), callback_data="check_join")],
+        ]
+    )

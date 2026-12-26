@@ -1,4 +1,7 @@
+import base64
+import logging
 import os
+from pathlib import Path
 
 BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3"))
@@ -23,3 +26,64 @@ QUALITY_LABELS = {
     "1080": "۱۰۸۰p (Full HD)",
     "best": "کیفیت اصلی",
 }
+
+
+def _normalize_channel(raw: str) -> str | None:
+    """کانال جوین اجباری: @username یا آیدی عددی -100..."""
+    value = (raw or "").strip()
+    if not value:
+        return None
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+        if value.lower().startswith(prefix):
+            value = value[len(prefix):].strip("/")
+            break
+    if not value:
+        return None
+    if value.lstrip("-").isdigit():
+        return value
+    if not value.startswith("@"):
+        value = "@" + value
+    return value
+
+
+# جوین اجباری: مثلاً REQUIRED_CHANNEL=@RadoClub (خالی = غیرفعال)
+required_channel: str | None = _normalize_channel(os.getenv("REQUIRED_CHANNEL", ""))
+_required_channel_url_env = os.getenv("REQUIRED_CHANNEL_URL", "").strip()
+if _required_channel_url_env:
+    required_channel_url: str | None = _required_channel_url_env
+elif required_channel and required_channel.startswith("@"):
+    required_channel_url = f"https://t.me/{required_channel[1:]}"
+else:
+    required_channel_url = None
+
+
+# ---------- کوکی‌ها ----------
+DATA_DIR = os.getenv("DATA_DIR", "/app/data").strip() or "/app/data"
+cookies_dir = os.path.join(DATA_DIR, "cookies")  # کوکی شخصی هر کاربر: user_<id>.txt
+GLOBAL_COOKIES_FROM_B64 = os.path.join(DATA_DIR, "global_cookies.txt")
+COOKIES_MAX_BYTES = 512 * 1024
+
+_cfg_logger = logging.getLogger("tg-downloader-bot.config")
+
+
+def _prepare_global_cookies() -> str:
+    """اگر COOKIES_FILE تنظیم نشده، COOKIES_TXT_B64 را در فایل سراسری می‌نویسد (ماندگار در ری‌استارت)."""
+    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
+        return COOKIES_FILE
+    b64 = os.getenv("COOKIES_TXT_B64", "").strip()
+    if not b64:
+        return COOKIES_FILE
+    try:
+        raw = base64.b64decode(b64, validate=False)
+        dest = Path(GLOBAL_COOKIES_FROM_B64)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw)
+        os.chmod(dest, 0o600)
+        _cfg_logger.info("Global cookies loaded from COOKIES_TXT_B64.")
+        return str(dest)
+    except Exception as exc:  # محتوای کوکی هرگز لاگ نمی‌شود
+        _cfg_logger.warning("Could not decode COOKIES_TXT_B64: %s", type(exc).__name__)
+        return COOKIES_FILE
+
+
+global_cookies_file: str = _prepare_global_cookies()

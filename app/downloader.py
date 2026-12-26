@@ -6,11 +6,28 @@ from typing import Optional
 
 import yt_dlp
 
-from app.config import COMPRESS_TARGET_MB, COOKIES_FILE, MAX_SOURCE_BYTES
+from app.config import COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, cookies_dir, global_cookies_file
 
 logger = logging.getLogger("tg-downloader-bot.downloader")
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
+
+
+def user_cookies_path(user_id: Optional[int]) -> Optional[Path]:
+    """مسیر فایل کوکی شخصی کاربر (فقط خودش)."""
+    if not user_id:
+        return None
+    return Path(cookies_dir) / f"user_{int(user_id)}.txt"
+
+
+def resolve_cookiefile(user_id: Optional[int] = None) -> Optional[str]:
+    """اول کوکی شخصی کاربر، بعد کوکی سراسری (COOKIES_FILE یا COOKIES_TXT_B64)."""
+    personal = user_cookies_path(user_id)
+    if personal and personal.is_file() and personal.stat().st_size > 0:
+        return str(personal)
+    if global_cookies_file and Path(global_cookies_file).is_file():
+        return global_cookies_file
+    return None
 
 
 def probe_media(file_path: Path) -> dict:
@@ -88,7 +105,7 @@ def _find_downloaded_file(info: dict, ydl: yt_dlp.YoutubeDL, output_dir: Path, p
     return files[0]
 
 
-def download_video(url: str, output_dir: Path, quality: str) -> tuple[Path, str]:
+def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود ویدیو با کیفیت انتخاب‌شده توسط کاربر."""
     ydl_opts = {
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
@@ -103,8 +120,9 @@ def download_video(url: str, output_dir: Path, quality: str) -> tuple[Path, str]
         "fragment_retries": 3,
         "concurrent_fragment_downloads": 4,
     }
-    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
-        ydl_opts["cookiefile"] = COOKIES_FILE
+    cookiefile = resolve_cookiefile(user_id)
+    if cookiefile:
+        ydl_opts["cookiefile"] = cookiefile
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -117,7 +135,7 @@ def download_video(url: str, output_dir: Path, quality: str) -> tuple[Path, str]
         return file_path, title
 
 
-def download_audio(url: str, output_dir: Path, as_voice: bool) -> tuple[Path, str]:
+def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود صدا و تبدیل به ویس تلگرام (OGG Opus) یا فایل MP3."""
     target_codec = "opus" if as_voice else "mp3"
     target_ext = ".opus" if as_voice else ".mp3"
@@ -140,8 +158,9 @@ def download_audio(url: str, output_dir: Path, as_voice: bool) -> tuple[Path, st
             }
         ],
     }
-    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
-        ydl_opts["cookiefile"] = COOKIES_FILE
+    cookiefile = resolve_cookiefile(user_id)
+    if cookiefile:
+        ydl_opts["cookiefile"] = cookiefile
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)

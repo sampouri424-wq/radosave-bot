@@ -7,10 +7,14 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Mess
 
 from app.config import BOT_TOKEN
 from app.handlers import (
+    clearcookies_command,
+    cookies_command,
     handle_callback,
+    handle_cookie_document,
     handle_link_message,
     help_command,
     lang_command,
+    setcookies_command,
     start_command,
 )
 
@@ -53,6 +57,10 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["lang", "language"], lang_command))
+    app.add_handler(CommandHandler("cookies", cookies_command))
+    app.add_handler(CommandHandler("setcookies", setcookies_command))
+    app.add_handler(CommandHandler("clearcookies", clearcookies_command))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_cookie_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link_message))
     app.add_handler(CallbackQueryHandler(handle_callback))
 

@@ -17,3 +17,7 @@ Bilingual (Persian / English) Telegram downloader bot powered by `python-telegra
 - `MAX_CONCURRENT_DOWNLOADS` (optional, default `3`)
 - `ALLOWED_USER_IDS` (optional): Comma-separated Telegram user IDs
 - `COOKIES_FILE` (optional): Path to Netscape `cookies.txt`
+- COOKIES_TXT_B64 (optional): base64-encoded Netscape cookies.txt, used when COOKIES_FILE is not set
+- REQUIRED_CHANNEL (optional): e.g. @RadoClub for forced channel join
+
+Users can also send their own private cookies.txt to the bot, or use /setcookies; /clearcookies deletes it.

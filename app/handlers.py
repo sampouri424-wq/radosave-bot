@@ -11,15 +11,20 @@ from typing import Optional
 import yt_dlp
 from telegram import Update
 from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from app.config import (
     ALLOWED_USER_IDS,
     MAX_CONCURRENT_DOWNLOADS,
     TELEGRAM_MAX_BYTES,
+    required_channel,
+    required_channel_url,
 )
+from app.config import COOKIES_MAX_BYTES, cookies_dir
 from app.downloader import (
     VIDEO_EXTS,
+    user_cookies_path,
     compress_audio_to_limit,
     compress_video_to_limit,
     download_audio,
@@ -27,7 +32,7 @@ from app.downloader import (
     probe_media,
 )
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, t
-from app.keyboards import language_keyboard, media_type_keyboard, video_quality_keyboard
+from app.keyboards import force_join_keyboard, language_keyboard, media_type_keyboard, video_quality_keyboard
 from app.storage import LinkStore, UserLangStore
 
 logger = logging.getLogger("tg-downloader-bot.handlers")
@@ -55,6 +60,47 @@ def extract_url(text: str) -> Optional[str]:
     return match.group(0).rstrip(".,)!?؟،»")
 
 
+async def is_user_member(context: ContextTypes.DEFAULT_TYPE, user_id: int, channel: str) -> bool:
+    """بررسی عضویت کاربر در کانال جوین اجباری."""
+    try:
+        member = await context.bot.get_chat_member(chat_id=channel, user_id=user_id)
+    except TelegramError as exc:
+        # مثلاً ربات هنوز ادمین کانال نیست یا کانال پیدا نشد؛ برای اینکه ربات از کار نیفته، اجازه می‌دیم.
+        logger.warning(
+            "Force-join check failed for channel %s (is @RadoSave_bot an admin of the channel?): %s. Allowing user through.",
+            channel,
+            exc,
+        )
+        return True
+    if member.status in ("creator", "administrator", "member"):
+        return True
+    if member.status == "restricted" and getattr(member, "is_member", False):
+        return True
+    return False
+
+
+async def must_join_channel(context: ContextTypes.DEFAULT_TYPE, user_id: Optional[int]) -> bool:
+    if not required_channel or not user_id:
+        return False
+    return not await is_user_member(context, user_id, required_channel)
+
+
+def _force_join_markup(lang: str):
+    url = required_channel_url or (
+        f"https://t.me/{required_channel[1:]}" if required_channel and required_channel.startswith("@") else None
+    )
+    if not url:
+        return None
+    return force_join_keyboard(lang, url)
+
+
+async def send_force_join_prompt(message, lang: str) -> None:
+    await message.reply_text(
+        t(lang, "force_join_prompt", channel=required_channel or ""),
+        reply_markup=_force_join_markup(lang),
+    )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id if update.effective_user else None
     if not update.effective_message or not is_authorized(user_id):
@@ -66,6 +112,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         parse_mode="Markdown",
         reply_markup=language_keyboard(),
     )
+    if await must_join_channel(context, user_id):
+        await send_force_join_prompt(update.effective_message, lang)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -100,6 +148,20 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await message.reply_text(t(lang, "unauthorized"))
         return
 
+    if await must_join_channel(context, user_id):
+        await send_force_join_prompt(message, lang)
+        return
+
+    if user_id and user_id in _awaiting_cookies:
+        _awaiting_cookies.discard(user_id)
+        await _save_user_cookies(message, user_id, lang, message.text)
+        return
+
+    first_line = message.text.splitlines()[0] if message.text else ""
+    if looks_like_netscape_cookies(message.text) and not extract_url(first_line):
+        await _save_user_cookies(message, user_id, lang, message.text)
+        return
+
     url = extract_url(message.text)
     if not url:
         await message.reply_text(t(lang, "invalid_url"))
@@ -127,6 +189,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     parts = query.data.split(":")
     action = parts[0]
 
+    # بررسی عضویت بعد از زدن «عضو شدم»
+    if query.data == "check_join":
+        if await must_join_channel(context, user_id):
+            await query.answer(t(lang, "force_join_not_yet"), show_alert=True)
+            return
+        await query.answer("✅")
+        await query.edit_message_text(t(lang, "force_join_verified"))
+        return
+
     # تغییر زبان (فارسی / انگلیسی)
     if action == "lang" and len(parts) == 2 and parts[1] in SUPPORTED_LANGS:
         new_lang = parts[1]
@@ -137,6 +208,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             parse_mode="Markdown",
             reply_markup=language_keyboard(),
         )
+        if await must_join_channel(context, user_id):
+            await send_force_join_prompt(query.message, new_lang)
+        return
+
+    # جوین اجباری برای بقیه دکمه‌ها (انتخاب نوع، کیفیت، لغو، بازگشت)
+    if await must_join_channel(context, user_id):
+        await query.answer(t(lang, "force_join_not_yet"), show_alert=True)
+        await send_force_join_prompt(query.message, lang)
         return
 
     if action == "cancel" and len(parts) == 2:
@@ -250,10 +329,13 @@ async def _process_download(
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
             if media_type == "video":
-                file_path, title = await asyncio.to_thread(download_video, url, tmp_dir, quality)
+                file_path, title = await asyncio.to_thread(
+                    download_video, url, tmp_dir, quality, query.from_user.id if query.from_user else None
+                )
             else:
                 file_path, title = await asyncio.to_thread(
-                    download_audio, url, tmp_dir, media_type == "voice"
+                    download_audio, url, tmp_dir, media_type == "voice",
+                    query.from_user.id if query.from_user else None,
                 )
 
             file_size = file_path.stat().st_size
@@ -350,3 +432,163 @@ async def _process_download(
         await query.edit_message_text(t(lang, "err_unexpected"))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------- کوکی شخصی هر کاربر ----------
+_awaiting_cookies: set[int] = set()
+
+
+def looks_like_netscape_cookies(text: str) -> bool:
+    """بررسی فرمت Netscape: هدر استاندارد یا خطوط ۷ ستونه جداشده با تب."""
+    if not text:
+        return False
+    if "# Netscape HTTP Cookie File" in text or "# HTTP Cookie File" in text:
+        return True
+    for line in text.splitlines():
+        line = line.rstrip("\r")
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7 and parts[1].strip().upper() in {"TRUE", "FALSE"} and parts[3].strip().upper() in {"TRUE", "FALSE"}:
+            return True
+    return False
+
+
+def _normalize_cookie_text(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "# Netscape HTTP Cookie File" not in text and "# HTTP Cookie File" not in text:
+        text = "# Netscape HTTP Cookie File\n" + text
+    if not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+async def _delete_quietly(message) -> None:
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def _save_user_cookies(message, user_id: Optional[int], lang: str, text: str) -> None:
+    if not user_id:
+        return
+    if len(text.encode("utf-8", errors="ignore")) > COOKIES_MAX_BYTES:
+        await message.reply_text(t(lang, "cookies_too_large"))
+        return
+    if not looks_like_netscape_cookies(text):
+        await message.reply_text(t(lang, "cookies_invalid"))
+        return
+    path = user_cookies_path(user_id)
+    try:
+        Path(cookies_dir).mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(cookies_dir, 0o700)
+        except OSError:
+            pass
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(_normalize_cookie_text(text), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+    except Exception as exc:
+        logger.warning("Could not save cookies for user %s: %s", user_id, type(exc).__name__)
+        await message.reply_text(t(lang, "err_unexpected"))
+        return
+    # پیام حاوی کوکی را از چت پاک می‌کنیم تا در تاریخچه نماند
+    await _delete_quietly(message)
+    await message.reply_text(t(lang, "cookies_saved"))
+
+
+def _has_personal_cookies(user_id: Optional[int]) -> bool:
+    path = user_cookies_path(user_id)
+    return bool(path and path.is_file() and path.stat().st_size > 0)
+
+
+async def _cookie_command_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    user_id = update.effective_user.id if update.effective_user else None
+    if not message:
+        return None
+    lang = get_user_lang(user_id)
+    if not is_authorized(user_id):
+        await message.reply_text(t(lang, "unauthorized"))
+        return None
+    if await must_join_channel(context, user_id):
+        await send_force_join_prompt(message, lang)
+        return None
+    return user_id, lang
+
+
+async def cookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    guard = await _cookie_command_guard(update, context)
+    if not guard:
+        return
+    user_id, lang = guard
+    status = t(lang, "cookies_status_saved" if _has_personal_cookies(user_id) else "cookies_status_none")
+    await update.effective_message.reply_text(t(lang, "cookies_help", status=status))
+
+
+async def setcookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    guard = await _cookie_command_guard(update, context)
+    if not guard:
+        return
+    user_id, lang = guard
+    message = update.effective_message
+    text = message.text or ""
+    pieces = text.split(None, 1)
+    rest = pieces[1] if len(pieces) == 2 else ""
+    if rest.strip():
+        await _save_user_cookies(message, user_id, lang, rest)
+        return
+    if user_id:
+        _awaiting_cookies.add(user_id)
+    await message.reply_text(t(lang, "setcookies_prompt"))
+
+
+async def clearcookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    guard = await _cookie_command_guard(update, context)
+    if not guard:
+        return
+    user_id, lang = guard
+    _awaiting_cookies.discard(user_id)
+    path = user_cookies_path(user_id)
+    if path and path.is_file():
+        try:
+            path.unlink()
+        except OSError as exc:
+            logger.warning("Could not delete cookies for user %s: %s", user_id, type(exc).__name__)
+        await update.effective_message.reply_text(t(lang, "cookies_cleared"))
+    else:
+        await update.effective_message.reply_text(t(lang, "cookies_none_to_clear"))
+
+
+async def handle_cookie_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message or not message.document:
+        return
+    guard = await _cookie_command_guard(update, context)
+    if not guard:
+        return
+    user_id, lang = guard
+    doc = message.document
+    name = (doc.file_name or "").lower()
+    if not name.endswith(".txt"):
+        await message.reply_text(t(lang, "cookies_invalid"))
+        return
+    if doc.file_size and doc.file_size > COOKIES_MAX_BYTES:
+        await message.reply_text(t(lang, "cookies_too_large"))
+        return
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+    except Exception as exc:
+        logger.warning("Could not download cookies document: %s", type(exc).__name__)
+        await message.reply_text(t(lang, "err_unexpected"))
+        return
+    if len(data) > COOKIES_MAX_BYTES:
+        await message.reply_text(t(lang, "cookies_too_large"))
+        return
+    _awaiting_cookies.discard(user_id)
+    await _save_user_cookies(message, user_id, lang, data.decode("utf-8", errors="replace"))
