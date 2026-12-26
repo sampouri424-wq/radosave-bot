@@ -199,7 +199,7 @@ class SpotifyKeyboardTests(unittest.TestCase):
 
     def test_spotify_button_fa_en(self):
         self.assertIn("spotify", PLATFORM_ORDER)
-        self.assertEqual(len(PLATFORM_ORDER), 7)
+        self.assertEqual(len(PLATFORM_ORDER), 9)
         for lang, label in (("fa", "اسپاتیفای"), ("en", "Spotify")):
             buttons = self._buttons(lang)
             match = [b for b in buttons if b.callback_data == "plat:spotify"]
@@ -207,11 +207,11 @@ class SpotifyKeyboardTests(unittest.TestCase):
             self.assertEqual(match[0].text, label)
             self.assertEqual(match[0].icon_custom_emoji_id, SPOTIFY_EMOJI_ID)
             platforms = [b for b in buttons if (b.callback_data or "").startswith("plat:")]
-            self.assertEqual(len(platforms), 7)
+            self.assertEqual(len(platforms), 9)
 
     def test_rows_are_pairs(self):
         rows = platform_keyboard("fa").inline_keyboard
-        self.assertEqual([b.callback_data for b in rows[3]], ["plat:spotify"])
+        self.assertEqual([b.callback_data for b in rows[3]], ["plat:spotify", "plat:facebook"])
 
 
 PARANOIA = "https://open.spotify.com/track/5FaDR2VkVrZDH56mN4KQgT"

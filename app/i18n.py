@@ -1,3 +1,4 @@
+import re
 import urllib.parse
 from typing import Any
 
@@ -90,6 +91,8 @@ STRINGS: dict[str, dict[str, str]] = {
         'plat_x': '𝕏 ایکس (توییتر)',
         'plat_soundcloud': '☁️ ساندکلود',
         'plat_spotify': '🎧 اسپاتیفای',
+        'plat_facebook': '📘 فیسبوک',
+        'plat_pinterest': '📌 پینترست',
         'choose_type_spotify': '🎧 این لینک اسپاتیفایه. به صورت ویس تلگرام می‌خوایش یا فایل MP3؟',
         'err_spotify_unsupported': '🎧 در حال حاضر فقط دانلود تک‌آهنگ‌های اسپاتیفای پشتیبانی می‌شه؛ لطفاً لینک مستقیم خودِ آهنگ (track) رو بفرست.',
         'err_spotify_not_found': '❌ این آهنگ اسپاتیفای پیدا نشد یا نسخهٔ قابل دانلودی ازش در دسترس نیست. لطفاً لینک مستقیم خودِ آهنگ رو بررسی کن و دوباره بفرست.',
@@ -179,6 +182,8 @@ STRINGS: dict[str, dict[str, str]] = {
         'plat_x': '𝕏 X (Twitter)',
         'plat_soundcloud': '☁️ SoundCloud',
         'plat_spotify': '🎧 Spotify',
+        'plat_facebook': '📘 Facebook',
+        'plat_pinterest': '📌 Pinterest',
         'choose_type_spotify': '🎧 This is a Spotify link. Do you want it as a Voice Note or an MP3 file?',
         'err_spotify_unsupported': '🎧 Currently only single Spotify tracks are supported. Please send a direct track link.',
         'err_spotify_not_found': '❌ This Spotify track could not be found or no downloadable version is available. Please check the direct track link and try again.',
@@ -201,6 +206,8 @@ _BUSY_PLATFORM_NAMES = {
     "soundcloud": {"fa": "ساندکلود", "en": "SoundCloud"},
     "tiktok": {"fa": "تیک‌تاک", "en": "TikTok"},
     "threads": {"fa": "تردز", "en": "Threads"},
+    "facebook": {"fa": "فیسبوک", "en": "Facebook"},
+    "pinterest": {"fa": "پینترست", "en": "Pinterest"},
 }
 
 
@@ -234,6 +241,10 @@ def platform_key_for_url(url: str) -> str:
         return "tiktok"
     if is_("threads.net") or is_("threads.com"):
         return "threads"
+    if is_("facebook.com") or is_("fb.watch") or is_("fb.com") or is_("fb.me"):
+        return "facebook"
+    if host == "pin.it" or re.search(r"(?:^|\.)pinterest\.(?:[a-z]{2,3}|co\.[a-z]{2}|com\.[a-z]{2})$", host):
+        return "pinterest"
     return ""
 
 

@@ -84,7 +84,7 @@ class UserLangStore:
 
 
 
-PLATFORMS = {"instagram", "tiktok", "youtube", "threads", "x", "soundcloud", "spotify"}
+PLATFORMS = {"instagram", "tiktok", "youtube", "threads", "x", "soundcloud", "spotify", "facebook", "pinterest"}
 
 
 @dataclass

@@ -4,7 +4,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.i18n import t
 
-PLATFORM_ORDER = ["instagram", "tiktok", "youtube", "threads", "x", "soundcloud", "spotify"]
+PLATFORM_ORDER = ["instagram", "tiktok", "youtube", "threads", "x", "soundcloud", "spotify", "facebook",
+                  "pinterest"]
 
 # ایموجی‌های پریمیوم (custom emoji) لوگوی هر پلتفرم از پک عمومی «Application Emoji»
 # (t.me/addemoji/ApplicationEmoji، sticker_type=custom_emoji). هر کدام با getCustomEmojiStickers
@@ -18,6 +19,9 @@ PLATFORM_CUSTOM_EMOJI = {
     "soundcloud": "5345844509412444249",
     # لوگوی اسپاتیفای ساخته‌شده و اضافه‌شده به پک اختصاصی «RadoSave UI Icons»
     "spotify": "5872751350688785368",
+    # لوگوهای فیسبوک و پینترست ساخته‌شده و اضافه‌شده به پک اختصاصی «RadoSave UI Icons»
+    "facebook": "5873157521451000810",
+    "pinterest": "5875500997341617723",
 }
 
 # آیکون‌های پریمیوم اختصاصی رابط کاربری از پک «RadoSave UI Icons»
@@ -86,7 +90,7 @@ def language_keyboard(back_lang: Optional[str] = None) -> InlineKeyboardMarkup:
 
 
 def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
-    """منوی انتخاب پلتفرم: ۷ پلتفرم (دو دکمه در هر ردیف) + تغییر زبان + بازگشت به انتخاب زبان."""
+    """منوی انتخاب پلتفرم: ۹ پلتفرم (دو دکمه در هر ردیف) + تغییر زبان + بازگشت به انتخاب زبان."""
     rows = []
     for i in range(0, len(PLATFORM_ORDER), 2):
         rows.append(

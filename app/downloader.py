@@ -21,6 +21,13 @@ from app.config import (COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, cookies
 
 logger = logging.getLogger("tg-downloader-bot.downloader")
 
+from app.fb_pinterest import (  # noqa: E402  (تشخیص لینک فیسبوک و پینترست)
+    is_facebook_url,
+    is_pinterest_url,
+    resolve_facebook_url,
+    resolve_pinterest_url,
+)
+
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
 
 
@@ -1859,6 +1866,13 @@ def _twitter_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
 def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
     url = normalize_twitter_url(url)
+    if is_facebook_url(url):
+        from app.fb_pinterest import download_facebook_video
+        return download_facebook_video(url, output_dir, quality, user_id)
+    if is_pinterest_url(url):
+        # پین ویدیویی -> ویدیو، پین GIF -> ویدیوی MP4، پین عکس -> عکس (مثل پست عکس اینستاگرام)
+        from app.fb_pinterest import download_pinterest_video
+        return download_pinterest_video(url, output_dir, quality, user_id)
     if is_soundcloud_url(url):
         # ساندکلود فقط صدا دارد: اگر حالت ویدیو خواسته شد، MP3 برمی‌گردانیم
         path, title = download_audio(url, output_dir, as_voice=False, user_id=user_id)
@@ -2003,6 +2017,12 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
         from app.spotify import download_spotify_track
         return download_spotify_track(url, output_dir, as_voice, user_id)
     url = normalize_twitter_url(url)
+    if is_facebook_url(url):
+        from app.fb_pinterest import download_facebook_audio
+        return download_facebook_audio(url, output_dir, as_voice, user_id)
+    if is_pinterest_url(url):
+        from app.fb_pinterest import download_pinterest_audio
+        return download_pinterest_audio(url, output_dir, as_voice, user_id)
     if is_soundcloud_url(url):
         url = resolve_soundcloud_url(url)
     target_codec = "opus" if as_voice else "mp3"
