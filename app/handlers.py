@@ -520,6 +520,64 @@ async def maybe_bind_archive_from_forward(update: Update, context: ContextTypes.
     return True
 
 
+def downloader_attribution_line(user) -> str:
+    """خط شناسایی دانلودکننده فقط برای کانال خصوصی آرشیو.
+
+    با یوزرنیم: «👤 @username | Full Name | ID: 123»
+    بدون یوزرنیم: «👤 Full Name | ID: 123» یا «👤 ID: 123»
+    """
+    if user is None:
+        return ""
+    try:
+        return _downloader_attribution_line(user)
+    except Exception:
+        return ""
+
+
+def _downloader_attribution_line(user) -> str:
+    def _s(value) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
+    username = _s(getattr(user, "username", None)).lstrip("@")
+    full_name = _s(getattr(user, "full_name", None))
+    if not full_name:
+        full_name = " ".join(
+            x for x in (_s(getattr(user, "first_name", None)), _s(getattr(user, "last_name", None))) if x
+        )
+    uid = getattr(user, "id", None)
+    if not isinstance(uid, int) or isinstance(uid, bool):
+        uid = None
+    parts = []
+    if username:
+        parts.append("@" + username)
+    if full_name:
+        parts.append(full_name)
+    if uid is not None:
+        parts.append(f"ID: {uid}")
+    if not parts:
+        return ""
+    return "👤 " + " | ".join(parts)
+
+
+def archive_caption_with_downloader(base_caption: str, user) -> str:
+    """کپشن پست کانال آرشیو: کپشن تمیز ربات + خط دانلودکننده (حداکثر ۱۰۲۴ کاراکتر).
+
+    این کپشن فقط در کانال خصوصی آرشیو استفاده می‌شود؛ هنگام تحویل به کاربر همیشه کپشن کاربر
+    به‌صورت صریح جایگزین می‌شود تا اطلاعات دانلودکننده هرگز به کاربران نشان داده نشود.
+    """
+    base = base_caption or ""
+    line = downloader_attribution_line(user)
+    if not line:
+        return base[:1024]
+    combined = f"{base}\n\n{line}" if base else line
+    if len(combined) <= 1024:
+        return combined
+    room = 1024 - len(line) - 2
+    if room <= 0:
+        return line[:1024]
+    return f"{base[:room].rstrip()}\n\n{line}"
+
+
 async def _archive_large_and_deliver(
     context, user_chat_id: int, file_path: Path, kind: str, caption: str, cache_key: tuple, url: str,
     user_caption: Optional[str] = None,
@@ -1344,6 +1402,8 @@ async def _process_download(
 
             caption = user_delivery_caption(lang)  # کپشن کاربر + یادآوری حذف ۱۵ دقیقه‌ای
             clean_caption = archive_caption(lang)  # کپشن تمیز برای کانال آرشیو
+            # فقط در کانال خصوصی آرشیو: خط دانلودکننده (هرگز برای کاربران نمایش داده نمی‌شود)
+            archive_post_caption = archive_caption_with_downloader(clean_caption, getattr(query, "from_user", None))
 
             if media_type == "video":
                 result = await asyncio.to_thread(
@@ -1359,7 +1419,7 @@ async def _process_download(
                     if refs and len(refs) == len(items):
                         file_id_cache_put(cache_key, refs)
                     _schedule_auto_delete_many(context.bot, chat_id, photo_msg_ids)
-                    await mirror_small_files_to_archive(context, chat_id, photo_msg_ids, clean_caption)
+                    await mirror_small_files_to_archive(context, chat_id, photo_msg_ids, archive_post_caption)
                     queue_ok = True
                     await query.message.delete()
                     return
@@ -1384,7 +1444,7 @@ async def _process_download(
                 if get_archive_channel_id() is not None:
                     # کانال آرشیو وصل است: یک بار در آرشیو ذخیره و با copyMessage برای کاربر ارسال می‌شود.
                     mtproto_sent = await _archive_large_and_deliver(
-                        context, chat_id, file_path, sent_kind, clean_caption, cache_key, url,
+                        context, chat_id, file_path, sent_kind, archive_post_caption, cache_key, url,
                         user_caption=caption,
                     )
                 try:
@@ -1526,7 +1586,7 @@ async def _process_download(
                 logger.info("Stored Telegram file_id in cache: %s (%s/%s, %s)", url, media_type, quality, ref[0])
             # فایل تازه دانلودشده (<= ۴۹ مگابایت): نسخه در کانال آرشیو هم ذخیره می‌شود (کش file_id دست‌نخورده می‌ماند)
             _schedule_auto_delete(context.bot, chat_id, _msg_id(locals().get("sent_msg")))
-            await mirror_small_files_to_archive(context, chat_id, [_msg_id(locals().get("sent_msg"))], clean_caption)
+            await mirror_small_files_to_archive(context, chat_id, [_msg_id(locals().get("sent_msg"))], archive_post_caption)
 
             queue_ok = True
             await query.message.delete()
@@ -1579,7 +1639,7 @@ def _is_admin(update: Update) -> bool:
     return ADMIN_CHAT_ID in ids
 
 
-async def _precache_send(context, chat_id: int, file_path: Path, media_type: str, caption: str, sent_ids: Optional[list] = None) -> Optional[list]:
+async def _precache_send(context, chat_id: int, file_path: Path, media_type: str, caption: str, sent_ids: Optional[list] = None, archive_post_caption: Optional[str] = None) -> Optional[list]:
     """ارسال فایل دانلودشده به چت ادمین (Bot API تا ۴۹ مگابایت، MTProto برای بزرگ‌تر) و برگرداندن مرجع کش."""
     file_size = file_path.stat().st_size
     if file_size > BOT_API_MAX_BYTES:
@@ -1592,7 +1652,7 @@ async def _precache_send(context, chat_id: int, file_path: Path, media_type: str
                     chat_id=archive_id,
                     file_path=file_path,
                     kind=_mtproto_kind(media_type, file_path),
-                    caption=caption,
+                    caption=archive_post_caption if archive_post_caption is not None else caption,
                     parse_mode=None,
                     title="@RadoSave_bot",
                 )
@@ -1734,6 +1794,9 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 pass
             return
         precache_msg_ids: list = []
+        precache_archive_caption = archive_caption_with_downloader(
+            t("fa", "promo_caption"), getattr(update, "effective_user", None),
+        )
         async with download_semaphore:
             if media_type == "video":
                 result = await asyncio.to_thread(download_video, url, tmp_dir, quality, ADMIN_CHAT_ID)
@@ -1741,10 +1804,10 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 if len(items) > 1 or items[0].kind == "photo":
                     refs = await _send_photo_items(context, chat_id, items, t("fa", "promo_caption"), sent_ids=precache_msg_ids)
                 else:
-                    refs = await _precache_send(context, chat_id, items[0].path, media_type, t("fa", "promo_caption"), sent_ids=precache_msg_ids)
+                    refs = await _precache_send(context, chat_id, items[0].path, media_type, t("fa", "promo_caption"), sent_ids=precache_msg_ids, archive_post_caption=precache_archive_caption)
             else:
                 file_path, _title = await asyncio.to_thread(download_audio, url, tmp_dir, False, ADMIN_CHAT_ID)
-                refs = await _precache_send(context, chat_id, file_path, media_type, t("fa", "promo_caption"), sent_ids=precache_msg_ids)
+                refs = await _precache_send(context, chat_id, file_path, media_type, t("fa", "promo_caption"), sent_ids=precache_msg_ids, archive_post_caption=precache_archive_caption)
 
         if refs is None:
             text = "⚠️ فایل بزرگ‌تر از سقف ارسال است و پیش‌ذخیره نشد."
@@ -1752,7 +1815,7 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             file_id_cache_put(cache_key, refs)
             # فایل‌های کوچک پیش‌ذخیره‌شده هم در کانال آرشیو نگه داشته می‌شوند (فایل بزرگ قبلاً مستقیم در آرشیو رفته)
             if not (refs[0] and refs[0][0] == "copy"):
-                await mirror_small_files_to_archive(context, chat_id, precache_msg_ids)
+                await mirror_small_files_to_archive(context, chat_id, precache_msg_ids, precache_archive_caption)
             logger.info("Precached by admin: %s (%s/%s, %s)", url, media_type, quality, refs[0][0])
             queue_ok = True
             text = (

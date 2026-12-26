@@ -239,7 +239,7 @@ run(6006, "https://youtu.be/autodel0001")
 user_mid = bot.videos[-1][2]
 check("fresh <=49MB: user video caption has 15-min notice", bot.videos[-1][1] == user_delivery_caption("fa"))
 mirror = [c for c in bot.copies if c["chat_id"] == ARCHIVE]
-check("fresh <=49MB: mirrored to archive with clean caption", mirror and mirror[-1]["caption"] == t("fa", "promo_caption"))
+check("fresh <=49MB: mirrored to archive with clean caption", mirror and mirror[-1]["caption"].startswith(t("fa", "promo_caption")) and "👤" in mirror[-1]["caption"])
 check("fresh <=49MB: user message scheduled for auto-delete", (6006, user_mid) in handlers._AUTO_DELETE_PENDING)
 check("fresh <=49MB: archive mirror message NOT scheduled", not any(c == ARCHIVE for c, _ in handlers._AUTO_DELETE_PENDING))
 due = handlers._AUTO_DELETE_PENDING.get((6006, user_mid), 0)
@@ -259,13 +259,13 @@ check("album: first caption has notice", bot.photos[-3][1] == user_delivery_capt
 check("album: every message scheduled", all((8008, m) in handlers._AUTO_DELETE_PENDING for m in album_ids))
 alb_mirror = [c for c in bot.copies if c["chat_id"] == ARCHIVE and c["from_chat_id"] == 8008]
 check("album: archive copies clean (first gets clean caption, rest unchanged)",
-      len(alb_mirror) == 3 and alb_mirror[0]["caption"] == t("fa", "promo_caption") and all(c["caption"] is None for c in alb_mirror[1:]))
+      len(alb_mirror) == 3 and alb_mirror[0]["caption"].startswith(t("fa", "promo_caption")) and "👤" in alb_mirror[0]["caption"] and all(c["caption"] is None for c in alb_mirror[1:]))
 state["photos"] = False
 
 # ---------- fresh > 49 MB via archive + copy_message ----------
 state["size"] = 60 * MB
 run(9009, "https://youtu.be/autodel0002")
-check(">49MB: archive upload uses clean caption", mt_sends and mt_sends[-1]["chat_id"] == ARCHIVE and mt_sends[-1]["caption"] == t("fa", "promo_caption"))
+check(">49MB: archive upload uses clean caption", mt_sends and mt_sends[-1]["chat_id"] == ARCHIVE and mt_sends[-1]["caption"].startswith(t("fa", "promo_caption")) and "👤" in mt_sends[-1]["caption"])
 uc = [c for c in bot.copies if c["chat_id"] == 9009]
 check(">49MB: user copy from archive has notice", uc and uc[-1]["caption"] == user_delivery_caption("fa"))
 check(">49MB: user copied message scheduled", uc and (9009, uc[-1]["new_id"]) in handlers._AUTO_DELETE_PENDING)

@@ -106,10 +106,14 @@ class FakeMsg:
         self.edits.append(text)
 
 
+USERS = {}  # chat_id -> dict(username=..., full_name=...)
+
+
 class FakeQuery:
     def __init__(self, chat_id):
         self.message = FakeMsg(chat_id)
-        self.from_user = SimpleNamespace(id=chat_id)
+        info = USERS.get(chat_id, {})
+        self.from_user = SimpleNamespace(id=chat_id, username=info.get("username"), full_name=info.get("full_name", ""))
 
     async def edit_message_text(self, text, **kw):
         self.message.edits.append(text)
@@ -168,6 +172,9 @@ check(">49MB: uploaded once via MTProto to archive channel", len(mt_sends) == 1 
 check(">49MB: delivered to user via copy_message from archive",
       len(bot.copies) == 1 and bot.copies[0]["chat_id"] == 1001 and bot.copies[0]["from_chat_id"] == ARCHIVE)
 check(">49MB: copy_message to user carries promo caption + 15-min Saved Messages notice", bot.copies and bot.copies[0]["caption"] == USER_CAP and "۱۵ دقیقه" in USER_CAP)
+check(">49MB: archive upload caption has downloader line (no username -> ID)",
+      mt_sends and mt_sends[0]["caption"] == PROMO + "\n\n👤 ID: 1001")
+check(">49MB: user delivery caption never contains downloader line/ID", bot.copies and "👤" not in bot.copies[0]["caption"] and "1001" not in bot.copies[0]["caption"])
 check(">49MB: no forward API used", not bot.forwards)
 archived_msg = bot.copies[0]["message_id"] if bot.copies else None
 check(">49MB: cache stores (archive_channel_id, archive_msg_id)",
@@ -236,8 +243,8 @@ check("<=49MB: sent with Bot API to user, no MTProto",
 check("<=49MB: newly downloaded file mirrored to archive via copy_message (no re-upload)",
       len(bot.copies) == 1 and bot.copies[0]["chat_id"] == ARCHIVE and bot.copies[0]["from_chat_id"] == 6006
       and bot.copies[0]["message_id"] == 11)
-check("<=49MB: archive mirror gets the clean standard caption (no 15-min notice, anonymous)",
-      bot.copies and bot.copies[0]["caption"] == PROMO)
+check("<=49MB: archive mirror caption = clean promo + downloader line (no 15-min notice)",
+      bot.copies and bot.copies[0]["caption"] == PROMO + "\n\n👤 ID: 6006" and "۱۵ دقیقه" not in bot.copies[0]["caption"])
 check("<=49MB: no forward API used for archive mirror", not bot.forwards)
 check("<=49MB: file_id cached", handlers.file_id_cache_get(key5) == [("video", "VID_SMALL")])
 n_dl = len(downloads)
@@ -345,8 +352,61 @@ state["size"] = 60 * MB
 # large-file archive upload stays anonymous (standard promo caption only)
 mt_sends.clear()
 run(8700, "https://youtu.be/arch0000009")
-check(">49MB: archive upload caption is the standard promo caption (anonymous)",
-      mt_sends and mt_sends[0]["chat_id"] == ARCHIVE and mt_sends[0]["caption"] == PROMO)
+check(">49MB: archive upload caption is clean promo + downloader line",
+      mt_sends and mt_sends[0]["chat_id"] == ARCHIVE and mt_sends[0]["caption"] == PROMO + "\n\n👤 ID: 8700")
+
+# ===================== downloader attribution =====================
+L = handlers.downloader_attribution_line
+check("attribution: username + full name + ID",
+      L(SimpleNamespace(id=42, username="daani1419", full_name="Danial B")) == "👤 @daani1419 | Danial B | ID: 42")
+check("attribution: no username -> full name + ID",
+      L(SimpleNamespace(id=42, username=None, full_name="Danial B")) == "👤 Danial B | ID: 42")
+check("attribution: no username, no name -> ID only",
+      L(SimpleNamespace(id=42, username=None, full_name="")) == "👤 ID: 42")
+check("attribution: first/last name fallback",
+      L(SimpleNamespace(id=7, username=None, first_name="Ali", last_name="R")) == "👤 Ali R | ID: 7")
+check("attribution: None user -> empty", L(None) == "")
+long_cap = handlers.archive_caption_with_downloader("x" * 2000, SimpleNamespace(id=1, username="u", full_name="N"))
+check("attribution: caption capped at 1024 and keeps downloader line", len(long_cap) <= 1024 and long_cap.endswith("👤 @u | N | ID: 1"))
+
+USERS[8801] = {"username": "rado_fan", "full_name": "Rado Fan"}
+USERS[8802] = {"username": None, "full_name": "No User"}
+state["size"] = 10 * MB
+bot.copies.clear(); bot.videos.clear()
+run(8801, "https://youtu.be/attrib00001")
+check("<=49MB with username: archive caption has @username | name | ID",
+      bot.copies and bot.copies[0]["chat_id"] == ARCHIVE and bot.copies[0]["caption"] == PROMO + "\n\n👤 @rado_fan | Rado Fan | ID: 8801")
+check("<=49MB: user received file with user caption (no attribution)",
+      bot.videos and bot.videos[0][0] == 8801 and "👤" not in (bot.videos[0][1] or ""))
+bot.copies.clear()
+run(8802, "https://youtu.be/attrib00002")
+check("<=49MB without username: archive caption has name | ID",
+      bot.copies and bot.copies[0]["caption"] == PROMO + "\n\n👤 No User | ID: 8802")
+
+# audio/Spotify attribution
+bot.copies.clear()
+run_audio(8801, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", "audio")  # repeat? may be cached
+
+state["size"] = 60 * MB
+mt_sends.clear(); bot.copies.clear()
+run(8801, "https://youtu.be/attrib00003")
+check(">49MB with username: MTProto archive caption has @username | name | ID",
+      mt_sends and mt_sends[0]["chat_id"] == ARCHIVE and mt_sends[0]["caption"] == PROMO + "\n\n👤 @rado_fan | Rado Fan | ID: 8801")
+user_copies = [c for c in bot.copies if c["chat_id"] == 8801]
+check(">49MB: delivery from archive overrides caption with user caption (no username/ID leak)",
+      user_copies and user_copies[0]["from_chat_id"] == ARCHIVE and user_copies[0]["caption"] == USER_CAP
+      and "rado_fan" not in user_copies[0]["caption"] and "8801" not in user_copies[0]["caption"])
+# another user requests same large link: cached copy from archive
+bot.copies.clear()
+USERS[8803] = {"username": "other_user", "full_name": "Other"}
+run(8803, "https://youtu.be/attrib00003")
+replay = [c for c in bot.copies if c["chat_id"] == 8803]
+check("cached replay from archive: caption overridden with user caption, original downloader not leaked",
+      replay and replay[0]["from_chat_id"] == ARCHIVE and replay[0]["caption"] == USER_CAP
+      and "rado_fan" not in replay[0]["caption"] and "8801" not in replay[0]["caption"])
+check("cached replay: not mirrored again into archive", not any(c["chat_id"] == ARCHIVE for c in bot.copies))
+state["size"] = 60 * MB
+
 
 # ===================== /setarchive channel post =====================
 reset_archive(None)
