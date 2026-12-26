@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 from pathlib import Path
 from dataclasses import dataclass
@@ -949,6 +950,15 @@ def yt_direct_blocked() -> bool:
     return time.monotonic() < _YT_DIRECT_BLOCKED_UNTIL
 
 
+# روی Render آی‌پی دیتاسنتر همیشه خطای ربات می‌گیرد؛ از همان شروع پروسه تلاش مستقیم رد می‌شود
+# و یوتیوب مستقیم از Cobalt دانلود می‌شود (صرفه‌جویی ۱۵ تا ۳۰ ثانیه در اولین درخواست بعد از هر ری‌استارت).
+_YT_COBALT_FIRST = (os.getenv("YT_COBALT_FIRST") or ("1" if os.getenv("RENDER") else "0")).strip().lower() in {"1", "true", "yes"}
+
+
+def _yt_skip_direct() -> bool:
+    return _YT_COBALT_FIRST or yt_direct_blocked()
+
+
 def _trip_yt_breaker(reason: str) -> None:
     global _YT_DIRECT_BLOCKED_UNTIL
     with _yt_breaker_lock:
@@ -1133,14 +1143,21 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 _YT_OFFIP_CLIENTS = ("ios_producer", "default")
 _COBALT_PRIMARY = "https://api.cobalt.liubquanti.click"
+# نمونه‌های عمومی دیگری که در تست زنده (۲۶ دسامبر ۲۰۲۶) بدون JWT/Turnstile ویدیوی یوتیوب دادند: هیچ‌کدام.
+_COBALT_EXTRA_DEFAULTS: tuple = ()
 
 
 def _ordered_cobalt_apis() -> tuple:
-    """api.cobalt.liubquanti.click همیشه اول (روی رندر موفق بوده)، بقیه‌ی نمونه‌ها به عنوان پشتیبان."""
+    """نمونه‌های پیش‌فرض تأییدشده (فقط نمونه‌هایی که بدون احراز هویت/Turnstile برای یوتیوب جواب دادند)
+    + نمونه‌های COBALT_API_URLS (با کاما جدا شوند) به عنوان پشتیبان."""
     raw = [u.strip().rstrip("/") for u in (os.getenv("COBALT_API_URLS") or "").split(",") if u.strip()]
     out = [_COBALT_PRIMARY]
+    for u in _COBALT_EXTRA_DEFAULTS:
+        u = u.strip().rstrip("/")
+        if u and u not in out:
+            out.append(u)
     for u in raw:
-        if u not in out:
+        if u.startswith("http") and u not in out:
             out.append(u)
     return tuple(out)
 
@@ -1298,17 +1315,28 @@ def _offip_opts(ydl_opts: dict, proxy: str, client: str) -> dict:
     return opts
 
 
+_COBALT_API_TIMEOUT = float(os.getenv("COBALT_API_TIMEOUT", "22"))      # قبلاً ۸ ثانیه
+_COBALT_FILE_TIMEOUT = float(os.getenv("COBALT_FILE_TIMEOUT", "120"))   # قبلاً ۶۰ ثانیه
+_COBALT_ROUNDS = 5            # حداکثر دور تلاش (هر دور: مسابقه‌ی موازی بین حداکثر ۳ نمونه)؛ سرور واسط گاهی فایل خالی از clxxped-lime می‌دهد
+_COBALT_RACE_WIDTH = 3        # حداکثر تعداد نمونه‌ی همزمان در هر مسابقه
+_COBALT_BACKOFF = (0.8, 1.6)  # مکث کوتاه بین دورها (ثانیه)
+_cobalt_host_latency: dict = {}   # host -> آخرین زمان پاسخ موفق (ثانیه)، برای مرتب‌سازی سریع‌ترین اول
+_cobalt_host_bad: dict = {}       # host -> زمان آخرین خطای اتصال
+_cobalt_latency_lock = threading.Lock()
+
+
 def _cobalt_request(api: str, payload: dict) -> dict:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         api + "/", data=data, method="POST",
         headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
     )
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=8) as resp:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=_COBALT_API_TIMEOUT) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def _download_bridge_file(url: str, dest: Path, timeout: int = 60) -> Path:
+def _download_bridge_file(url: str, dest: Path, timeout: Optional[float] = None) -> Path:
+    timeout = _COBALT_FILE_TIMEOUT if timeout is None else timeout
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp, dest.open("wb") as f:
         total = 0
@@ -1337,40 +1365,110 @@ def _media_ok(path: Path, need_video: bool) -> bool:
         return False
 
 
+def _cobalt_ranked_apis() -> list:
+    """نمونه‌ها را سریع‌ترین اول مرتب می‌کند (بر اساس آخرین زمان پاسخ موفق)؛ نمونه‌هایی که اخیراً
+    خطای اتصال داده‌اند به انتها می‌روند. بدون نمونه‌ی اضافه، همان ترتیب پیش‌فرض می‌ماند."""
+    apis = list(_ordered_cobalt_apis())
+    if len(apis) < 2:
+        return apis
+    now = time.time()
+    with _cobalt_latency_lock:
+        lat = dict(_cobalt_host_latency)
+        bad = dict(_cobalt_host_bad)
+    order = {api: i for i, api in enumerate(apis)}
+
+    def key(api: str):
+        host = urllib.parse.urlsplit(api).hostname or api
+        recently_bad = now - bad.get(host, 0) < 300
+        return (1 if recently_bad else 0, lat.get(host, 5.0), order[api])
+
+    return sorted(apis, key=key)
+
+
+def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow_picker: bool) -> str:
+    """یک تلاش کامل روی یک نمونه: درخواست API + دانلود فایل. عنوان را برمی‌گرداند یا خطا می‌دهد."""
+    host = urllib.parse.urlsplit(api).hostname or api
+    t0 = time.monotonic()
+    try:
+        data = _cobalt_request(api, payload)
+    except Exception:
+        with _cobalt_latency_lock:
+            _cobalt_host_bad[host] = time.time()
+        raise
+    status = data.get("status")
+    media_url = None
+    if status in {"tunnel", "redirect"} and data.get("url"):
+        media_url = data["url"]
+    elif status == "picker" and allow_picker:
+        items = [i for i in data.get("picker") or [] if i.get("url") and i.get("type") in {"video", "gif"}]
+        if items:
+            media_url = items[0]["url"]
+    if not media_url:
+        raise RuntimeError(f"cobalt status {status} {(data.get('error') or {}).get('code', '')}")
+    try:
+        _download_bridge_file(media_url, dest)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    if not _media_ok(dest, need_video=need_video):
+        dest.unlink(missing_ok=True)
+        raise RuntimeError("bridge file is not playable")
+    with _cobalt_latency_lock:
+        _cobalt_host_latency[host] = time.monotonic() - t0
+        _cobalt_host_bad.pop(host, None)
+    return (data.get("filename") or "").rsplit(".", 1)[0]
+
+
 def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[Path, str]:
-    """mode: video | audio. خروجی: فایل خام دانلودشده از Cobalt و عنوان."""
+    """mode: video | audio. خروجی: فایل خام دانلودشده از Cobalt و عنوان.
+    مسابقه‌ی موازی: در هر دور تا ۳ نمونه همزمان درخواست می‌شوند و اولین فایل معتبر برنده است.
+    روی 429 / 5xx / تایم‌اوت / فایل خالی تا ۳ دور با مکث کوتاه دوباره تلاش می‌شود."""
     q = quality if quality in {"360", "480", "720", "1080"} else "max"
     payload = {"url": url, "videoQuality": q, "youtubeVideoCodec": "h264", "filenameStyle": "basic"}
     if mode == "audio":
         payload.update({"downloadMode": "audio", "audioFormat": "mp3"})
-    errors = []
-    for api in _COBALT_APIS:
-        host = urllib.parse.urlsplit(api).hostname
-        for attempt in range(2):  # بعضی سرورهای پشت Cobalt گاهی فایل خالی/۴۰۴ می‌دهند
-            try:
-                data = _cobalt_request(api, payload)
-                status = data.get("status")
-                if status in {"tunnel", "redirect"} and data.get("url"):
-                    ext = ".mp3" if mode == "audio" else ".mp4"
-                    dest = output_dir / f"cobalt_{mode}_{q if mode == 'video' else 'audio'}{ext}"
-                    _download_bridge_file(data["url"], dest)
-                    if not _media_ok(dest, need_video=(mode == "video")):
-                        dest.unlink(missing_ok=True)
-                        raise RuntimeError("bridge file is not playable")
-                    title = (data.get("filename") or "").rsplit(".", 1)[0]
-                    logger.info("YouTube bridge succeeded via Cobalt %s (%s) for %s.", host, mode, url)
-                    return dest, title
-                if status == "picker":
-                    items = [i for i in data.get("picker") or [] if i.get("url") and i.get("type") in {"video", "gif"}]
-                    if mode == "video" and items:
-                        dest = output_dir / "cobalt_video.mp4"
-                        _download_bridge_file(items[0]["url"], dest)
-                        if _media_ok(dest, need_video=True):
-                            return dest, ""
-                raise RuntimeError(f"cobalt status {status} {(data.get('error') or {}).get('code', '')}")
-            except Exception as exc:
-                errors.append(f"{host}: {str(exc)[:100]}")
-                logger.info("Cobalt %s attempt %d failed for %s: %s", host, attempt + 1, url, str(exc)[:150])
+    ext = ".mp3" if mode == "audio" else ".mp4"
+    apis = _cobalt_ranked_apis()
+    errors: list = []
+    for rnd in range(_COBALT_ROUNDS):
+        # در هر دور، گروه بعدی نمونه‌ها (چرخشی) به مسابقه می‌روند
+        if len(apis) > _COBALT_RACE_WIDTH:
+            start = (rnd * _COBALT_RACE_WIDTH) % len(apis)
+            group = (apis + apis)[start:start + _COBALT_RACE_WIDTH]
+        else:
+            group = apis
+        token = f"{int(time.time() * 1000) % 100000000}_{rnd}_{threading.get_ident() % 10000}"
+        pool = ThreadPoolExecutor(max_workers=max(1, len(group)))
+        futures = {}
+        dests = {}
+        for idx, api in enumerate(group):
+            dest = output_dir / f"cobalt_{mode}_{q if mode == 'video' else 'audio'}_{token}_{idx}{ext}"
+            dests[api] = dest
+            futures[pool.submit(_cobalt_try_one, api, payload, dest, mode == "video", mode == "video")] = api
+        winner = None
+        try:
+            for fut in as_completed(futures):
+                api = futures[fut]
+                host = urllib.parse.urlsplit(api).hostname
+                try:
+                    title = fut.result()
+                    winner = (dests[api], title, host)
+                    break
+                except Exception as exc:
+                    errors.append(f"{host}: {str(exc)[:100]}")
+                    logger.info("Cobalt %s round %d failed for %s: %s", host, rnd + 1, url, str(exc)[:150])
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if winner:
+            dest, title, host = winner
+            final = output_dir / f"cobalt_{mode}_{q if mode == 'video' else 'audio'}{ext}"
+            if final.exists() and final != dest:
+                final.unlink(missing_ok=True)
+            dest.replace(final)
+            logger.info("YouTube bridge succeeded via Cobalt %s (%s, round %d, raced %d) for %s.", host, mode, rnd + 1, len(group), url)
+            return final, title
+        if rnd < _COBALT_ROUNDS - 1:
+            time.sleep(_COBALT_BACKOFF[min(rnd, len(_COBALT_BACKOFF) - 1)])
     raise RuntimeError("cobalt bridge failed: " + "; ".join(errors[-3:]))
 
 
@@ -1443,7 +1541,7 @@ def _cobalt_only_audio(url: str, output_dir: Path, as_voice: bool) -> Optional[t
 
 
 def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dict, attempt) -> Optional[DownloadResult]:
-    if yt_direct_blocked():
+    if _yt_skip_direct():
         # مسیر مستقیم بلاک است: اول Cobalt (سریع)، بعد پروکسی‌ها
         fast = _cobalt_only_video(url, output_dir, quality)
         if fast:
@@ -1457,7 +1555,7 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
                 return result
             except Exception as exc:
                 logger.info("Configured proxy %s (%s) failed for %s: %s", _proxy_label(proxy), client, url, str(exc)[:150])
-    if not yt_direct_blocked():
+    if not _yt_skip_direct():
         cobalt = _cobalt_only_video(url, output_dir, quality)
         if cobalt:
             return cobalt
@@ -1481,7 +1579,7 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
 
 
 def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: dict, target_ext: str) -> Optional[tuple[Path, str]]:
-    if yt_direct_blocked():
+    if _yt_skip_direct():
         fast = _cobalt_only_audio(url, output_dir, as_voice)
         if fast:
             return fast
@@ -1504,7 +1602,7 @@ def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: 
                 return path, title
             except Exception as exc:
                 logger.info("Configured proxy %s (%s, audio) failed for %s: %s", _proxy_label(proxy), client, url, str(exc)[:150])
-    if not yt_direct_blocked():
+    if not _yt_skip_direct():
         cobalt = _cobalt_only_audio(url, output_dir, as_voice)
         if cobalt:
             return cobalt
@@ -1558,8 +1656,180 @@ def _with_pot_logger(opts: dict) -> dict:
     return opts
 
 
+
+# ---------------------------------------------------------------------------
+# X / Twitter
+# ---------------------------------------------------------------------------
+# لینک‌هایی مثل https://x.com/<user>/status/<id>/video/1?s=46 باعث خطای
+# «Video #1 is unavailable» در yt-dlp می‌شوند. قبل از دانلود، پسوند /video/N یا
+# /photo/N و پارامترهای ردیابی حذف می‌شوند. اگر yt-dlp باز هم شکست خورد،
+# api.fxtwitter.com و api.vxtwitter.com (بالاترین بیت‌ریت MP4 یا عکس‌ها) و در آخر
+# Cobalt امتحان می‌شوند.
+
+_TWITTER_HOSTS = {
+    "x.com", "www.x.com", "mobile.x.com", "m.x.com",
+    "twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
+    "fxtwitter.com", "www.fxtwitter.com", "fixupx.com", "vxtwitter.com", "www.vxtwitter.com", "fixvx.com",
+}
+_TWITTER_STATUS_RE = re.compile(r"/(?:i(?:/web)?/)?(?:([^/]+)/)?status(?:es)?/(\d+)", re.IGNORECASE)
+
+
+def is_twitter_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _TWITTER_HOSTS
+
+
+def _twitter_status_parts(url: str) -> tuple:
+    try:
+        path = urllib.parse.urlsplit(url or "").path or ""
+    except ValueError:
+        return "", ""
+    m = _TWITTER_STATUS_RE.search(path)
+    if not m:
+        return "", ""
+    user = m.group(1) or "i"
+    if user.lower() in {"i", "web"}:
+        user = "i"
+    return user, m.group(2)
+
+
+def normalize_twitter_url(url: str) -> str:
+    """حذف /video/N یا /photo/N انتهایی و پارامترهای ردیابی (?s=46 و ...) از لینک توییت."""
+    if not is_twitter_url(url):
+        return url
+    user, status_id = _twitter_status_parts(url)
+    if not status_id:
+        return url
+    return f"https://x.com/{user}/status/{status_id}"
+
+
+def _http_get_json(url: str, timeout: float = 12) -> Optional[dict]:
+    req = urllib.request.Request(url, headers={"User-Agent": "RadoSaveBot/1.0", "Accept": "application/json"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return json.loads(exc.read().decode("utf-8", "replace"))
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _download_direct_media(media_url: str, dest: Path, timeout: float = 90) -> Path:
+    req = urllib.request.Request(media_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp, dest.open("wb") as f:
+        total = 0
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_SOURCE_BYTES:
+                raise RuntimeError("media exceeds max source size")
+            f.write(chunk)
+    if not dest.is_file() or dest.stat().st_size < 512:
+        raise RuntimeError("empty media file")
+    return dest
+
+
+def _fxtwitter_media(user: str, status_id: str) -> tuple:
+    """برمی‌گرداند: (لیست (kind, url), عنوان)."""
+    data = _http_get_json(f"https://api.fxtwitter.com/{user}/status/{status_id}")
+    tweet = (data or {}).get("tweet") or {}
+    media = tweet.get("media") or {}
+    out = []
+    for item in media.get("all") or []:
+        kind = item.get("type")
+        if kind in {"video", "gif"}:
+            best, best_br = None, -1
+            for v in item.get("variants") or []:
+                if (v.get("content_type") or "") == "video/mp4" and v.get("url"):
+                    br = int(v.get("bitrate") or 0)
+                    if br > best_br:
+                        best, best_br = v["url"], br
+            best = best or item.get("url")
+            if best:
+                out.append(("video", best))
+        elif kind == "photo" and item.get("url"):
+            out.append(("photo", item["url"]))
+    if not out:
+        for v in media.get("videos") or []:
+            if v.get("url"):
+                out.append(("video", v["url"]))
+        for ph in media.get("photos") or []:
+            if ph.get("url"):
+                out.append(("photo", ph["url"]))
+    title = (tweet.get("text") or "").strip()[:80]
+    return out, title
+
+
+def _vxtwitter_media(user: str, status_id: str) -> tuple:
+    data = _http_get_json(f"https://api.vxtwitter.com/{user}/status/{status_id}")
+    if not isinstance(data, dict):
+        return [], ""
+    out = []
+    for item in data.get("media_extended") or []:
+        kind = item.get("type")
+        u = item.get("url")
+        if not u:
+            continue
+        if kind in {"video", "gif"}:
+            out.append(("video", u))
+        elif kind == "image":
+            out.append(("photo", u))
+    if not out:
+        for u in data.get("mediaURLs") or []:
+            out.append(("video" if ".mp4" in u else "photo", u))
+    return out, (data.get("text") or "").strip()[:80]
+
+
+def _twitter_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
+    user, status_id = _twitter_status_parts(url)
+    if not status_id:
+        return None
+    for name, getter in (("fxtwitter", _fxtwitter_media), ("vxtwitter", _vxtwitter_media)):
+        try:
+            media, title = getter(user, status_id)
+        except Exception as exc:
+            logger.info("X fallback %s error for %s: %s", name, url, str(exc)[:150])
+            continue
+        if not media:
+            logger.info("X fallback %s returned no media for %s.", name, url)
+            continue
+        items = []
+        try:
+            for idx, (kind, media_url) in enumerate(media):
+                ext = ".mp4" if kind == "video" else (Path(urllib.parse.urlsplit(media_url).path).suffix.lower() or ".jpg")
+                if kind == "photo" and ext not in IMAGE_EXTS:
+                    ext = ".jpg"
+                dest = output_dir / f"x_{status_id}_{idx}{ext}"
+                _download_direct_media(media_url, dest)
+                items.append(MediaItem(dest, "video" if kind == "video" else "photo"))
+        except Exception as exc:
+            logger.info("X fallback %s download failed for %s: %s", name, url, str(exc)[:150])
+            _clear_dir_files(output_dir)
+            continue
+        if items:
+            logger.info("X fallback succeeded via %s for %s (%d item(s)).", name, url, len(items))
+            return DownloadResult(items, title)
+    # آخرین راه: Cobalt
+    try:
+        path, title = _cobalt_fetch(normalize_twitter_url(url), output_dir, "video", "max")
+        logger.info("X fallback succeeded via Cobalt for %s.", url)
+        return _single(path, title)
+    except Exception as exc:
+        logger.info("X fallback Cobalt failed for %s: %s", url, str(exc)[:150])
+    return None
+
+
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
+    url = normalize_twitter_url(url)
     if is_soundcloud_url(url):
         # ساندکلود فقط صدا دارد: اگر حالت ویدیو خواسته شد، MP3 برمی‌گردانیم
         path, title = download_audio(url, output_dir, as_voice=False, user_id=user_id)
@@ -1597,8 +1867,8 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
                     return alt
             return result
 
-    if is_youtube_url(url) and yt_direct_blocked():
-        logger.info("YouTube direct attempts are circuit-broken; going straight to Cobalt for %s.", url)
+    if is_youtube_url(url) and _yt_skip_direct():
+        logger.info("YouTube direct attempts skipped (Render/Cobalt-first or circuit breaker); going straight to Cobalt for %s.", url)
         offip = _youtube_offip_video(url, output_dir, quality, ydl_opts, _attempt)
         if offip:
             return offip
@@ -1671,6 +1941,13 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
                 logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
             _clear_dir_files(output_dir)
             raise exc
+        if is_twitter_url(url):
+            logger.warning("yt-dlp failed for X %s (%s); trying fxtwitter/vxtwitter/Cobalt.", url, str(exc)[:200])
+            _clear_dir_files(output_dir)
+            tw = _twitter_fallback(url, output_dir)
+            if tw:
+                return tw
+            raise
         if not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
             raise
         logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
@@ -1689,6 +1966,7 @@ class _YtDirectSkipped(Exception):
 
 def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود صدا و تبدیل به ویس تلگرام (OGG Opus) یا فایل MP3."""
+    url = normalize_twitter_url(url)
     if is_soundcloud_url(url):
         url = resolve_soundcloud_url(url)
     target_codec = "opus" if as_voice else "mp3"
@@ -1714,7 +1992,7 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     }
     _apply_common_opts(ydl_opts, user_id)
 
-    skip_direct = is_youtube_url(url) and yt_direct_blocked()
+    skip_direct = is_youtube_url(url) and _yt_skip_direct()
     try:
         if skip_direct:
             raise _YtDirectSkipped()
@@ -1732,7 +2010,7 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
         raise
     except Exception as exc:
         if skip_direct:
-            logger.info("YouTube direct attempts are circuit-broken; going straight to Cobalt (audio) for %s.", url)
+            logger.info("YouTube direct attempts skipped (Render/Cobalt-first or circuit breaker); going straight to Cobalt (audio) for %s.", url)
             offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
             if not offip:
                 _clear_dir_files(output_dir)
@@ -1826,6 +2104,17 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
                         raise exc
                     # ادامه در بخش تبدیل ویس به .ogg پایین‌تر
                     file_path, title = offip
+        elif is_twitter_url(url):
+            logger.warning("yt-dlp failed for X %s (%s); trying fxtwitter/vxtwitter/Cobalt.", url, str(exc)[:200])
+            _clear_dir_files(output_dir)
+            tw = _twitter_fallback(url, output_dir)
+            if not tw:
+                raise
+            title = tw.title
+            video_items = [i for i in tw.items if i.kind == "video"]
+            if not video_items:
+                raise PhotoOnlyError(url)
+            return _convert_audio(video_items[0].path, output_dir, as_voice), title
         elif not (is_instagram_url(url) or is_tiktok_url(url) or is_threads_url(url)):
             raise
         else:

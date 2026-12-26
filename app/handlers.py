@@ -1,10 +1,14 @@
 import asyncio
+import threading
+import time
+from collections import OrderedDict
 import logging
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Optional
 
@@ -33,6 +37,7 @@ from app.downloader import (
     compress_video_to_limit,
     download_audio,
     download_video,
+    normalize_twitter_url,
     is_soundcloud_url,
     probe_media,
 )
@@ -56,6 +61,130 @@ link_store = LinkStore()
 lang_store = UserLangStore(os.getenv("USER_LANGS_FILE", "/app/data/user_langs.json"))
 flow_store = UserFlowStore()
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+
+# ---------- کش file_id تلگرام برای لینک‌های پرتکرار ----------
+# بعد از اولین ارسال موفق، file_id تلگرام برای (لینک نرمال‌شده، نوع، کیفیت) نگه داشته می‌شود.
+# درخواست بعدی همان لینک با همان نوع/کیفیت، بدون دانلود دوباره و در کسری از ثانیه با file_id ارسال می‌شود.
+# اگر تلگرام file_id را رد کند، ورودی کش حذف و دانلود عادی انجام می‌شود.
+_FILE_ID_CACHE_MAX = 500
+_FILE_ID_CACHE_TTL = 24 * 3600
+_file_id_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+_file_id_cache_lock = threading.Lock()
+
+_YT_ID_RE = re.compile(r"(?:v=|/shorts/|/live/|/embed/|youtu\.be/)([A-Za-z0-9_-]{11})")
+
+
+def _normalize_cache_url(url: str) -> str:
+    url = (url or "").strip()
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    host = (parts.hostname or "").lower()
+    if host.endswith("youtube.com") or host == "youtu.be" or host.endswith(".youtube.com"):
+        m = _YT_ID_RE.search(url)
+        if m:
+            return "youtube:" + m.group(1)
+    if normalize_twitter_url(url) != url or host in {"x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.x.com", "mobile.twitter.com"}:
+        return normalize_twitter_url(url)
+    # حذف پارامترهای ردیابی رایج
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+             if not (k.lower().startswith("utm_") or k.lower() in {"igsh", "igshid", "s", "t", "si", "feature", "fbclid"})]
+    path = parts.path.rstrip("/") or "/"
+    return urllib.parse.urlunsplit((parts.scheme.lower(), host, path, urllib.parse.urlencode(query), ""))
+
+
+def _cache_key(url: str, media_type: str, quality: str) -> tuple:
+    return (_normalize_cache_url(url), media_type, quality or "")
+
+
+def file_id_cache_get(key: tuple) -> Optional[list]:
+    now = time.time()
+    with _file_id_cache_lock:
+        entry = _file_id_cache.get(key)
+        if not entry:
+            return None
+        stored_at, items = entry
+        if now - stored_at > _FILE_ID_CACHE_TTL:
+            _file_id_cache.pop(key, None)
+            return None
+        _file_id_cache.move_to_end(key)
+        return list(items)
+
+
+def file_id_cache_put(key: tuple, items: list) -> None:
+    if not items:
+        return
+    with _file_id_cache_lock:
+        _file_id_cache[key] = (time.time(), list(items))
+        _file_id_cache.move_to_end(key)
+        while len(_file_id_cache) > _FILE_ID_CACHE_MAX:
+            _file_id_cache.popitem(last=False)
+
+
+def file_id_cache_drop(key: tuple) -> None:
+    with _file_id_cache_lock:
+        _file_id_cache.pop(key, None)
+
+
+def _sent_file_ref(msg) -> Optional[tuple]:
+    """(نوع رسانه، file_id) از پیام ارسال‌شده."""
+    if msg is None:
+        return None
+    if getattr(msg, "video", None):
+        return ("video", msg.video.file_id)
+    if getattr(msg, "voice", None):
+        return ("voice", msg.voice.file_id)
+    if getattr(msg, "audio", None):
+        return ("audio", msg.audio.file_id)
+    if getattr(msg, "photo", None):
+        return ("photo", msg.photo[-1].file_id)
+    if getattr(msg, "document", None):
+        return ("document", msg.document.file_id)
+    return None
+
+
+async def _send_cached(context, chat_id: int, items: list, caption: str) -> bool:
+    """ارسال از روی file_id های کش‌شده. True اگر همه ارسال شدند."""
+    if len(items) == 1:
+        kind, fid = items[0]
+        if kind == "video":
+            await context.bot.send_video(chat_id=chat_id, video=fid, caption=caption, supports_streaming=True)
+        elif kind == "voice":
+            await context.bot.send_voice(chat_id=chat_id, voice=fid, caption=caption)
+        elif kind == "audio":
+            await context.bot.send_audio(chat_id=chat_id, audio=fid, caption=caption)
+        elif kind == "photo":
+            await context.bot.send_photo(chat_id=chat_id, photo=fid, caption=caption)
+        else:
+            await context.bot.send_document(chat_id=chat_id, document=fid, caption=caption)
+        return True
+    for start in range(0, len(items), 10):
+        chunk = items[start:start + 10]
+        media = []
+        docs = []
+        for idx, (kind, fid) in enumerate(chunk):
+            cap = caption if (start == 0 and idx == 0) else None
+            if kind == "video":
+                media.append(InputMediaVideo(media=fid, caption=cap, supports_streaming=True))
+            elif kind == "photo":
+                media.append(InputMediaPhoto(media=fid, caption=cap))
+            else:
+                docs.append((fid, cap))
+        if media:
+            if len(media) == 1:
+                only = media[0]
+                if isinstance(only, InputMediaVideo):
+                    await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, supports_streaming=True)
+                else:
+                    await context.bot.send_photo(chat_id=chat_id, photo=only.media, caption=only.caption)
+            else:
+                await context.bot.send_media_group(chat_id=chat_id, media=media)
+        for fid, cap in docs:
+            await context.bot.send_document(chat_id=chat_id, document=fid, caption=cap)
+    return True
+
 
 
 _TG_RETRY_DELAYS = (0.5, 1.5)  # دو تلاش مجدد بعد از خطای شبکه‌ی گذرا
@@ -511,18 +640,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024  # سقف ارسال عکس در Bot API
 
 
-async def _send_photo_items(context, chat_id: int, items: list, caption: str) -> None:
+async def _send_photo_items(context, chat_id: int, items: list, caption: str) -> list:
     """ارسال یک عکس یا آلبوم (عکس/ویدیو). کپشن تبلیغاتی فقط روی اولین مورد."""
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+    refs: list = []
 
     if len(items) == 1:
         item = items[0]
         with item.path.open("rb") as f:
             if item.path.stat().st_size > TELEGRAM_PHOTO_MAX_BYTES:
-                await context.bot.send_document(chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180)
+                sent = await context.bot.send_document(chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180)
             else:
-                await context.bot.send_photo(chat_id=chat_id, photo=f, caption=caption, read_timeout=180, write_timeout=180)
-        return
+                sent = await context.bot.send_photo(chat_id=chat_id, photo=f, caption=caption, read_timeout=180, write_timeout=180)
+        ref = _sent_file_ref(sent)
+        return [ref] if ref else []
 
     for start in range(0, len(items), 10):
         chunk = items[start:start + 10]
@@ -547,22 +678,27 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str) ->
                 if len(group) == 1:
                     only = group[0]
                     if isinstance(only, InputMediaVideo):
-                        await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, supports_streaming=True, read_timeout=180, write_timeout=180)
+                        sent = await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, supports_streaming=True, read_timeout=180, write_timeout=180)
+                        refs.append(_sent_file_ref(sent))
                     else:
-                        await context.bot.send_photo(chat_id=chat_id, photo=only.media, caption=only.caption, read_timeout=180, write_timeout=180)
+                        sent = await context.bot.send_photo(chat_id=chat_id, photo=only.media, caption=only.caption, read_timeout=180, write_timeout=180)
+                        refs.append(_sent_file_ref(sent))
                 else:
-                    await context.bot.send_media_group(chat_id=chat_id, media=group, read_timeout=180, write_timeout=180, connect_timeout=60)
+                    sent_group = await context.bot.send_media_group(chat_id=chat_id, media=group, read_timeout=180, write_timeout=180, connect_timeout=60)
+                    refs.extend(_sent_file_ref(m) for m in (sent_group or []))
             for idx, m in enumerate(media):
                 if m is None:
                     with chunk[idx].path.open("rb") as df:
-                        await context.bot.send_document(
+                        sent = await context.bot.send_document(
                             chat_id=chat_id, document=df,
                             caption=caption if (start == 0 and idx == 0 and not group) else None,
                             read_timeout=180, write_timeout=180,
                         )
+                        refs.append(_sent_file_ref(sent))
         finally:
             for fh in handles:
                 fh.close()
+    return [r for r in refs if r]
 
 
 async def _process_download(
@@ -584,6 +720,21 @@ async def _process_download(
         await safe_edit_message_text(query, t(lang, "downloading_audio"))
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="tgdl_"))
+    cache_key = _cache_key(url, media_type, quality)
+    cached = file_id_cache_get(cache_key)
+    if cached:
+        try:
+            await _send_cached(context, chat_id, cached, t(lang, "promo_caption"))
+            logger.info("Served from Telegram file_id cache: %s (%s/%s)", url, media_type, quality)
+            try:
+                await query.message.delete()
+            except TelegramError:
+                pass
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return
+        except TelegramError as exc:
+            logger.info("Cached file_id rejected for %s (%s); downloading again.", url, str(exc)[:150])
+            file_id_cache_drop(cache_key)
 
     try:
         async with download_semaphore:
@@ -600,7 +751,9 @@ async def _process_download(
                 # پست عکس / آلبوم (اینستاگرام یا اسلایدشوی تیک‌تاک)
                 if len(items) > 1 or items[0].kind == "photo":
                     await safe_edit_message_text(query, t(lang, "uploading"))
-                    await _send_photo_items(context, chat_id, items, caption)
+                    refs = await _send_photo_items(context, chat_id, items, caption)
+                    if refs and len(refs) == len(items):
+                        file_id_cache_put(cache_key, refs)
                     await query.message.delete()
                     return
 
@@ -638,7 +791,7 @@ async def _process_download(
             if media_type == "video" and file_path.suffix.lower() in VIDEO_EXTS:
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
                 with file_path.open("rb") as f:
-                    await context.bot.send_video(
+                    sent_msg = await context.bot.send_video(
                         chat_id=chat_id,
                         video=f,
                         caption=caption,
@@ -653,7 +806,7 @@ async def _process_download(
             elif media_type == "voice":
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
                 with file_path.open("rb") as f:
-                    await context.bot.send_voice(
+                    sent_msg = await context.bot.send_voice(
                         chat_id=chat_id,
                         voice=f,
                         caption=caption,
@@ -664,7 +817,7 @@ async def _process_download(
             elif media_type == "audio":
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
                 with file_path.open("rb") as f:
-                    await context.bot.send_audio(
+                    sent_msg = await context.bot.send_audio(
                         chat_id=chat_id,
                         audio=f,
                         caption=caption,
@@ -676,7 +829,7 @@ async def _process_download(
             elif media_type == "video" and file_path.suffix.lower() in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}:
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
                 with file_path.open("rb") as f:
-                    await context.bot.send_audio(
+                    sent_msg = await context.bot.send_audio(
                         chat_id=chat_id,
                         audio=f,
                         caption=caption,
@@ -688,13 +841,18 @@ async def _process_download(
             else:
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
                 with file_path.open("rb") as f:
-                    await context.bot.send_document(
+                    sent_msg = await context.bot.send_document(
                         chat_id=chat_id,
                         document=f,
                         caption=caption,
                         read_timeout=180,
                         write_timeout=180,
                     )
+
+            ref = _sent_file_ref(locals().get("sent_msg"))
+            if ref:
+                file_id_cache_put(cache_key, [ref])
+                logger.info("Stored Telegram file_id in cache: %s (%s/%s, %s)", url, media_type, quality, ref[0])
 
             await query.message.delete()
 
