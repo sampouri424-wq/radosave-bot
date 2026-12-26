@@ -54,6 +54,7 @@ from app.downloader import (
 from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, t
 from app import mtproto_uploader
+from app.youtube_queue import QueueFullError, download_queue, is_cobalt_backed_url
 from app.keyboards import (
     audio_only_keyboard,
     force_join_keyboard,
@@ -813,6 +814,87 @@ def _mtproto_kind(media_type: str, file_path: Path) -> str:
     return "document"
 
 
+def _downloading_status_text(lang: str, media_type: str, quality: str) -> str:
+    if media_type == "video":
+        return t(lang, "downloading_video", quality=t(lang, f"q_label_{quality}"))
+    if media_type == "voice":
+        return t(lang, "downloading_voice")
+    return t(lang, "downloading_audio")
+
+
+async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tuple):
+    """Join the global FIFO download queue (all platforms) for an uncached request.
+
+    Returns (ticket, served):
+    - (ticket, False): this request holds the slot; caller must call ticket.release(...) when done.
+    - (None, True): finished already — either a duplicate request served from the cache after the
+      identical in-flight request completed, or the queue was full (polite message shown).
+    - (None, False): duplicate whose leader failed / left no cache entry; caller downloads normally.
+    """
+    chat_id = query.message.chat_id
+
+    async def on_queued(position: int) -> None:
+        await safe_edit_message_text(query, t(lang, "queued", position=position))
+
+    async def on_start() -> None:
+        await safe_edit_message_text(query, _downloading_status_text(lang, cache_key[1], cache_key[2]))
+
+    async def on_duplicate() -> None:
+        await safe_edit_message_text(query, t(lang, "queue_duplicate"))
+
+    cobalt = is_cobalt_backed_url(url)
+    for _attempt in range(3):
+        try:
+            ticket = await download_queue.acquire(
+                cache_key,
+                cobalt=cobalt,
+                on_queued=on_queued,
+                on_start=on_start,
+                on_duplicate=on_duplicate,
+            )
+        except QueueFullError:
+            logger.info("Download queue full; polite rejection for %s", url)
+            await safe_edit_message_text(query, t(lang, "queue_full"))
+            return None, True
+        if not ticket.follower:
+            try:
+                await ticket.wait_turn()
+            except BaseException:
+                ticket.release(False)
+                raise
+            return ticket, False
+
+        # Duplicate of a request already running/queued: wait for it, then serve from the cache.
+        leader_ok = await ticket.wait_leader()
+        cached = file_id_cache_get(cache_key)
+        if cached:
+            try:
+                await _send_cached(context, chat_id, cached, t(lang, "promo_caption"))
+                logger.info("Queue: duplicate request served from cache after in-flight download: %s", url)
+                try:
+                    await query.message.delete()
+                except TelegramError:
+                    pass
+                return None, True
+            except TelegramError as exc:
+                logger.info("Queue: cached duplicate delivery failed for %s (%s)", url, str(exc)[:150])
+                file_id_cache_drop(cache_key)
+        logger.info("Queue: duplicate leader finished (ok=%s) without usable cache for %s; downloading", leader_ok, url)
+        break
+    # Fall back to doing the download ourselves, still one at a time through the queue.
+    try:
+        ticket = await download_queue.acquire(cache_key, cobalt=cobalt, on_queued=on_queued, on_start=on_start, dedupe=False)
+    except QueueFullError:
+        logger.info("Download queue full; polite rejection for %s", url)
+        await safe_edit_message_text(query, t(lang, "queue_full"))
+        return None, True
+    try:
+        await ticket.wait_turn()
+    except BaseException:
+        ticket.release(False)
+        raise
+    return ticket, False
+
 async def _process_download(
     query,
     context: ContextTypes.DEFAULT_TYPE,
@@ -852,7 +934,12 @@ async def _process_download(
             logger.info("Cached file_id rejected for %s (%s); downloading again.", url, str(exc)[:150])
             file_id_cache_drop(cache_key)
 
+    queue_ticket = None
+    queue_ok = False
     try:
+        queue_ticket, queue_served = await _queue_acquire_turn(query, context, lang, url, cache_key)
+        if queue_served:
+            return
         async with download_semaphore:
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
@@ -870,6 +957,7 @@ async def _process_download(
                     refs = await _send_photo_items(context, chat_id, items, caption)
                     if refs and len(refs) == len(items):
                         file_id_cache_put(cache_key, refs)
+                    queue_ok = True
                     await query.message.delete()
                     return
 
@@ -912,6 +1000,7 @@ async def _process_download(
                     logger.warning("MTProto large upload failed for %s: %s: %s; falling back to compression.", url, type(exc).__name__, str(exc)[:200])
 
             if mtproto_sent:
+                queue_ok = True
                 try:
                     await query.message.delete()
                 except TelegramError:
@@ -1021,6 +1110,7 @@ async def _process_download(
                 file_id_cache_put(cache_key, [ref])
                 logger.info("Stored Telegram file_id in cache: %s (%s/%s, %s)", url, media_type, quality, ref[0])
 
+            queue_ok = True
             await query.message.delete()
 
     except SpotifyUnsupportedError:
@@ -1055,6 +1145,8 @@ async def _process_download(
         logger.exception("Unexpected error processing %s: %s", url, exc)
         await safe_edit_message_text(query, t(lang, "err_unexpected"))
     finally:
+        if queue_ticket is not None:
+            queue_ticket.release(queue_ok)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -1172,7 +1264,31 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     status = await tg_retry(lambda: message.reply_text(f"⏳ در حال پیش‌ذخیره ({label})..."))
     tmp_dir = Path(tempfile.mkdtemp(prefix="tgprecache_"))
+    queue_ticket = None
+    queue_ok = False
     try:
+        # Admin precache shares the same global FIFO queue so it never runs alongside a user download.
+        try:
+            queue_ticket = await download_queue.acquire(cache_key, cobalt=is_cobalt_backed_url(url))
+            if queue_ticket.follower:
+                await queue_ticket.wait_leader()
+                queue_ticket = None
+                if file_id_cache_get(cache_key):
+                    text = f"✅ این لینک ({label}) همین الان توسط درخواست دیگری در کش فوری ذخیره شد."
+                    try:
+                        await status.edit_text(text)
+                    except TelegramError:
+                        pass
+                    return
+                queue_ticket = await download_queue.acquire(cache_key, cobalt=is_cobalt_backed_url(url), dedupe=False)
+            await queue_ticket.wait_turn()
+        except QueueFullError:
+            queue_ticket = None
+            try:
+                await status.edit_text(t("fa", "queue_full"))
+            except TelegramError:
+                pass
+            return
         async with download_semaphore:
             if media_type == "video":
                 result = await asyncio.to_thread(download_video, url, tmp_dir, quality, ADMIN_CHAT_ID)
@@ -1190,6 +1306,7 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         elif refs and (media_type != "video" or len(refs) >= 1):
             file_id_cache_put(cache_key, refs)
             logger.info("Precached by admin: %s (%s/%s, %s)", url, media_type, quality, refs[0][0])
+            queue_ok = True
             text = (
                 f"✅ پیش‌ذخیره انجام شد ({label}).\n"
                 "این لینک حالا برای همه‌ی کاربران در کش فوری است و درخواست بعدی بدون دانلود دوباره، در کمتر از یک ثانیه ارسال می‌شود."
@@ -1203,6 +1320,8 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         else:
             text = "❌ پیش‌ذخیره ناموفق بود. لینک یا لاگ سرور را بررسی کنید."
     finally:
+        if queue_ticket is not None:
+            queue_ticket.release(queue_ok)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     try:
