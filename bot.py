@@ -22,6 +22,7 @@ from app.handlers import (
     handle_link_message,
     help_command,
     lang_command,
+    precache_command,
     setcookies_command,
     start_command,
 )
@@ -158,6 +159,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("setcookies", setcookies_command))
     app.add_handler(CommandHandler("clearcookies", clearcookies_command))
     app.add_handler(CommandHandler("support", support_command))
+    app.add_handler(CommandHandler("precache", precache_command))
     # روترها ابتدا پاسخ ادمین به تیکت و پیام کاربر در حالت پشتیبانی را بررسی می‌کنند
     app.add_handler(MessageHandler(filters.Document.ALL, route_document_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_text_message))

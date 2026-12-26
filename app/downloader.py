@@ -143,6 +143,10 @@ class DownloadResult:
         return bool(self.items) and all(i.kind == "photo" for i in self.items)
 
 
+class CobaltRateLimitError(RuntimeError):
+    """یوتیوب دانلود نشد چون سرویس Cobalt محدودیت درخواست (HTTP 429) داده بود."""
+
+
 class PhotoOnlyError(RuntimeError):
     """کاربر ویس/MP3 خواسته ولی پست فقط عکس است و صدایی ندارد."""
 
@@ -1443,7 +1447,14 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[
     ext = ".mp3" if mode == "audio" else ".mp4"
     apis = _cobalt_ranked_apis()
     errors: list = []
+    rate_limited: set = set()  # نمونه‌هایی که در همین درخواست 429 داده‌اند؛ دوباره صدا زده نمی‌شوند
     for rnd in range(_COBALT_ROUNDS):
+        # نمونه‌ای که 429 داده در دورهای بعدی همین درخواست کنار گذاشته می‌شود تا پنجره‌ی محدودیتش تمدید نشود
+        apis = [a for a in apis if a not in rate_limited]
+        if not apis:
+            logger.info("Cobalt: all instances rate-limited (HTTP 429) for %s; not retrying them in this request.", url)
+            _note_cobalt_rate_limit()
+            break
         # در هر دور، گروه بعدی نمونه‌ها (چرخشی) به مسابقه می‌روند
         if len(apis) > _COBALT_RACE_WIDTH:
             start = (rnd * _COBALT_RACE_WIDTH) % len(apis)
@@ -1470,6 +1481,10 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str) -> tuple[
                 except Exception as exc:
                     errors.append(f"{host}: {str(exc)[:100]}")
                     logger.info("Cobalt %s round %d failed for %s: %s", host, rnd + 1, url, str(exc)[:150])
+                    if getattr(exc, "code", None) == 429 or "429" in str(exc):
+                        rate_limited.add(api)
+                        _note_cobalt_rate_limit()
+                        logger.info("Cobalt %s returned HTTP 429; skipping it for the rest of this request for %s.", host, url)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         if winner:
@@ -1840,7 +1855,7 @@ def _twitter_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
     return None
 
 
-def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
+def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
     url = normalize_twitter_url(url)
     if is_soundcloud_url(url):
@@ -1977,7 +1992,7 @@ class _YtDirectSkipped(Exception):
     """نشانه‌ی داخلی: تلاش مستقیم یوتیوب به‌خاطر circuit breaker رد شد."""
 
 
-def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
+def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود صدا و تبدیل به ویس تلگرام (OGG Opus) یا فایل MP3."""
     url = normalize_twitter_url(url)
     if is_soundcloud_url(url):
@@ -2217,3 +2232,45 @@ def compress_audio_to_limit(input_path: Path, output_dir: Path, as_voice: bool) 
     ]
     subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)
     return output_path
+
+
+# ---------- محدودیت درخواست Cobalt (HTTP 429) ----------
+# اگر در یک دانلود یوتیوب، Cobalt خطای 429 داده باشد و همه‌ی راه‌ها شکست بخورند،
+# به‌جای خطای عمومی CobaltRateLimitError داده می‌شود تا کاربر پیام مؤدبانه‌ی «سرور شلوغه» ببیند.
+_cobalt_tls = threading.local()
+
+
+def _note_cobalt_rate_limit() -> None:
+    _cobalt_tls.rate_limited = True
+
+
+def _cobalt_rate_limited() -> bool:
+    return bool(getattr(_cobalt_tls, "rate_limited", False))
+
+
+def _reraise_if_cobalt_rate_limited(url: str, exc: BaseException) -> None:
+    if _cobalt_rate_limited() and is_youtube_url(url):
+        logger.warning("YouTube download failed while Cobalt was rate-limiting (HTTP 429) for %s.", url)
+        raise CobaltRateLimitError("cobalt rate limited (HTTP 429)") from exc
+
+
+def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
+    _cobalt_tls.rate_limited = False
+    try:
+        return _download_video_impl(url, output_dir, quality, user_id)
+    except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError):
+        raise
+    except Exception as exc:
+        _reraise_if_cobalt_rate_limited(url, exc)
+        raise
+
+
+def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
+    _cobalt_tls.rate_limited = False
+    try:
+        return _download_audio_impl(url, output_dir, as_voice, user_id)
+    except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError):
+        raise
+    except Exception as exc:
+        _reraise_if_cobalt_rate_limited(url, exc)
+        raise

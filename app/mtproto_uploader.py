@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -18,7 +19,7 @@ from app.config import BOT_TOKEN, is_mtproto_enabled
 
 logger = logging.getLogger("tg-downloader-bot.mtproto")
 
-__all__ = ["is_mtproto_enabled", "send_large_file", "get_client", "disconnect"]
+__all__ = ["is_mtproto_enabled", "send_large_file", "get_client", "disconnect", "upload_file_parallel", "upload_large_file"]
 
 _client = None
 _lock: Optional[asyncio.Lock] = None
@@ -200,6 +201,132 @@ def _prepare_media(file_path: Path, kind: str, title: Optional[str]):
     return attributes, thumb, mime, voice_note, streaming
 
 
+
+# ---------- آپلود موازی قطعه‌ها (سریع‌تر از آپلود ترتیبی Telethon) ----------
+# Telethon برای فایل‌های ۱۰۰ تا ۷۵۰ مگابایت قطعه‌های ۲۵۶ کیلوبایتی را یکی‌یکی و پشت‌سرهم می‌فرستد.
+# اینجا از بزرگ‌ترین قطعه‌ی مجاز تلگرام (۵۱۲ کیلوبایت) استفاده می‌کنیم و چند قطعه را هم‌زمان
+# با SaveBigFilePartRequest می‌فرستیم. فایل همیشه قطعه‌قطعه از دیسک خوانده می‌شود و فقط
+# تعداد محدودی قطعه هم‌زمان در حافظه است (امن برای ۵۱۲ مگابایت RAM رندر).
+PART_SIZE = 512 * 1024
+PARALLEL_WORKERS = 4
+_BIG_FILE_THRESHOLD = 10 * 1024 * 1024
+_MAX_PARTS = 4000  # سقف تعداد قطعه‌های تلگرام برای یک فایل
+_PART_RETRIES = 3
+
+
+def _parallel_workers() -> int:
+    try:
+        n = int(os.getenv("MTPROTO_UPLOAD_WORKERS", str(PARALLEL_WORKERS)))
+    except ValueError:
+        n = PARALLEL_WORKERS
+    return max(1, min(8, n))
+
+
+async def _send_part(client, request) -> None:
+    last_exc: Optional[BaseException] = None
+    for attempt in range(_PART_RETRIES):
+        try:
+            ok = await client(request)
+            if not ok:
+                raise RuntimeError("Telegram rejected a file part")
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            wait = getattr(exc, "seconds", None)
+            if type(exc).__name__ == "FloodWaitError" and isinstance(wait, (int, float)) and wait <= 30:
+                await asyncio.sleep(float(wait) + 0.5)
+            elif attempt < _PART_RETRIES - 1:
+                await asyncio.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(f"file part failed after {_PART_RETRIES} attempts: {type(last_exc).__name__}") from last_exc
+
+
+async def upload_file_parallel(client, file_path: Path, workers: Optional[int] = None):
+    """آپلود موازی فایل بزرگ (>۱۰ مگابایت) با قطعه‌های ۵۱۲ کیلوبایتی؛ InputFileBig برمی‌گرداند."""
+    from telethon.tl.functions.upload import SaveBigFilePartRequest
+    from telethon.tl.types import InputFileBig
+
+    file_path = Path(file_path)
+    size = file_path.stat().st_size
+    if size <= _BIG_FILE_THRESHOLD:
+        raise ValueError("parallel upload is only for files larger than 10 MB")
+    part_size = PART_SIZE
+    total_parts = (size + part_size - 1) // part_size
+    if total_parts > _MAX_PARTS:
+        raise ValueError("file needs too many parts")
+    file_id = int.from_bytes(os.urandom(8), "little", signed=True)
+    workers = workers or _parallel_workers()
+    sem = asyncio.Semaphore(workers)
+    started = time.monotonic()
+    abort = asyncio.Event()  # با اولین خطای قطعی، خواندن قطعه‌های بعدی متوقف می‌شود
+    first_error: list = []
+
+    async def _one(index: int, data: bytes) -> None:
+        async with sem:
+            if abort.is_set():
+                return
+            try:
+                await _send_part(client, SaveBigFilePartRequest(file_id, index, total_parts, data))
+            except Exception as exc:
+                if not first_error:
+                    first_error.append(exc)
+                abort.set()
+
+    loop = asyncio.get_running_loop()
+    fh = await asyncio.to_thread(file_path.open, "rb")
+    tasks: list = []
+    try:
+        for index in range(total_parts):
+            if abort.is_set():
+                break
+            # حداکثر workers*2 قطعه‌ی در جریان/صف تا حافظه محدود بماند
+            if len(tasks) >= workers * 2:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                tasks = [tk for tk in tasks if not tk.done()]
+            data = await loop.run_in_executor(None, fh.read, part_size)
+            if not data or (len(data) != part_size and index < total_parts - 1):
+                raise IOError("short read while uploading")
+            tasks.append(asyncio.create_task(_one(index, data)))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if first_error:
+            raise first_error[0]
+        if abort.is_set():
+            raise RuntimeError("parallel upload aborted")
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.to_thread(fh.close)
+
+    elapsed = max(time.monotonic() - started, 0.001)
+    logger.info(
+        "Parallel MTProto upload: %.1f MB in %d chunks of %d KB, %d workers, %.1fs (%.1f MB/s).",
+        size / 1048576, total_parts, part_size // 1024, workers, elapsed, size / 1048576 / elapsed,
+    )
+    return InputFileBig(id=file_id, parts=total_parts, name=file_path.name)
+
+
+async def upload_large_file(client, file_path: Path):
+    """آپلود موازی؛ اگر خطای غیرمنتظره‌ای داد، آپلود معمولی Telethon با قطعه‌های ۵۱۲ کیلوبایتی."""
+    file_path = Path(file_path)
+    size = file_path.stat().st_size
+    if size <= _BIG_FILE_THRESHOLD:
+        # فایل‌های کوچک (SaveFilePartRequest) عملاً از مسیر MTProto نمی‌آیند؛ آپلود معمولی Telethon
+        return await client.upload_file(str(file_path), part_size_kb=512, file_size=size, file_name=file_path.name)
+    try:
+        return await upload_file_parallel(client, file_path)
+    except Exception as exc:
+        logger.warning(
+            "Parallel MTProto upload failed (%s: %s); falling back to sequential upload_file (512 KB parts).",
+            type(exc).__name__, str(exc)[:200],
+        )
+        return await client.upload_file(str(file_path), part_size_kb=512, file_size=size, file_name=file_path.name)
+
+
 async def send_large_file(
     chat_id: int,
     file_path: Path,
@@ -221,10 +348,11 @@ async def send_large_file(
     )
     size = file_path.stat().st_size
     try:
-        # مسیر فایل داده می‌شود تا Telethon آن را قطعه‌قطعه از دیسک بخواند (نه کل فایل در RAM).
+        # آپلود موازی قطعه‌های ۵۱۲ کیلوبایتی از روی دیسک (با fallback به آپلود ترتیبی Telethon).
+        uploaded = await upload_large_file(client, file_path)
         sent = await client.send_file(
             int(chat_id),
-            str(file_path),
+            uploaded,
             caption=caption,
             parse_mode=parse_mode,
             attributes=attributes,

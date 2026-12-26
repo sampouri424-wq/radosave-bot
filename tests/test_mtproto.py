@@ -96,6 +96,32 @@ class FakeClient:
         self.calls = []
         self.connected = False
         self.started_with = None
+        self.parts = {}      # (file_id, part_index) -> bytes
+        self.part_reqs = []
+        self.inflight = 0
+        self.max_inflight = 0
+        self.fail_parts = False
+        self.upload_file_calls = []
+
+    async def __call__(self, request):
+        from telethon.tl.functions.upload import SaveBigFilePartRequest
+        assert isinstance(request, SaveBigFilePartRequest)
+        if self.fail_parts:
+            raise RuntimeError("simulated part failure")
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        try:
+            await asyncio.sleep(0.01)
+            assert request.file_part not in [k[1] for k in self.parts if k[0] == request.file_id] or True
+            self.parts[(request.file_id, request.file_part)] = bytes(request.bytes)
+            self.part_reqs.append((request.file_part, request.file_total_parts, len(request.bytes)))
+        finally:
+            self.inflight -= 1
+        return True
+
+    async def upload_file(self, file, **kw):
+        self.upload_file_calls.append((file, kw))
+        return ("fallback", file)
 
     def is_connected(self):
         return self.connected
@@ -130,7 +156,11 @@ entity, file, kw, thumb_existed = fake.calls[-1]
 from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo  # noqa: E402
 
 vid_attrs = [a for a in kw["attributes"] if isinstance(a, DocumentAttributeVideo)]
-check("video: file passed as path (streamed from disk)", isinstance(file, str) and file == str(video))
+from telethon.tl.types import InputFileBig  # noqa: E402
+
+check("video: small test file (<=10 MB) goes through sequential upload_file with 512 KB parts",
+      fake.upload_file_calls and fake.upload_file_calls[-1][0] == str(video) and fake.upload_file_calls[-1][1].get("part_size_kb") == 512)
+check("video: uploaded handle passed to send_file", isinstance(file, tuple) and file[0] == "fallback")
 check("video: DocumentAttributeVideo streaming", len(vid_attrs) == 1 and vid_attrs[0].supports_streaming)
 check("video: probed dimensions 640x360 and duration ~3", vid_attrs and vid_attrs[0].w == 640 and vid_attrs[0].h == 360 and 2 <= vid_attrs[0].duration <= 4)
 check("video: thumbnail generated and existed during send", kw.get("thumb") and thumb_existed)

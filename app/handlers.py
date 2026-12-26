@@ -19,6 +19,7 @@ from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
 from app.config import (
+    ADMIN_CHAT_ID,
     ALLOWED_USER_IDS,
     BOT_API_MAX_BYTES,
     MAX_CONCURRENT_DOWNLOADS,
@@ -34,6 +35,7 @@ from app.downloader import (
     VIDEO_EXTS,
     DownloadResult,
     PhotoOnlyError,
+    CobaltRateLimitError,
     PostUnavailableError,
     user_cookies_path,
     compress_audio_to_limit,
@@ -149,8 +151,34 @@ def _sent_file_ref(msg) -> Optional[tuple]:
     return None
 
 
+def _mtproto_copy_ref(sent, fallback_chat_id: int) -> Optional[tuple]:
+    """("copy", from_chat_id, message_id) از پیام ارسال‌شده با MTProto (Telethon).
+
+    فایل‌های بزرگ‌تر از سقف Bot API file_id قابل استفاده‌ی Bot API ندارند، ولی Bot API می‌تواند
+    همان پیام را با copyMessage برای هر کاربری کپی کند (بدون دانلود و آپلود دوباره).
+    """
+    if isinstance(sent, (list, tuple)):
+        sent = sent[0] if sent else None
+    msg_id = getattr(sent, "id", None)
+    if not isinstance(msg_id, int):
+        return None
+    src_chat = getattr(sent, "chat_id", None)
+    if not isinstance(src_chat, int):
+        src_chat = fallback_chat_id
+    return ("copy", int(src_chat), int(msg_id))
+
+
 async def _send_cached(context, chat_id: int, items: list, caption: str) -> bool:
-    """ارسال از روی file_id های کش‌شده. True اگر همه ارسال شدند."""
+    """ارسال از روی file_id های کش‌شده یا کپی پیام MTProto. True اگر همه ارسال شدند."""
+    if len(items) == 1 and items[0] and items[0][0] == "copy":
+        _, src_chat_id, src_message_id = items[0]
+        await context.bot.copy_message(
+            chat_id=chat_id,
+            from_chat_id=src_chat_id,
+            message_id=src_message_id,
+            caption=caption,
+        )
+        return True
     if len(items) == 1:
         kind, fid = items[0]
         if kind == "video":
@@ -765,7 +793,11 @@ async def _process_download(
     if cached:
         try:
             await _send_cached(context, chat_id, cached, t(lang, "promo_caption"))
-            logger.info("Served from Telegram file_id cache: %s (%s/%s)", url, media_type, quality)
+            logger.info(
+                "Served from Telegram %s cache: %s (%s/%s)",
+                "copy_message" if cached[0] and cached[0][0] == "copy" else "file_id",
+                url, media_type, quality,
+            )
             try:
                 await query.message.delete()
             except TelegramError:
@@ -815,7 +847,7 @@ async def _process_download(
                 sent_kind = _mtproto_kind(media_type, file_path)
                 await safe_edit_message_text(query, t(lang, "uploading_large", size=f"{file_size / 1048576:.0f}"))
                 try:
-                    await mtproto_uploader.send_large_file(
+                    mt_sent_msg = await mtproto_uploader.send_large_file(
                         chat_id=chat_id,
                         file_path=file_path,
                         kind=sent_kind,
@@ -825,6 +857,13 @@ async def _process_download(
                     )
                     mtproto_sent = True
                     logger.info("Sent large file via MTProto: %s (%s/%s, %.1f MB)", url, media_type, quality, file_size / 1048576)
+                    copy_ref = _mtproto_copy_ref(mt_sent_msg, chat_id)
+                    if copy_ref:
+                        file_id_cache_put(cache_key, [copy_ref])
+                        logger.info(
+                            "Stored MTProto message ref in cache for instant copy: %s (%s/%s, msg %s)",
+                            url, media_type, quality, copy_ref[2],
+                        )
                 except Exception as exc:
                     logger.warning("MTProto large upload failed for %s: %s: %s; falling back to compression.", url, type(exc).__name__, str(exc)[:200])
 
@@ -924,6 +963,9 @@ async def _process_download(
 
             await query.message.delete()
 
+    except CobaltRateLimitError:
+        logger.info("YouTube busy (Cobalt HTTP 429); showing polite retry message for %s", url)
+        await safe_edit_message_text(query, t(lang, "err_youtube_busy"))
     except PhotoOnlyError:
         logger.info("Photo-only post requested as audio: %s", url)
         await safe_edit_message_text(query, t(lang, "err_photo_no_audio"))
@@ -948,6 +990,135 @@ async def _process_download(
         await safe_edit_message_text(query, t(lang, "err_unexpected"))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------- /precache : پیش‌گرم‌کردن کش برای لینک‌های پرتکرار (فقط ادمین) ----------
+_PRECACHE_OPTIONS = {"480", "720", "1080", "best", "audio"}
+
+
+def _is_admin(update: Update) -> bool:
+    user = update.effective_user
+    chat = update.effective_chat
+    ids = {getattr(user, "id", None), getattr(chat, "id", None)}
+    return ADMIN_CHAT_ID in ids
+
+
+async def _precache_send(context, chat_id: int, file_path: Path, media_type: str, caption: str) -> Optional[list]:
+    """ارسال فایل دانلودشده به چت ادمین (Bot API تا ۴۹ مگابایت، MTProto برای بزرگ‌تر) و برگرداندن مرجع کش."""
+    file_size = file_path.stat().st_size
+    if file_size > BOT_API_MAX_BYTES:
+        if not (is_mtproto_enabled() and file_size <= effective_max_bytes()):
+            return None
+        sent = await mtproto_uploader.send_large_file(
+            chat_id=chat_id,
+            file_path=file_path,
+            kind=_mtproto_kind(media_type, file_path),
+            caption=caption,
+            parse_mode=None,
+            title="@RadoSave_bot",
+        )
+        ref = _mtproto_copy_ref(sent, chat_id)
+        return [ref] if ref else []
+
+    meta = await asyncio.to_thread(probe_media, file_path)
+    suffix = file_path.suffix.lower()
+    with file_path.open("rb") as f:
+        if media_type == "video" and suffix in VIDEO_EXTS:
+            msg = await context.bot.send_video(
+                chat_id=chat_id, video=f, caption=caption, supports_streaming=True,
+                duration=meta.get("duration"), width=meta.get("width"), height=meta.get("height"),
+                read_timeout=180, write_timeout=180, connect_timeout=60,
+            )
+        elif media_type == "audio" or suffix in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}:
+            msg = await context.bot.send_audio(
+                chat_id=chat_id, audio=f, caption=caption, title="@RadoSave_bot",
+                duration=meta.get("duration"), read_timeout=180, write_timeout=180,
+            )
+        else:
+            msg = await context.bot.send_document(
+                chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180,
+            )
+    ref = _sent_file_ref(msg)
+    return [ref] if ref else []
+
+
+async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/precache <url> [480|720|1080|best|audio] — فقط برای ادمین: لینک را دانلود و در کش فوری ذخیره می‌کند."""
+    message = update.effective_message
+    if not message:
+        return
+    if not _is_admin(update):
+        logger.info("Ignored /precache from non-admin user %s", getattr(update.effective_user, "id", None))
+        return
+
+    args = list(context.args or [])
+    url = extract_url(" ".join(args)) if args else None
+    option = "720"
+    for a in args:
+        a_norm = a.strip().lower().rstrip("p")
+        if a_norm in _PRECACHE_OPTIONS:
+            option = a_norm
+    if not url:
+        await tg_retry(lambda: message.reply_text(
+            "استفاده: /precache <لینک> [480|720|1080|best|audio]\n"
+            "اگر کیفیت نوشته نشود، ۷۲۰p در نظر گرفته می‌شود."
+        ))
+        return
+
+    if option == "audio":
+        media_type, quality = "audio", "audio"
+    else:
+        media_type, quality = "video", option
+    chat_id = message.chat_id
+    cache_key = _cache_key(url, media_type, quality)
+    label = "MP3" if media_type == "audio" else quality
+
+    cached = file_id_cache_get(cache_key)
+    if cached:
+        await tg_retry(lambda: message.reply_text(
+            f"✅ این لینک ({label}) از قبل در کش فوری هست و برای همه‌ی کاربران در کمتر از یک ثانیه ارسال می‌شود."
+        ))
+        return
+
+    status = await tg_retry(lambda: message.reply_text(f"⏳ در حال پیش‌ذخیره ({label})..."))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tgprecache_"))
+    try:
+        async with download_semaphore:
+            if media_type == "video":
+                result = await asyncio.to_thread(download_video, url, tmp_dir, quality, ADMIN_CHAT_ID)
+                items = result.items
+                if len(items) > 1 or items[0].kind == "photo":
+                    refs = await _send_photo_items(context, chat_id, items, t("fa", "promo_caption"))
+                else:
+                    refs = await _precache_send(context, chat_id, items[0].path, media_type, t("fa", "promo_caption"))
+            else:
+                file_path, _title = await asyncio.to_thread(download_audio, url, tmp_dir, False, ADMIN_CHAT_ID)
+                refs = await _precache_send(context, chat_id, file_path, media_type, t("fa", "promo_caption"))
+
+        if refs is None:
+            text = "⚠️ فایل بزرگ‌تر از سقف ارسال است و پیش‌ذخیره نشد."
+        elif refs and (media_type != "video" or len(refs) >= 1):
+            file_id_cache_put(cache_key, refs)
+            logger.info("Precached by admin: %s (%s/%s, %s)", url, media_type, quality, refs[0][0])
+            text = (
+                f"✅ پیش‌ذخیره انجام شد ({label}).\n"
+                "این لینک حالا برای همه‌ی کاربران در کش فوری است و درخواست بعدی بدون دانلود دوباره، در کمتر از یک ثانیه ارسال می‌شود."
+            )
+        else:
+            text = "⚠️ فایل ارسال شد ولی مرجع کش به دست نیامد؛ پیش‌ذخیره انجام نشد."
+    except Exception as exc:
+        logger.warning("Precache failed for %s: %s: %s", url, type(exc).__name__, str(exc)[:200])
+        if isinstance(exc, CobaltRateLimitError):
+            text = t("fa", "err_youtube_busy")
+        else:
+            text = "❌ پیش‌ذخیره ناموفق بود. لینک یا لاگ سرور را بررسی کنید."
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    try:
+        await status.edit_text(text)
+    except TelegramError:
+        await tg_retry(lambda: message.reply_text(text))
 
 
 # ---------- کوکی شخصی هر کاربر ----------
