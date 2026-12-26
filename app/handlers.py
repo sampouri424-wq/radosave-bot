@@ -70,7 +70,10 @@ async def tg_retry(factory, what: str = "telegram call"):
         try:
             return await factory()
         except (NetworkError, TimedOut) as exc:
-            # BadRequest زیرمجموعه‌ی NetworkError نیست؛ RetryAfter هم جدا مدیریت می‌شود
+            # در python-telegram-bot نسخه ۲۲، BadRequest زیرمجموعه‌ی NetworkError است؛
+            # خطاهای منطقی مثل «Message is not modified» نباید دوباره تلاش شوند.
+            if isinstance(exc, BadRequest):
+                raise
             if attempt >= len(_TG_RETRY_DELAYS):
                 logger.warning("%s failed after %d retries: %s: %s", what, attempt, type(exc).__name__, str(exc)[:150])
                 raise
