@@ -78,8 +78,60 @@ def _fetch(url: str, headers: Optional[dict] = None, timeout: int = 25) -> tuple
 # ---------------------------------------------------------------------------
 # Facebook
 # ---------------------------------------------------------------------------
+_FB_PREVIEW_UA = "Twitterbot/1.0"  # Facebook serves link-preview crawlers the public og: metadata (incl. canonical og:url)
+_OG_URL_RES = (
+    re.compile(r'<meta[^>]+property=["\']og:url["\'][^>]*content=["\']([^"\']+)["\']', re.IGNORECASE),
+    re.compile(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*property=["\']og:url["\']', re.IGNORECASE),
+)
+
+
+def _facebook_unwrap_login(url: str) -> str:
+    """If Facebook sent us to /login/?next=<real url>, return the real Facebook URL."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    if parts.path.startswith("/login"):
+        nxt = dict(urllib.parse.parse_qsl(parts.query)).get("next")
+        if nxt and _is_domain(_host(nxt), "facebook.com"):
+            return nxt
+    return url
+
+
+def facebook_canonical_from_preview(url: str) -> Optional[str]:
+    """Read the public link-preview (og:url) of a Facebook share/story link to get the canonical post URL.
+
+    Share links (/share/r/..., /share/v/..., /share/p/...) redirect normal clients to a login wall, and the
+    story_fbid inside that redirect is not always the video id. The preview page exposes the canonical
+    post URL (e.g. /<page>/posts/<slug>/<id>/) which yt-dlp can download.
+    """
+    try:
+        _, body = _fetch(url, headers={"User-Agent": _FB_PREVIEW_UA, "Accept": "text/html"})
+    except Exception as exc:
+        logger.info("Facebook preview fetch failed (%s): %s", type(exc).__name__, url)
+        return None
+    page = body.decode("utf-8", "replace")
+    for rx in _OG_URL_RES:
+        m = rx.search(page)
+        if not m:
+            continue
+        canon = html_lib.unescape(m.group(1)).strip()
+        canon = _facebook_unwrap_login(canon)
+        host = _host(canon)
+        if not _is_domain(host, "facebook.com"):
+            continue
+        try:
+            path = urllib.parse.urlsplit(canon).path.lower()
+        except ValueError:
+            continue
+        if path.startswith("/login") or path.startswith("/share/"):
+            continue
+        return canon
+    return None
+
+
 def resolve_facebook_url(url: str) -> str:
-    """Resolve fb.watch / fb.com / facebook.com/share/... short links to the canonical Facebook URL."""
+    """Resolve fb.watch / fb.com / facebook.com/share/... short links to a downloadable Facebook URL."""
     url = (url or "").strip()
     if url and "://" not in url:
         url = "https://" + url
@@ -88,25 +140,44 @@ def resolve_facebook_url(url: str) -> str:
         path = urllib.parse.urlsplit(url).path or ""
     except ValueError:
         path = ""
+    is_share = path.lower().startswith("/share/")
     needs = host in {"fb.watch", "www.fb.watch"} or _is_domain(host, "fb.com") or _is_domain(host, "fb.me") \
-        or path.lower().startswith("/share/")
+        or is_share
     if not needs:
         return url
+    if is_share:
+        canon = facebook_canonical_from_preview(url)
+        if canon:
+            logger.info("Facebook share link resolved via preview og:url: %s -> %s", url, canon)
+            return canon
+    final = url
     try:
-        final = _follow_redirects(url)
+        req = urllib.request.Request(url, headers={"User-Agent": "facebookexternalhit/1.1", "Accept": "text/html,*/*"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=20) as resp:
+            final = resp.geturl() or url
+    except urllib.error.HTTPError as exc:
+        # 3xx without follow / 4xx login wall: the Location or the error URL may still carry ?next=
+        loc = exc.headers.get("Location") if exc.headers else None
+        final = urllib.parse.urljoin(url, loc) if loc else (exc.geturl() or url)
     except Exception as exc:
         logger.info("Facebook short link could not be resolved (%s): %s", type(exc).__name__, url)
         return url
+    final = _facebook_unwrap_login(final)
     fhost = _host(final)
-    if _is_domain(fhost, "facebook.com"):
-        # login redirects carry the real target in ?next=
-        parts = urllib.parse.urlsplit(final)
-        if parts.path.startswith("/login"):
-            nxt = dict(urllib.parse.parse_qsl(parts.query)).get("next")
-            if nxt and _is_domain(_host(nxt), "facebook.com"):
-                final = nxt
-        logger.info("Facebook short link resolved: %s -> %s", url, final)
-        return final
+    if (_is_domain(fhost, "facebook.com") or _is_domain(fhost, "fb.watch")) and final != url:
+        try:
+            fpath = urllib.parse.urlsplit(final).path.lower()
+        except ValueError:
+            fpath = ""
+        if not fpath.startswith("/login"):
+            logger.info("Facebook short link resolved: %s -> %s", url, final)
+            return final
+    # Last resort for share links: canonical URL from the preview of the unwrapped story URL
+    if is_share and final != url and _is_domain(fhost, "facebook.com"):
+        canon = facebook_canonical_from_preview(final)
+        if canon:
+            logger.info("Facebook share link resolved via story preview og:url: %s -> %s", url, canon)
+            return canon
     return url
 
 
@@ -139,7 +210,9 @@ def _facebook_ydl_video(url: str, output_dir: Path, quality: str, user_id: Optio
 
 def download_facebook_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None):
     from app import downloader as dl
+    original = url
     url = resolve_facebook_url(url)
+    candidates = [url]
     try:
         result = _facebook_ydl_video(url, output_dir, quality, user_id)
         if result.items:
@@ -147,7 +220,21 @@ def download_facebook_video(url: str, output_dir: Path, quality: str, user_id: O
             return result
     except Exception as exc:
         logger.warning("yt-dlp failed for Facebook %s (%s); trying Cobalt.", url, str(exc)[:200])
+    # Second chance: canonical post URL from the public link preview (share/story links)
+    for src in dict.fromkeys([original, url]):
+        canon = facebook_canonical_from_preview(src)
+        if canon and canon not in candidates:
+            candidates.append(canon)
+            dl._clear_dir_files(output_dir)
+            try:
+                result = _facebook_ydl_video(canon, output_dir, quality, user_id)
+                if result.items:
+                    logger.info("Facebook download succeeded via yt-dlp on canonical URL %s (from %s).", canon, src)
+                    return result
+            except Exception as exc:
+                logger.info("yt-dlp failed for canonical Facebook URL %s (%s).", canon, str(exc)[:200])
     dl._clear_dir_files(output_dir)
+    url = candidates[-1]
     try:
         path, title = dl._cobalt_video_with_stepdown(url, output_dir, quality)
         logger.info("Facebook download succeeded via Cobalt for %s.", url)

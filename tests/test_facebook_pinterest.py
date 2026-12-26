@@ -15,6 +15,7 @@ os.environ["TELEGRAM_API_HASH"] = "dummyhash"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import unittest  # noqa: E402
+import urllib.request  # noqa: E402
 
 from app import downloader, fb_pinterest as fp, handlers  # noqa: E402
 from app.config import AUTO_DELETE_SECONDS  # noqa: E402
@@ -86,15 +87,18 @@ class UrlDetectionTests(unittest.TestCase):
                          "https://www.pinterest.com/pin/123/")
 
     def test_facebook_short_link_resolution(self):
-        with patch.object(fp, "_follow_redirects", return_value="https://www.facebook.com/reel/1195289147628387"):
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def geturl(self):
+                return "https://www.facebook.com/reel/1195289147628387"
+        with patch.object(urllib.request.OpenerDirector, "open", return_value=_Resp()):
             self.assertEqual(fp.resolve_facebook_url("https://fb.watch/abcDEF/"),
                              "https://www.facebook.com/reel/1195289147628387")
-            self.assertEqual(fp.resolve_facebook_url("https://www.facebook.com/share/r/1AbC/"),
-                             "https://www.facebook.com/reel/1195289147628387")
-        with patch.object(fp, "_follow_redirects",
-                          return_value="https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Fwatch%2F%3Fv%3D647537299265662"):
-            self.assertEqual(fp.resolve_facebook_url("https://www.facebook.com/share/v/1AbC/"),
-                             "https://www.facebook.com/watch/?v=647537299265662")
         with patch.object(fp, "_follow_redirects") as fr:
             self.assertEqual(fp.resolve_facebook_url("https://www.facebook.com/reel/1195289147628387"),
                              "https://www.facebook.com/reel/1195289147628387")
@@ -658,6 +662,82 @@ class PinterestDirectFlowTests(unittest.TestCase):
             SimpleNamespace(callback_query=q, effective_user=user, effective_message=status,
                             effective_chat=SimpleNamespace(id=uid)), self.ctx))
         self.assertEqual(status.edits[-1], t("fa", "send_link_prompt", platform=t("fa", "plat_facebook")))
+
+
+# ---------------- Facebook share links that hit the login wall ----------------
+USER_FB_SHARE = "https://www.facebook.com/share/r/1D1eZgzFLF/?mibextid=wwXIfr"
+CANON_POST = ("https://www.facebook.com/VisegradGroup24/posts/-finnish-president-alexander-stubb-says-that-"
+              "the-object-shot-down-by-the-finnish/1646683774143779/")
+PREVIEW_HTML = (
+    '<html><head><meta property="og:type" content="video.other" />'
+    '<meta property="og:url" content="https://www.facebook.com/VisegradGroup24/posts/-finnish-president-alexander-stubb-says-that-'
+    'the-object-shot-down-by-the-finnish/1646683774143779/" /></head></html>'
+).encode()
+
+
+class FacebookShareLoginWallTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def test_share_link_resolves_via_preview_og_url(self):
+        seen = []
+
+        def fake_fetch(url, headers=None, timeout=25):
+            seen.append((url, (headers or {}).get("User-Agent")))
+            return url, PREVIEW_HTML
+        with patch.object(fp, "_fetch", side_effect=fake_fetch):
+            self.assertEqual(fp.resolve_facebook_url(USER_FB_SHARE), CANON_POST)
+        self.assertEqual(seen[0][1], "Twitterbot/1.0")
+
+    def test_preview_ignores_login_or_share_canonical(self):
+        for bad in ("https://www.facebook.com/login/?next=x", "https://www.facebook.com/share/r/zzz/", "https://example.com/x"):
+            page = f'<meta property="og:url" content="{bad}" />'.encode()
+            with patch.object(fp, "_fetch", return_value=(bad, page)):
+                self.assertIsNone(fp.facebook_canonical_from_preview(USER_FB_SHARE), bad)
+
+    def test_login_wall_unwrap(self):
+        login = ("https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Fstory.php%3Fstory_fbid%3D"
+                 "1646683774143779%26id%3D100064065156890")
+        self.assertEqual(fp._facebook_unwrap_login(login),
+                         "https://www.facebook.com/story.php?story_fbid=1646683774143779&id=100064065156890")
+
+    def test_share_link_falls_back_when_preview_unavailable(self):
+        import urllib.error
+        err = urllib.error.HTTPError(USER_FB_SHARE, 400, "Bad Request", {}, None)
+        with patch.object(fp, "facebook_canonical_from_preview", return_value=None), \
+                patch.object(urllib.request.OpenerDirector, "open", side_effect=err):
+            self.assertEqual(fp.resolve_facebook_url(USER_FB_SHARE), USER_FB_SHARE)
+
+    def test_download_uses_canonical_url(self):
+        result = downloader.DownloadResult([downloader.MediaItem(self.dir / "v.mp4", "video")], "t")
+        calls = []
+
+        def fake_ydl(url, output_dir, quality, user_id):
+            calls.append(url)
+            return result
+        with patch.object(fp, "resolve_facebook_url", return_value=CANON_POST), \
+                patch.object(fp, "_facebook_ydl_video", side_effect=fake_ydl):
+            fp.download_facebook_video(USER_FB_SHARE, self.dir, "best")
+        self.assertEqual(calls, [CANON_POST])
+
+    def test_second_chance_canonical_when_first_attempt_fails(self):
+        result = downloader.DownloadResult([downloader.MediaItem(self.dir / "v.mp4", "video")], "t")
+        calls = []
+
+        def fake_ydl(url, output_dir, quality, user_id):
+            calls.append(url)
+            if url != CANON_POST:
+                raise RuntimeError("Unsupported URL: login")
+            return result
+        story = "https://www.facebook.com/story.php?story_fbid=1646683774143779&id=100064065156890"
+        with patch.object(fp, "resolve_facebook_url", return_value=story), \
+                patch.object(fp, "facebook_canonical_from_preview", side_effect=lambda u: CANON_POST if u == USER_FB_SHARE else None), \
+                patch.object(fp, "_facebook_ydl_video", side_effect=fake_ydl), \
+                patch.object(downloader, "_cobalt_video_with_stepdown") as cb:
+            res = fp.download_facebook_video(USER_FB_SHARE, self.dir, "720")
+        self.assertIs(res, result)
+        self.assertEqual(calls, [story, CANON_POST])
+        cb.assert_not_called()
 
 
 if __name__ == "__main__":
