@@ -698,8 +698,17 @@ def tiktok_fallback(url: str, output_dir: Path, quality: str = "best") -> Option
             logger.info("TikTok fallback via tikwm succeeded for %s (%d photos).", vid, len(items))
             return DownloadResult(items, title)
         return None
-    # ۳۶۰p: نسخه‌ی کوچک‌تر «play» اگر موجود باشد؛ کیفیت اصلی: «hdplay» اول
-    order = ("play", "hdplay", "wmplay") if normalize_video_quality(quality) == "360" else ("hdplay", "play", "wmplay")
+    # ۳۶۰p: «play» فقط وقتی حجمش (size) معلوم و از حجم hdplay (hd_size) کمتر باشد اول امتحان می‌شود؛
+    # کاربر ۳۶۰p را با حجم فایل می‌سنجد. در غیر این صورت همان ترتیب کیفیت اصلی (hdplay اول).
+    order = ("hdplay", "play", "wmplay")
+    if normalize_video_quality(quality) == "360" and data.get("play"):
+        try:
+            play_size = int(data.get("size") or 0)
+            hd_size = int(data.get("hd_size") or 0)
+        except (TypeError, ValueError):
+            play_size = hd_size = 0
+        if play_size > 0 and (not data.get("hdplay") or (hd_size > 0 and play_size < hd_size)):
+            order = ("play", "hdplay", "wmplay")
     for key in order:
         vurl = _abs_tikwm(data.get(key))
         if not vurl:

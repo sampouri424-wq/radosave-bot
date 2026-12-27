@@ -70,6 +70,28 @@ check("landscape none<=360 -> smallest", (sel.get("width"), sel.get("height")) =
 sel = _pick([_v("480", 480, 854), _v("720", 720, 1280), _A])
 check("portrait none<=360 -> smallest", (sel.get("width"), sel.get("height")) == (480, 854))
 
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+def _tiktok_key(quality, size, hd_size, hdplay="hd"):
+    data = {"id": "1", "play": "p", "hdplay": hdplay, "size": size, "hd_size": hd_size}
+    tried = []
+    def fake_dl(u, dest, **kw):
+        tried.append(u)
+        Path(dest).write_bytes(b"x")
+        return Path(dest)
+    with mock.patch.object(downloader, "_tikwm_lookup", return_value=data), \
+         mock.patch.object(downloader, "_download_media_to", side_effect=fake_dl), \
+         mock.patch.object(downloader, "_abs_tikwm", side_effect=lambda u: u):
+        downloader.tiktok_fallback("https://www.tiktok.com/@a/video/1", Path(tempfile.mkdtemp()), quality)
+    return tried[0] if tried else None
+
+check("tiktok 360: play smaller -> play", _tiktok_key("360", 100, 200) == "p")
+check("tiktok 360: play larger -> hdplay", _tiktok_key("360", 21471142, 15191484) == "hd")
+check("tiktok 360: unknown size -> hdplay", _tiktok_key("360", None, None) == "hd")
+check("tiktok 360: unknown hd_size -> hdplay", _tiktok_key("360", 100, 0) == "hd")
+check("tiktok best: hdplay first", _tiktok_key("best", 100, 200) == "hd")
+
 failed = [n for n, ok in checks if not ok]
 for n, ok in checks: print(("PASS " if ok else "FAIL ") + n)
 print(f"{len(checks)-len(failed)}/{len(checks)} passed")
