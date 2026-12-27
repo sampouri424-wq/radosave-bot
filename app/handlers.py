@@ -55,6 +55,7 @@ from app.downloader import (
     probe_media,
     is_pinterest_url,
 )
+from app.ig_story import StoryUnavailableError
 from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, archive_caption, busy_message, t, user_delivery_caption
 from app import mtproto_uploader
@@ -1174,6 +1175,27 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         url = prepared
 
+    from app.ig_story import is_instagram_story_url
+    if is_instagram_story_url(url):
+        # استوری اینستاگرام: مثل پینترست بدون منوی نوع فایل/کیفیت؛ مستقیم دانلود
+        # (استوری عکس -> عکس، استوری ویدیو -> ویدیو، لینک بدون شناسه -> استوری‌های فعال به‌صورت آلبوم).
+        status = await tg_retry(lambda: message.reply_text(
+            t(lang, "story_starting"),
+            reply_to_message_id=message.message_id,
+        ))
+        if status is None:
+            status = message
+        await _gate_or_download(
+            _MessageQuery(status, update.effective_user),
+            context,
+            user_id or 0,
+            lang,
+            url,
+            "video",
+            "best",
+        )
+        return
+
     if is_pinterest_url(url):
         # پینترست: بدون منوی نوع فایل (ویدیو / ویس / MP3) و بدون منوی کیفیت؛ مستقیم دانلود
         # (عکس/آلبوم -> عکس اصلی، GIF -> ویدیوی MP4، ویدیو -> بهترین کیفیت MP4).
@@ -1919,6 +1941,13 @@ async def _process_download(
     except PostUnavailableError:
         logger.info("Post not viewable anonymously: %s", url)
         await safe_edit_message_text(query, t(lang, "err_unavailable"))
+    except StoryUnavailableError as exc:
+        logger.info("Instagram story unavailable (%s): %s", exc.reason, url)
+        key = {
+            "private": "err_story_private",
+            "highlight": "err_story_highlight",
+        }.get(exc.reason, "err_story_unavailable")
+        await safe_edit_message_text(query, t(lang, key))
     except yt_dlp.utils.DownloadError as exc:
         logger.warning("yt-dlp DownloadError for %s: %s", url, exc)
         err_text = str(exc).lower()

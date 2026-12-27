@@ -2202,6 +2202,10 @@ def _youtube_direct_last_resort_audio(url: str, output_dir: Path, ydl_opts: dict
 def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
     url = normalize_twitter_url(url)
+    from app.ig_story import is_instagram_story_url, download_instagram_story
+    if is_instagram_story_url(url):
+        # استوری عمومی اینستاگرام: بدون کوکی و بدون yt-dlp (که برای استوری ورود می‌خواهد)
+        return download_instagram_story(url, output_dir)
     if is_facebook_url(url):
         from app.fb_pinterest import download_facebook_video
         return download_facebook_video(url, output_dir, quality, user_id)
@@ -2356,6 +2360,13 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
         from app.spotify import download_spotify_track
         return download_spotify_track(url, output_dir, as_voice, user_id)
     url = normalize_twitter_url(url)
+    from app.ig_story import is_instagram_story_url, download_instagram_story
+    if is_instagram_story_url(url):
+        result = download_instagram_story(url, output_dir)
+        video_items = [i for i in result.items if i.kind == "video"]
+        if not video_items:
+            raise PhotoOnlyError(url)
+        return _convert_audio(video_items[0].path, output_dir, as_voice), result.title
     if is_facebook_url(url):
         from app.fb_pinterest import download_facebook_audio
         return download_facebook_audio(url, output_dir, as_voice, user_id)
