@@ -22,11 +22,13 @@ from app.config import (COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, cookies
 logger = logging.getLogger("tg-downloader-bot.downloader")
 
 
-class DrmProtectedError(BaseException):
+class DrmProtectedError(yt_dlp.utils.DownloadError):
     """محتوای قفل‌شده با DRM (پیام yt-dlp: This video is DRM protected).
 
-    از BaseException ارث می‌برد تا مسیرهای جایگزین عمومی (`except Exception`) آن را
-    نبلعند و منبع دیگری جای ترک قفل‌شده را نگیرد. دلیل DRM تا هندلر حفظ می‌شود.
+    زیرمجموعه‌ی DownloadError است تا مسیرهای جایگزین موجود (`except Exception` /
+    `except DownloadError`، مثل جایگزین ساندکلود اسپاتیفای) مثل قبل ادامه پیدا کنند.
+    اگر در پایان خطا DRM باشد، download_video/download_audio آن را به همین نوع
+    تبدیل می‌کنند تا هندلر پیام روشن نشان دهد و تیکت نفرستد.
     """
 
 
