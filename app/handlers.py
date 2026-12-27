@@ -606,7 +606,58 @@ async def restore_pending_auto_deletes(bot) -> int:
     if remote_available:
         # وضعیت ادغام/تمیزشده را برگردان (debounce را هم لغو نمی‌کند؛ نوشتن مستقیم امن است).
         await _write_archive_auto_delete_state(bot)
+        _start_auto_delete_late_reconcile(bot)
     return restored
+
+
+# رندر هنگام دیپلوی کانتینر جدید را قبل از خاموش کردن کانتینر قبلی بالا می‌آورد؛
+# پس بازیابی اولیه ممکن است قبل از flush خاموش‌شدن کانتینر قبلی انجام شود.
+# چند بار دیگر پیام وضعیت را می‌خوانیم و فقط ورودی‌های جدید را زمان‌بندی می‌کنیم.
+_AUTO_DELETE_LATE_RECONCILE_DELAYS = (8.0, 15.0, 30.0)
+_auto_delete_late_reconcile_task = None
+
+
+def _start_auto_delete_late_reconcile(bot) -> None:
+    global _auto_delete_late_reconcile_task
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _auto_delete_late_reconcile_task is not None and not _auto_delete_late_reconcile_task.done():
+        return
+    _auto_delete_late_reconcile_task = asyncio.create_task(_late_reconcile_auto_delete_state(bot))
+
+
+async def _late_reconcile_auto_delete_state(bot) -> int:
+    """ورودی‌هایی را که کانتینر قبلی هنگام خاموش شدن (بعد از بازیابی ما) نوشته، زمان‌بندی می‌کند."""
+    added_total = 0
+    try:
+        for delay in _AUTO_DELETE_LATE_RECONCILE_DELAYS:
+            await asyncio.sleep(delay)
+            available, entries = await _read_archive_auto_delete_state(bot)
+            if not available:
+                continue
+            now = time.time()
+            added = 0
+            overdue = []
+            for chat_id, message_id, due in entries:
+                if (chat_id, message_id) in _AUTO_DELETE_PENDING:
+                    continue
+                task = _schedule_auto_delete(bot, chat_id, message_id, max(0.0, due - now), _due=due)
+                if task is not None:
+                    added += 1
+                    if due <= now:
+                        overdue.append(task)
+            if overdue:
+                await asyncio.gather(*overdue, return_exceptions=True)
+            if added:
+                added_total += added
+                logger.info("Auto-delete late reconcile: %d pending restored from archive state (old container flushed after startup).", added)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Auto-delete late reconcile failed (%s)", type(exc).__name__)
+    return added_total
 
 
 def _delivery_msg_id(sent) -> Optional[int]:

@@ -281,6 +281,20 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kept[0], entries[0], "earliest entries kept")
         self.assertEqual(handlers._build_auto_delete_state_text([]), HEADER + "\n[]")
 
+    async def test_late_reconcile_picks_up_old_container_shutdown_flush(self):
+        # Render starts the new container before stopping the old one: the old container's
+        # shutdown flush lands after the new container's startup restore.
+        handlers._AUTO_DELETE_LATE_RECONCILE_DELAYS = (0.1, 0.1, 0.1)
+        restored = await handlers.restore_pending_auto_deletes(self.bot)
+        self.assertEqual(restored, 0)
+        now = time.time()
+        msg = await self.bot.send_message(ARCHIVE, HEADER + "\n" + json.dumps([[4321, 77, int(now + 300)], [4321, 78, int(now - 10)]]))
+        await self.bot.pin_chat_message(ARCHIVE, msg.message_id)
+        await asyncio.sleep(0.6)
+        self.assertIn((4321, 77), handlers._AUTO_DELETE_PENDING)
+        self.assertIn((4321, 78), self.bot.deleted)
+        self.assertEqual(sorted(e[:2] for e in self.bot.state_entries()), [[4321, 77]])
+
     async def test_bot_lifecycle_hooks_wired(self):
         src = Path(__file__).resolve().parent.parent.joinpath("bot.py").read_text()
         self.assertEqual(src.count("await restore_pending_auto_deletes(application.bot)"), 2)
