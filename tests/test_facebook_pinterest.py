@@ -364,8 +364,15 @@ class FacebookDownloadTests(unittest.TestCase):
         cb.assert_called_once()
 
     def test_quality_format_strings(self):
-        for q in ("480", "720", "1080"):
-            self.assertIn(f"height<={q}", downloader._build_video_format(q))
+        # منوی جدید: فقط ۳۶۰p و کیفیت اصلی؛ 480 قدیمی به ۳۶۰ و 720/1080 به کیفیت اصلی نگاشت می‌شوند
+        for q in ("360", "480"):
+            fmt = downloader._build_video_format(q)
+            self.assertIn("height<=360", fmt)
+            self.assertIn("width<=360", fmt)
+            self.assertIn("worstvideo", fmt)
+        for q in ("best", "720", "1080"):
+            self.assertNotIn("<=360", downloader._build_video_format(q))
+            self.assertIn("bestvideo", downloader._build_video_format(q))
 
 
 # ---------------- integration: queue, archive mirroring, auto-delete ----------------

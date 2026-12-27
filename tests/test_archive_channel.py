@@ -152,7 +152,7 @@ def reset_archive(value=None):
     handlers._runtime_archive_channel_id = value
 
 
-def run(chat_id, url, quality="720"):
+def run(chat_id, url, quality="best"):
     q = FakeQuery(chat_id)
     asyncio.run(handlers._process_download(q, ctx, url, "video", quality, "fa"))
     return q
@@ -165,7 +165,7 @@ USER_CAP = user_delivery_caption("fa")
 # ===================== >49 MB with archive configured =====================
 reset_archive(ARCHIVE)
 URL = "https://youtu.be/arch0000001"
-key = handlers._cache_key(URL, "video", "720")
+key = handlers._cache_key(URL, "video", "best")
 handlers.file_id_cache_drop(key)
 run(1001, URL)
 check(">49MB: uploaded once via MTProto to archive channel", len(mt_sends) == 1 and mt_sends[0]["chat_id"] == ARCHIVE)
@@ -198,7 +198,7 @@ check("archive cache entry does not expire after TTL", handlers.file_id_cache_ge
 # ===================== fallback: archive upload fails =====================
 state["archive_fail"] = True
 URL2 = "https://youtu.be/arch0000002"
-key2 = handlers._cache_key(URL2, "video", "720")
+key2 = handlers._cache_key(URL2, "video", "best")
 mt_sends.clear(); bot.copies.clear()
 run(3003, URL2)
 check("archive upload failure: tried archive first", mt_sends and mt_sends[0]["chat_id"] == ARCHIVE)
@@ -212,7 +212,7 @@ state["archive_fail"] = False
 # ===================== fallback: copy from archive fails =====================
 bot.fail_copy_from.add(ARCHIVE)
 URL3 = "https://youtu.be/arch0000003"
-key3 = handlers._cache_key(URL3, "video", "720")
+key3 = handlers._cache_key(URL3, "video", "best")
 mt_sends.clear()
 run(4004, URL3)
 check("archive copy failure: user still gets file via direct MTProto upload",
@@ -224,7 +224,7 @@ bot.fail_copy_from.clear()
 # ===================== no archive configured: unchanged behaviour =====================
 reset_archive(None)
 URL4 = "https://youtu.be/arch0000004"
-key4 = handlers._cache_key(URL4, "video", "720")
+key4 = handlers._cache_key(URL4, "video", "best")
 mt_sends.clear(); bot.copies.clear()
 run(5005, URL4)
 check("no archive: large file uploaded directly to user as before",
@@ -235,7 +235,7 @@ check("no archive: cache stores user-chat copy ref", (handlers.file_id_cache_get
 reset_archive(ARCHIVE)
 state["size"] = 10 * MB
 URL5 = "https://youtu.be/arch0000005"
-key5 = handlers._cache_key(URL5, "video", "720")
+key5 = handlers._cache_key(URL5, "video", "best")
 mt_sends.clear(); bot.copies.clear(); bot.videos.clear()
 run(6006, URL5)
 check("<=49MB: sent with Bot API to user, no MTProto",
@@ -312,7 +312,7 @@ handlers.download_video = _saved_dl
 bot.fail_copy_to.add(ARCHIVE)
 state["size"] = 10 * MB
 URL6 = "https://youtu.be/arch0000006"
-key6 = handlers._cache_key(URL6, "video", "720")
+key6 = handlers._cache_key(URL6, "video", "best")
 bot.videos.clear(); bot.copies.clear()
 q = run(8400, URL6)
 check("mirror failure: user still received the small file", len(bot.videos) == 1 and bot.videos[0][0] == 8400)

@@ -297,7 +297,7 @@ class PrefetchTests(unittest.TestCase):
             await asyncio.wait_for(e2.done_event.wait(), timeout=5.0)
             pf_dir = dirs[0]
             await handlers._process_download(FakeQuery(103), ctx, url2, "video", "480", "fa")
-            self.assertEqual(calls, [(url2, "best"), (url2, "480")], "1080p original must not be reused for 480p")
+            self.assertEqual(calls, [(url2, "best"), (url2, "360")], "1080p original must not be reused for 480p")
             self.assertFalse(pf_dir.exists(), "discarded prefetch dir must be deleted")
 
         asyncio.run(run())

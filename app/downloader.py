@@ -133,15 +133,36 @@ def probe_media(file_path: Path) -> dict:
     return info
 
 
+def normalize_video_quality(quality: str) -> str:
+    """منوی کیفیت فقط «کیفیت اصلی» و «۳۶۰p» دارد. دکمه‌های قدیمی پیام‌های قبلی:
+    480 -> 360 (هر دو کیفیت پایین بودند)، 720/1080 -> کیفیت اصلی."""
+    q = (quality or "").strip().lower()
+    if q.endswith("p") and q[:-1].isdigit():
+        q = q[:-1]
+    if q in {"360", "480"}:
+        return "360"
+    if q in {"720", "1080"}:
+        return "best"
+    return quality
+
+
 def _build_video_format(quality: str) -> str:
-    if quality in {"480", "720", "1080"}:
-        h = quality
+    if normalize_video_quality(quality) == "360":
+        # ۳۶۰p بر اساس ضلع کوتاه (min(width, height)) تا ویدیوهای عمودی هم درست انتخاب شوند:
+        # بهترین فرمتی که ضلع کوتاهش <= ۳۶۰ است (عرض <= ۳۶۰ یا ارتفاع <= ۳۶۰)؛
+        # اگر چنین فرمتی نبود، کوچک‌ترین فرمت ویدیویی موجود (نه بهترین).
         return (
-            f"bestvideo[ext=mp4][height<={h}]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<={h}]+bestaudio/"
-            f"best[ext=mp4][height<={h}]/"
-            f"best[height<={h}]/"
-            f"best[ext=mp4]/best"
+            # ارتفاع <= ۳۶۰ اول: برای ویدیوی افقی ضلع کوتاه همان ارتفاع است؛ اگر اول عرض <= ۳۶۰
+            # بیاید، نسخه‌های خیلی کوچک مثل 256x144 انتخاب می‌شوند.
+            "bestvideo[height<=360]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=360]+bestaudio/"
+            "bestvideo[width<=360]+bestaudio[ext=m4a]/"
+            "bestvideo[width<=360]+bestaudio/"
+            "best[height<=360][vcodec!=none]/"
+            "best[width<=360][vcodec!=none]/"
+            "worstvideo+bestaudio/"
+            "worstvideo/"
+            "worst[vcodec!=none]/worst"
         )
     # کیفیت اصلی (بهترین کیفیت موجود)
     return (
@@ -1141,13 +1162,17 @@ def _abr(stream) -> int:
 
 
 def _pytubefix_video(url: str, output_dir: Path, quality: str) -> DownloadResult:
-    max_h = int(quality) if quality in {"480", "720", "1080"} else 10_000
+    max_h = 360 if normalize_video_quality(quality) == "360" else 10_000
     errors = []
     for yt, streams, client in _pytubefix_objects(url):
         vid = yt.video_id
         title = (getattr(yt, "title", "") or "").strip()
         # اول ترکیب ویدیو+صدا (کیفیت انتخابی)، اگر نشد فایل progressive
-        videos = [s for s in streams.filter(only_video=True) if _height_of(s) <= max_h]
+        all_videos = [s for s in streams.filter(only_video=True) if _height_of(s) > 0]
+        videos = [s for s in all_videos if _height_of(s) <= max_h]
+        if not videos and max_h == 360 and all_videos:
+            # هیچ ۳۶۰p یا پایین‌تری نیست: کوچک‌ترین کیفیت موجود (بدون تبدیل مجدد)
+            videos = [min(all_videos, key=_height_of)]
         videos.sort(key=lambda s: (_height_of(s), 1 if "avc" in (s.video_codec or "") else 0), reverse=True)
         audios = sorted(streams.filter(only_audio=True), key=lambda s: (1 if s.subtype in {"mp4", "m4a"} else 0, _abr(s)), reverse=True)
         if videos and audios:
@@ -1168,7 +1193,12 @@ def _pytubefix_video(url: str, output_dir: Path, quality: str) -> DownloadResult
             except Exception as exc:
                 errors.append(f"{client} merge: {str(exc)[:100]}")
                 _clear_dir_files(output_dir)
-        progressive = [s for s in streams.filter(progressive=True, file_extension="mp4") if _height_of(s) <= max_h]             or list(streams.filter(progressive=True, file_extension="mp4"))
+        prog_all = list(streams.filter(progressive=True, file_extension="mp4"))
+        progressive = [s for s in prog_all if _height_of(s) <= max_h]
+        if not progressive and max_h == 360:
+            known = [s for s in prog_all if _height_of(s) > 0]
+            progressive = [min(known, key=_height_of)] if known else []
+        progressive = progressive or prog_all
         if progressive:
             best = max(progressive, key=_height_of)
             try:
@@ -2824,7 +2854,14 @@ def compress_video_to_limit(input_path: Path, output_dir: Path, max_height: Opti
 
     cap_h = max_height if max_height else (720 if video_kbps < 1200 else None)
     if cap_h:
-        vf_filter = f"scale=-2:'min({cap_h},ih)',pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        if max_height:
+            # سقف بر اساس ضلع کوتاه تا ویدیوهای عمودی (مثلاً 360x640) کوچک نشوند
+            vf_filter = (
+                f"scale=w='if(gt(iw,ih),-2,min({cap_h},iw))':h='if(gt(iw,ih),min({cap_h},ih),-2)',"
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            )
+        else:
+            vf_filter = f"scale=-2:'min({cap_h},ih)',pad=ceil(iw/2)*2:ceil(ih/2)*2"
     else:
         vf_filter = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
 
@@ -2917,6 +2954,7 @@ def _capture_finish(output_dir: Path, url: str, title: str = "") -> None:
 
 
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
+    quality = normalize_video_quality(quality)
     _cobalt_tls.rate_limited = False
     _capture_begin()
     try:

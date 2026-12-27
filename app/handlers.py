@@ -52,6 +52,7 @@ from app.downloader import (
     compress_video_to_limit,
     download_audio,
     download_video,
+    normalize_video_quality,
     normalize_twitter_url,
     is_soundcloud_url,
     is_spotify_url,
@@ -1672,6 +1673,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if action == "dl" and len(parts) == 4:
         _, media_type, quality, token = parts
+        if media_type == "video":
+            quality = normalize_video_quality(quality)
         item = link_store.pop(token)
         if not item:
             await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
@@ -1923,18 +1926,26 @@ def _schedule_prefetch(user_id: Optional[int], url: str, context: ContextTypes.D
         logger.debug("Prefetch schedule skipped (%s): %s", type(exc).__name__, str(exc)[:120])
 
 
+def _short_side(meta: dict):
+    """ضلع کوتاه ویدیو (min(width, height)) یا None اگر ابعاد معلوم نباشد."""
+    w, h = meta.get("width"), meta.get("height")
+    dims = [int(v) for v in (w, h) if isinstance(v, (int, float)) and v]
+    return min(dims) if dims else None
+
+
 async def _materialize_prefetch_output(entry, tmp_dir: Path, media_type: str, quality: str) -> Optional[dict]:
     """Turn a completed prefetch into the exact payload _process_download_inner expects, or None to fall back."""
     try:
         if media_type == "video":
             if entry.audio_only or entry.result is None or not entry.result.items:
                 return None
-            if quality in {"480", "720", "1080"}:
+            if normalize_video_quality(quality) == "360":
                 items = entry.result.items
                 if len(items) == 1 and items[0].kind == "video":
                     meta = await asyncio.to_thread(probe_media, items[0].path)
-                    height = meta.get("height")
-                    if height is None or height > int(quality):
+                    short = _short_side(meta)
+                    # پیش‌دانلود همیشه کیفیت اصلی است؛ فقط اگر خودش ۳۶۰ یا کوچک‌تر باشد استفاده می‌شود
+                    if short is None or short > 360:
                         return None
             return {"result": entry.result}
 
@@ -2108,15 +2119,15 @@ async def _try_use_prefetch(
             shutil.rmtree(adopted_dir, ignore_errors=True)
             await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
             return None
-        if quality in {"480", "720", "1080"}:
+        if normalize_video_quality(quality) == "360":
             items = entry.result.items
             if len(items) == 1 and items[0].kind == "video":
                 meta = await asyncio.to_thread(probe_media, items[0].path)
-                height = meta.get("height")
-                if height is None or height > int(quality):
+                short = _short_side(meta)
+                if short is None or short > 360:
                     logger.info(
-                        "Prefetch resolution (%s) exceeds requested %sp for %s; downloading requested quality",
-                        height, quality, url,
+                        "Prefetch resolution (short side %s) exceeds requested 360p for %s; downloading requested quality",
+                        short, url,
                     )
                     shutil.rmtree(adopted_dir, ignore_errors=True)
                     await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
@@ -2174,6 +2185,9 @@ async def _process_download(
     quality: str,
     lang: str,
 ) -> None:
+    if media_type == "video":
+        # دکمه‌های قدیمی 480/720/1080 از پیام‌های قبلی به ۳۶۰p یا کیفیت اصلی نگاشت می‌شوند
+        quality = normalize_video_quality(quality)
     # محدودیت هر کاربر: فقط یک دانلود در صف یا در حال انجام. اسلات همین‌جا گرفته می‌شود
     # (بدون await بین بررسی و ثبت) و در finally همیشه آزاد می‌شود.
     inflight_token = None
@@ -2414,7 +2428,7 @@ async def _process_download_inner(
                 jobstate.stage(locals().get("job"), "processing")
                 if media_type == "video" and ext in VIDEO_EXTS:
                     await safe_edit_message_text(query, t(lang, "compressing_video"))
-                    max_h = int(quality) if quality.isdigit() else None
+                    max_h = 360 if normalize_video_quality(quality) == "360" else None
                     file_path = await asyncio.to_thread(
                         compress_video_to_limit, file_path, tmp_dir, max_h
                     )
@@ -2623,7 +2637,7 @@ async def _process_download_inner(
 
 
 # ---------- /precache : پیش‌گرم‌کردن کش برای لینک‌های پرتکرار (فقط ادمین) ----------
-_PRECACHE_OPTIONS = {"480", "720", "1080", "best", "audio"}
+_PRECACHE_OPTIONS = {"360", "480", "720", "1080", "best", "audio"}
 
 
 def _is_admin(update: Update) -> bool:
@@ -2738,7 +2752,7 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if option == "audio":
         media_type, quality = "audio", "audio"
     else:
-        media_type, quality = "video", option
+        media_type, quality = "video", normalize_video_quality(option)
     if is_spotify_url(url):
         try:
             url = await asyncio.to_thread(prepare_spotify_url, url)

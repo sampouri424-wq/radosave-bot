@@ -35,6 +35,7 @@ UI_CUSTOM_EMOJI = {
     "video": "5872941999992086482",
     "voice": "5873012879837372509",
     "mp3": "5873196940660842781",
+    "q360": "5875251824813942708",
     "q480": "5870777551223267668",
     "q720": "5873114962620065045",
     "q1080": "5873148184192097704",
@@ -162,11 +163,7 @@ def video_quality_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                _ui_button(lang, "btn_q_480", "q480", callback_data=f"dl:video:480:{token}"),
-                _ui_button(lang, "btn_q_720", "q720", callback_data=f"dl:video:720:{token}"),
-            ],
-            [
-                _ui_button(lang, "btn_q_1080", "q1080", callback_data=f"dl:video:1080:{token}"),
+                _ui_button(lang, "btn_q_360", "q360", callback_data=f"dl:video:360:{token}"),
                 _ui_button(lang, "btn_q_best", "qorig", callback_data=f"dl:video:best:{token}"),
             ],
             [

@@ -256,8 +256,8 @@ m = run_precache(ADMIN_CHAT_ID, [])
 check("/precache: admin without URL gets usage hint", m.replies and "/precache" in m.replies[0])
 
 m = run_precache(ADMIN_CHAT_ID, ["https://youtu.be/bbbbbbbbbbb"])
-k3 = handlers._cache_key("https://youtu.be/bbbbbbbbbbb", "video", "720")
-check("/precache: default quality is 720", downloads[-1] == ("https://youtu.be/bbbbbbbbbbb", "720"))
+k3 = handlers._cache_key("https://youtu.be/bbbbbbbbbbb", "video", "best")
+check("/precache: default quality is original (old 720 maps to best)", downloads[-1] == ("https://youtu.be/bbbbbbbbbbb", "best"))
 check("/precache: admin precache stored in cache", handlers.file_id_cache_get(k3) and handlers.file_id_cache_get(k3)[0][0] == "copy")
 check("/precache: admin got Persian confirmation", m.replies and "پیش‌ذخیره" in m.replies[0])
 
@@ -271,7 +271,7 @@ m = run_precache(ADMIN_CHAT_ID, ["https://youtu.be/bbbbbbbbbbb", "720p"])
 check("/precache: already cached link reported without re-download", len(downloads) == n_dl and "از قبل" in m.replies[0])
 
 m = run_precache(ADMIN_CHAT_ID, ["https://youtu.be/ccccccccccc", "1080"])
-check("/precache: explicit 1080 quality", downloads[-1][1] == "1080" and handlers.file_id_cache_get(handlers._cache_key("https://youtu.be/ccccccccccc", "video", "1080")))
+check("/precache: explicit 1080 quality", downloads[-1][1] == "best" and handlers.file_id_cache_get(handlers._cache_key("https://youtu.be/ccccccccccc", "video", "best")))
 
 # ===================== Cobalt 429 =====================
 calls = []

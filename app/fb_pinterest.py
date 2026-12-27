@@ -349,9 +349,9 @@ def _video_list_formats(video_list: dict) -> list:
         if not u or not isinstance(u, str):
             continue
         if u.split("?")[0].lower().endswith(".m3u8") or "hls" in str(key).lower():
-            out.append({"url": u, "height": int(fmt.get("height") or 0), "hls": True})
+            out.append({"url": u, "height": int(fmt.get("height") or 0), "width": int(fmt.get("width") or 0), "hls": True})
         elif u.split("?")[0].lower().endswith(".mp4"):
-            out.append({"url": u, "height": int(fmt.get("height") or 0), "hls": False})
+            out.append({"url": u, "height": int(fmt.get("height") or 0), "width": int(fmt.get("width") or 0), "hls": False})
     return out
 
 
@@ -370,15 +370,18 @@ def _pick_video(formats: list, quality: str) -> Optional[dict]:
     pool = mp4 or [f for f in formats if f["hls"]]
     if not pool:
         return None
-    if quality in {"480", "720", "1080"}:
-        limit = int(quality)
-        # vertical videos: "720p" means the shorter side; compare against the smaller dimension when known
-        fits = [f for f in pool if f["height"] and f["height"] <= limit]
+    if quality in {"360", "480", "720", "1080"}:
+        limit = 360 if quality in {"360", "480"} else int(quality)
+        # vertical videos: quality means the shorter side; compare against the smaller dimension when known
+        def short(f):
+            w, h = f.get("width") or 0, f.get("height") or 0
+            return min(w, h) if w and h else (h or w)
+        fits = [f for f in pool if short(f) and short(f) <= limit]
         if fits:
-            return max(fits, key=lambda f: f["height"])
-        known = [f for f in pool if f["height"]]
+            return max(fits, key=short)
+        known = [f for f in pool if short(f)]
         if known:
-            return min(known, key=lambda f: f["height"])
+            return min(known, key=short)
     return max(pool, key=lambda f: f["height"])
 
 
