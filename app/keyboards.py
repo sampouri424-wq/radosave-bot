@@ -5,7 +5,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from app.i18n import t
 
 PLATFORM_ORDER = ["instagram", "tiktok", "youtube", "threads", "x", "soundcloud", "spotify", "facebook",
-                  "pinterest", "reddit"]
+                  "pinterest"]
 
 # ایموجی‌های پریمیوم (custom emoji) لوگوی هر پلتفرم از پک عمومی «Application Emoji»
 # (t.me/addemoji/ApplicationEmoji، sticker_type=custom_emoji). هر کدام با getCustomEmojiStickers
@@ -22,8 +22,6 @@ PLATFORM_CUSTOM_EMOJI = {
     # لوگوهای فیسبوک و پینترست ساخته‌شده و اضافه‌شده به پک اختصاصی «RadoSave UI Icons»
     "facebook": "5873157521451000810",
     "pinterest": "5875500997341617723",
-    # لوگوی ردیت ساخته‌شده و اضافه‌شده به پک اختصاصی «RadoSave UI Icons»
-    "reddit": "5875399335465722870",
 }
 
 # آیکون‌های پریمیوم اختصاصی رابط کاربری از پک «RadoSave UI Icons»
@@ -59,7 +57,6 @@ PLATFORM_CUSTOM_EMOJI_ALT = {
     "spotify": "🎵",
     "facebook": "📘",
     "pinterest": "📌",
-    "reddit": "👽",
 }
 
 def _platform_button(lang: str, platform: str) -> InlineKeyboardButton:

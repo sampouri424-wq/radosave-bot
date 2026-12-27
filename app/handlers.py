@@ -47,7 +47,6 @@ from app.downloader import (
     is_drm_error,
     CobaltRateLimitError,
     PostUnavailableError,
-    RedditMediaUnavailableError,
     user_cookies_path,
     compress_audio_to_limit,
     compress_video_to_limit,
@@ -2467,11 +2466,6 @@ async def _process_download_inner(
             request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
         logger.info("Photo-only post requested as audio: %s", url)
         await safe_edit_message_text(query, t(lang, "err_photo_no_audio"))
-    except RedditMediaUnavailableError:
-        if not queue_ok:
-            request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
-        logger.info("Reddit media not readable from server: %s", url)
-        await safe_edit_message_text(query, t(lang, "err_reddit_unavailable"))
     except PostUnavailableError:
         if not queue_ok:
             request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])

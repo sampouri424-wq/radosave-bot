@@ -97,10 +97,8 @@ STRINGS: dict[str, dict[str, str]] = {
         'plat_spotify': '🎧 اسپاتیفای',
         'plat_facebook': '📘 فیسبوک',
         'plat_pinterest': '📌 پینترست',
-        'plat_reddit': '👽 ردیت',
         'send_link_prompt_pinterest': '📌 پینترست انتخاب شد.\nلطفاً لینک پین پینترست (عکس، GIF یا ویدیو) رو بفرست تا مستقیم برات دانلودش کنم:',
         'pinterest_starting': '📌 در حال دانلود از پینترست... لطفاً کمی صبر کن.',
-        'err_reddit_unavailable': '❌ نتونستم رسانهٔ این پست ردیت رو بخونم. پست‌های عکس و گالری ردیت فعلاً از سرور قابل دریافت نیستن؛ برای تک‌عکس، لینک مستقیم i.redd.it رو بفرست. ویدیوهای ردیت (همراه صدا) پشتیبانی می‌شن.',
         'story_starting': '📸 در حال دانلود استوری اینستاگرام... لطفاً کمی صبر کن.',
         'err_story_unavailable': '❌ این استوری در دسترس نیست. استوری‌ها بعد از ۲۴ ساعت منقضی می‌شوند یا ممکن است حذف شده باشند. فقط استوری حساب‌های عمومی قابل دانلود است.',
         'err_story_private': '🔒 این حساب خصوصی است. فقط استوری حساب‌های عمومی قابل دانلود است.',
@@ -200,10 +198,8 @@ STRINGS: dict[str, dict[str, str]] = {
         'plat_spotify': '🎧 Spotify',
         'plat_facebook': '📘 Facebook',
         'plat_pinterest': '📌 Pinterest',
-        'plat_reddit': '👽 Reddit',
         'send_link_prompt_pinterest': '📌 Pinterest selected.\nPlease send the Pinterest pin link (photo, GIF or video) and I will download it for you directly:',
         'pinterest_starting': '📌 Downloading from Pinterest... Please wait.',
-        'err_reddit_unavailable': "❌ I couldn't read this Reddit post's media. Reddit image and gallery posts can't be fetched from the server right now; for a single image, send the direct i.redd.it link. Reddit videos (with sound) are supported.",
         'story_starting': '📸 Downloading the Instagram story... Please wait.',
         'err_story_unavailable': "❌ This story isn't available. Stories expire after 24 hours or may have been deleted. Only stories from public accounts can be downloaded.",
         'err_story_private': '🔒 This account is private. Only stories from public accounts can be downloaded.',
@@ -232,7 +228,6 @@ _BUSY_PLATFORM_NAMES = {
     "threads": {"fa": "تردز", "en": "Threads"},
     "facebook": {"fa": "فیسبوک", "en": "Facebook"},
     "pinterest": {"fa": "پینترست", "en": "Pinterest"},
-    "reddit": {"fa": "ردیت", "en": "Reddit"},
 }
 
 
@@ -270,8 +265,6 @@ def platform_key_for_url(url: str) -> str:
         return "facebook"
     if host == "pin.it" or re.search(r"(?:^|\.)pinterest\.(?:[a-z]{2,3}|co\.[a-z]{2}|com\.[a-z]{2})$", host):
         return "pinterest"
-    if is_("reddit.com") or is_("redd.it") or is_("redditmedia.com"):
-        return "reddit"
     return ""
 
 
