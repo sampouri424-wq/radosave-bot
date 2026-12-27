@@ -2490,6 +2490,12 @@ def _probe_audio_codec(path: Path) -> tuple[str, str]:
         return "", ""
 
 
+# SoundCloud HLS audio is split into ~10 s fragments fetched one by one by default.
+# Fetching 8 at a time cut the download stage roughly in half in local tests; memory
+# use grew by only a few MB, which is safe on the 512 MB Render plan.
+SOUNDCLOUD_CONCURRENT_FRAGMENTS = 8
+
+
 def _download_soundcloud_original(url: str, output_dir: Path, user_id: Optional[int] = None) -> tuple[Path, str]:
     """SoundCloud audio (not voice): deliver the best original stream without re-encoding.
 
@@ -2507,6 +2513,7 @@ def _download_soundcloud_original(url: str, output_dir: Path, user_id: Optional[
         "socket_timeout": 30,
         "retries": 3,
         "fragment_retries": 3,
+        "concurrent_fragment_downloads": SOUNDCLOUD_CONCURRENT_FRAGMENTS,
     }
     _apply_common_opts(ydl_opts, user_id)
     try:
@@ -2599,6 +2606,9 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
         ],
     }
     _apply_common_opts(ydl_opts, user_id)
+    if is_soundcloud_url(url):
+        # SoundCloud voice: fetch HLS fragments in parallel (audio uses the same in _download_soundcloud_original).
+        ydl_opts["concurrent_fragment_downloads"] = SOUNDCLOUD_CONCURRENT_FRAGMENTS
 
     skip_direct = is_youtube_url(url) and _yt_skip_direct()
     try:
