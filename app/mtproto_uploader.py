@@ -161,7 +161,7 @@ def _make_thumbnail(file_path: Path, duration: float) -> Optional[Path]:
     return None
 
 
-def _prepare_media(file_path: Path, kind: str, title: Optional[str]):
+def _prepare_media(file_path: Path, kind: str, title: Optional[str], performer: Optional[str] = None):
     """(attributes, thumb_path, mime_type, voice_note, supports_streaming) — در ترد جدا اجرا می‌شود."""
     from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeFilename, DocumentAttributeVideo
 
@@ -195,7 +195,7 @@ def _prepare_media(file_path: Path, kind: str, title: Optional[str]):
             duration=int(duration),
             voice=False,
             title=title or "@RadoSave_bot",
-            performer=meta.get("performer"),
+            performer=performer or meta.get("performer"),
         ))
         mime = "audio/mpeg" if suffix == ".mp3" else None
     attributes.append(DocumentAttributeFilename(file_path.name))
@@ -338,6 +338,7 @@ async def send_large_file(
     caption: str,
     parse_mode: Optional[str] = None,
     title: Optional[str] = None,
+    performer: Optional[str] = None,
 ):
     """ارسال فایل از روی دیسک با MTProto (تا ~۲ گیگابایت). پیام ارسال‌شده را برمی‌گرداند.
 
@@ -348,7 +349,7 @@ async def send_large_file(
         raise FileNotFoundError(str(file_path))
     client = await get_client()
     attributes, thumb, mime, voice_note, streaming = await asyncio.to_thread(
-        _prepare_media, file_path, kind, title
+        _prepare_media, file_path, kind, title, performer
     )
     size = file_path.stat().st_size
     try:

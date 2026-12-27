@@ -67,6 +67,7 @@ from app.downloader import (
 )
 from app.ig_story import StoryUnavailableError
 from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
+from app.source_caption import audio_tags
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, archive_caption, busy_message, t, user_delivery_caption
 from app import mtproto_uploader
 from app.youtube_queue import QueueFullError, download_queue, is_cobalt_backed_url
@@ -162,6 +163,26 @@ def file_id_cache_put(key: tuple, items: list) -> None:
             _file_id_cache.popitem(last=False)
 
 
+# کپشن/عنوان منبع (پست یا آهنگ) برای هر کلید کش؛ همراه file_id نگه داشته می‌شود تا پاسخ از کش هم
+# همان کپشن را نشان دهد. فقط در حافظه (مثل خود کش file_id).
+_source_caption_cache: "OrderedDict[tuple, dict]" = OrderedDict()
+
+
+def source_caption_cache_put(key: tuple, data: Optional[dict]) -> None:
+    with _file_id_cache_lock:
+        if data and (data.get("text") or data.get("title")):
+            _source_caption_cache[key] = dict(data)
+            _source_caption_cache.move_to_end(key)
+        while len(_source_caption_cache) > _FILE_ID_CACHE_MAX:
+            _source_caption_cache.popitem(last=False)
+
+
+def source_caption_cache_get(key: tuple) -> dict:
+    with _file_id_cache_lock:
+        data = _source_caption_cache.get(key)
+        return dict(data) if data else {}
+
+
 def file_id_cache_drop(key: tuple) -> None:
     with _file_id_cache_lock:
         _file_id_cache.pop(key, None)
@@ -199,6 +220,44 @@ def _mtproto_copy_ref(sent, fallback_chat_id: int) -> Optional[tuple]:
     if not isinstance(src_chat, int):
         src_chat = fallback_chat_id
     return ("copy", int(src_chat), int(msg_id))
+
+
+# ---------- کپشن منبع (کپشن پست / نام آهنگ) همراه فایل تحویلی ----------
+def _source_data_for_delivery(tmp_dir: Path, url: str) -> dict:
+    """متادیتای منبع که هنگام دانلود ثبت شده (sidecar در پوشه موقت) یا متادیتای اسپاتیفای."""
+    from app.source_caption import read_sidecar
+    data = read_sidecar(tmp_dir)
+    if is_spotify_url(url):
+        sp = load_spotify_meta(tmp_dir)
+        if sp and (sp.get("title") or sp.get("artist")):
+            data = {"text": sp.get("title") or "", "title": sp.get("title") or "",
+                    "artist": sp.get("artist") or "", "platform": "spotify"}
+    return data or {}
+
+
+def _plan_delivery_caption(lang: str, data: dict, media_type: str) -> tuple[str, list]:
+    """(کپشن رسانه، پیام‌های اضافه برای کپشن کامل منبع اگر در ۱۰۲۴ کاراکتر جا نشود)."""
+    from app.source_caption import compose, display_text
+    promo = user_delivery_caption(lang)
+    try:
+        return compose(promo, display_text(data, media_type))
+    except Exception as exc:
+        logger.info("Source caption compose failed (%s); using promo caption only", type(exc).__name__)
+        return promo, []
+
+
+async def _send_source_followups(context, chat_id: int, parts: list, sent_ids: list) -> None:
+    """ارسال کپشن کامل منبع به‌صورت پیام جدا بلافاصله بعد از رسانه؛ همراه رسانه بعد از ۳ دقیقه حذف می‌شود."""
+    for part in parts or []:
+        try:
+            msg = await tg_retry(lambda part=part: context.bot.send_message(
+                chat_id=chat_id, text=part, disable_web_page_preview=True), "send source caption")
+            mid = _msg_id(msg)
+            if mid is not None:
+                sent_ids.append(mid)
+                _schedule_auto_delete(context.bot, chat_id, mid)
+        except Exception as exc:
+            logger.info("Sending source caption message failed (%s: %s)", type(exc).__name__, str(exc)[:120])
 
 
 async def _send_cached(context, chat_id: int, items: list, caption: str) -> list:
@@ -904,6 +963,8 @@ def archive_caption_with_downloader(base_caption: str, user) -> str:
 async def _archive_large_and_deliver(
     context, user_chat_id: int, file_path: Path, kind: str, caption: str, cache_key: tuple, url: str,
     user_caption: Optional[str] = None,
+    source_extra: Optional[list] = None,
+    audio_meta: Optional[tuple] = None,
 ) -> bool:
     """آپلود فایل بزرگ به کانال آرشیو و تحویل به کاربر با copyMessage.
 
@@ -920,7 +981,8 @@ async def _archive_large_and_deliver(
             kind=kind,
             caption=caption,
             parse_mode=None,
-            title="@RadoSave_bot",
+            title=(audio_meta[0] if audio_meta and audio_meta[0] else "@RadoSave_bot"),
+            **({"performer": audio_meta[1]} if audio_meta and audio_meta[1] else {}),
         )
     except Exception as exc:
         logger.warning(
@@ -943,6 +1005,8 @@ async def _archive_large_and_deliver(
             caption=user_caption if user_caption is not None else caption,
         )
         _schedule_auto_delete(context.bot, user_chat_id, _delivery_msg_id(copied))
+        if source_extra:
+            await _send_source_followups(context, user_chat_id, source_extra, [])
     except Exception as exc:
         logger.warning(
             "copy_message from archive failed for %s (%s: %s); falling back to direct upload to user.",
@@ -1776,7 +1840,9 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
         cached = file_id_cache_get(cache_key)
         if cached:
             try:
-                sent_ids = await _send_cached(context, chat_id, cached, user_delivery_caption(lang))
+                cap, extra = _plan_delivery_caption(lang, source_caption_cache_get(cache_key), cache_key[1])
+                sent_ids = await _send_cached(context, chat_id, cached, cap)
+                await _send_source_followups(context, chat_id, extra, sent_ids)
                 _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
                 logger.info("Queue: duplicate request served from cache after in-flight download: %s", url)
                 try:
@@ -2162,7 +2228,9 @@ async def _process_download_inner(
     if cached:
         prefetch_manager.cancel_user(req_user_id)
         try:
-            sent_ids = await _send_cached(context, chat_id, cached, user_delivery_caption(lang))
+            cap, extra = _plan_delivery_caption(lang, source_caption_cache_get(cache_key), media_type)
+            sent_ids = await _send_cached(context, chat_id, cached, cap)
+            await _send_source_followups(context, chat_id, extra, sent_ids)
             _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
             logger.info(
                 "Served from Telegram %s cache: %s (%s/%s)",
@@ -2220,6 +2288,8 @@ async def _process_download_inner(
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
             caption = user_delivery_caption(lang)  # کپشن کاربر + یادآوری حذف ۳ دقیقه‌ای
+            source_extra: list = []
+            source_data: dict = {}
             clean_caption = archive_caption(lang)  # کپشن تمیز برای کانال آرشیو
             # فقط در کانال خصوصی آرشیو: خط دانلودکننده (هرگز برای کاربران نمایش داده نمی‌شود)
             archive_post_caption = archive_caption_with_downloader(clean_caption, getattr(query, "from_user", None))
@@ -2251,6 +2321,11 @@ async def _process_download_inner(
                     await progress.close()
                 jobstate.stage(job, "processing")
 
+            # کپشن/عنوان منبع که هنگام همین دانلود به دست آمده (بدون درخواست اضافه)
+            source_data = _source_data_for_delivery(tmp_dir, url)
+            source_caption_cache_put(cache_key, source_data)
+            caption, source_extra = _plan_delivery_caption(lang, source_data, media_type)
+
             if media_type == "video":
                 items = result.items
 
@@ -2267,8 +2342,9 @@ async def _process_download_inner(
                     refs = await _send_photo_items(context, chat_id, items, caption, sent_ids=photo_msg_ids)
                     if refs and len(refs) == len(items):
                         file_id_cache_put(cache_key, refs)
-                    _schedule_auto_delete_many(context.bot, chat_id, photo_msg_ids)
                     await mirror_small_files_to_archive(context, chat_id, photo_msg_ids, archive_post_caption)
+                    await _send_source_followups(context, chat_id, source_extra, photo_msg_ids)
+                    _schedule_auto_delete_many(context.bot, chat_id, photo_msg_ids)
                     queue_ok = True
                     await query.message.delete()
                     return
@@ -2293,6 +2369,8 @@ async def _process_download_inner(
                     mtproto_sent = await _archive_large_and_deliver(
                         context, chat_id, file_path, sent_kind, archive_post_caption, cache_key, url,
                         user_caption=caption,
+                        source_extra=source_extra,
+                        audio_meta=audio_tags(source_data) if media_type == "audio" else None,
                     )
                 try:
                   if not mtproto_sent:
@@ -2302,10 +2380,12 @@ async def _process_download_inner(
                         kind=sent_kind,
                         caption=caption,
                         parse_mode=None,
-                        title="@RadoSave_bot",
+                        title=(audio_tags(source_data)[0] or "@RadoSave_bot") if media_type == "audio" else "@RadoSave_bot",
+                        **({"performer": audio_tags(source_data)[1]} if media_type == "audio" and audio_tags(source_data)[1] else {}),
                     )
                     mtproto_sent = True
                     _schedule_auto_delete(context.bot, chat_id, _delivery_msg_id(mt_sent_msg))
+                    await _send_source_followups(context, chat_id, source_extra, [])
                     logger.info("Sent large file via MTProto: %s (%s/%s, %.1f MB)", url, media_type, quality, file_size / 1048576)
                     copy_ref = _mtproto_copy_ref(mt_sent_msg, chat_id)
                     existing = file_id_cache_get(cache_key)
@@ -2389,6 +2469,11 @@ async def _process_download_inner(
                 sp_meta = load_spotify_meta(tmp_dir) if is_spotify_url(url) else None
                 audio_kwargs = {"title": "@RadoSave_bot"}
                 thumb_fh = None
+                src_title, src_artist = audio_tags(source_data)
+                if src_title and media_type == "audio":
+                    audio_kwargs = {"title": src_title}
+                    if src_artist:
+                        audio_kwargs["performer"] = src_artist
                 if sp_meta:
                     # آهنگ اسپاتیفای: عنوان، نام خواننده و کاور خود اسپاتیفای در پلیر تلگرام
                     audio_kwargs = {"title": sp_meta.get("title") or "@RadoSave_bot"}
@@ -2414,12 +2499,15 @@ async def _process_download_inner(
                         thumb_fh.close()
             elif media_type == "video" and file_path.suffix.lower() in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}:
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
+                audio_kwargs2 = {"title": audio_tags(source_data)[0] or "@RadoSave_bot"}
+                if audio_tags(source_data)[1]:
+                    audio_kwargs2["performer"] = audio_tags(source_data)[1]
                 with file_path.open("rb") as f:
                     sent_msg = await context.bot.send_audio(
                         chat_id=chat_id,
                         audio=f,
                         caption=caption,
-                        title="@RadoSave_bot",
+                        **audio_kwargs2,
                         duration=meta.get("duration"),
                         read_timeout=180,
                         write_timeout=180,
@@ -2440,8 +2528,10 @@ async def _process_download_inner(
                 file_id_cache_put(cache_key, [ref])
                 logger.info("Stored Telegram file_id in cache: %s (%s/%s, %s)", url, media_type, quality, ref[0])
             # فایل تازه دانلودشده (<= ۴۹ مگابایت): نسخه در کانال آرشیو هم ذخیره می‌شود (کش file_id دست‌نخورده می‌ماند)
-            _schedule_auto_delete(context.bot, chat_id, _msg_id(locals().get("sent_msg")))
             await mirror_small_files_to_archive(context, chat_id, [_msg_id(locals().get("sent_msg"))], archive_post_caption)
+            follow_ids: list = []
+            await _send_source_followups(context, chat_id, source_extra, follow_ids)
+            _schedule_auto_delete(context.bot, chat_id, _msg_id(locals().get("sent_msg")))
 
             queue_ok = True
             await query.message.delete()
@@ -2713,6 +2803,7 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 file_path, _title = await asyncio.to_thread(download_audio, url, tmp_dir, False, ADMIN_CHAT_ID)
                 refs = await _precache_send(context, chat_id, file_path, media_type, t("fa", "promo_caption"), sent_ids=precache_msg_ids, archive_post_caption=precache_archive_caption)
 
+        source_caption_cache_put(cache_key, _source_data_for_delivery(tmp_dir, url))
         if refs is None:
             text = "⚠️ فایل بزرگ‌تر از سقف ارسال است و پیش‌ذخیره نشد."
         elif refs and (media_type != "video" or len(refs) >= 1):

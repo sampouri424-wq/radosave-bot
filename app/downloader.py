@@ -434,6 +434,22 @@ def _parse_embed_media(page: str) -> tuple[list, bool]:
     return media, unavailable
 
 
+def _instagram_embed_caption(page: str) -> str:
+    """کپشن پست از صفحه‌ی embed/captioned که همین حالا برای دانلود گرفته شده (بدون درخواست اضافه)."""
+    try:
+        m = re.search(r'<div class="Caption">(.*?)<div class="CaptionComments">', page, re.S)
+        if not m:
+            m = re.search(r'<div class="Caption">(.*?)</div>', page, re.S)
+        if not m:
+            return ""
+        body = re.sub(r'<a class="CaptionUsername".*?</a>', '', m.group(1), count=1, flags=re.S)
+        body = re.sub(r'<br\s*/?>', '\n', body)
+        body = re.sub(r'<[^>]+>', '', body)
+        return html.unescape(body).strip()
+    except Exception:
+        return ""
+
+
 def _fallback_via_embed(shortcode: str, output_dir: Path) -> tuple[Optional[list], bool]:
     unavailable = False
     for path in ("captioned/", ""):
@@ -446,6 +462,12 @@ def _fallback_via_embed(shortcode: str, output_dir: Path) -> tuple[Optional[list
             page = body.decode("utf-8", "replace")
             media, broken = _parse_embed_media(page)
             unavailable = unavailable or broken
+            if media and path == "captioned/":
+                try:
+                    from app.source_caption import record_source
+                    record_source(output_dir, _instagram_embed_caption(page), platform="instagram")
+                except Exception:
+                    pass
             if not media:
                 logger.info("Instagram embed page (%s) has no media for %s%s.", ua[:20], shortcode, " (broken/removed)" if broken else "")
                 if broken:
@@ -556,6 +578,12 @@ def tiktok_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
         return None
     vid = str(data.get("id") or "tiktok")
     title = (data.get("title") or "").strip()
+    if title:
+        try:
+            from app.source_caption import record_source
+            record_source(output_dir, title, platform="tiktok")
+        except Exception:
+            pass
     images = data.get("images") or []
     if images:
         items = []
@@ -965,6 +993,12 @@ def threads_cookie_free_fallback(url: str, output_dir: Path) -> Optional[Downloa
                 source, code, len(items), ",".join(i.kind for i in items),
                 sum(i.path.stat().st_size for i in items),
             )
+            if caption:
+                try:
+                    from app.source_caption import record_source
+                    record_source(output_dir, caption, platform="threads")
+                except Exception:
+                    pass
             return DownloadResult(items, caption or f"Threads {code}")
     logger.warning("Threads fallback failed for %s.", code)
     return None
@@ -2865,31 +2899,60 @@ from app.spotify import (  # noqa: E402
 )
 
 
+def _capture_begin() -> None:
+    try:
+        from app import source_caption
+        source_caption.install_ytdlp_capture()
+        source_caption.begin_capture()
+    except Exception:
+        pass
+
+
+def _capture_finish(output_dir: Path, url: str, title: str = "") -> None:
+    try:
+        from app import source_caption
+        source_caption.finish_capture(output_dir, url, title)
+    except Exception:
+        pass
+
+
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     _cobalt_tls.rate_limited = False
+    _capture_begin()
     try:
-        return _download_video_impl(url, output_dir, quality, user_id)
+        result = _download_video_impl(url, output_dir, quality, user_id)
     except DrmProtectedError:
+        _capture_finish(output_dir, url)
         raise
     except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError, SpotifyUnsupportedError, SpotifyNotFoundError):
+        _capture_finish(output_dir, url)
         raise
     except Exception as exc:
+        _capture_finish(output_dir, url)
         if is_drm_error(exc):
             raise _drm_from(exc)
         _reraise_if_cobalt_rate_limited(url, exc)
         raise
+    _capture_finish(output_dir, url, getattr(result, "title", "") or "")
+    return result
 
 
 def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
     _cobalt_tls.rate_limited = False
+    _capture_begin()
     try:
-        return _download_audio_impl(url, output_dir, as_voice, user_id)
+        result = _download_audio_impl(url, output_dir, as_voice, user_id)
     except DrmProtectedError:
+        _capture_finish(output_dir, url)
         raise
     except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError, SpotifyUnsupportedError, SpotifyNotFoundError):
+        _capture_finish(output_dir, url)
         raise
     except Exception as exc:
+        _capture_finish(output_dir, url)
         if is_drm_error(exc):
             raise _drm_from(exc)
         _reraise_if_cobalt_rate_limited(url, exc)
         raise
+    _capture_finish(output_dir, url, (result[1] if isinstance(result, tuple) and len(result) > 1 else "") or "")
+    return result
