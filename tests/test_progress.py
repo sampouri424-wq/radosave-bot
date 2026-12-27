@@ -168,7 +168,7 @@ async def main():
     import io as _io
     from app import downloader as _dl
     class _Resp(_io.BytesIO):
-        headers = {"Transfer-Encoding": "chunked", "Estimated-Content-Length": str(40 * P.MB)}
+        headers = {"Transfer-Encoding": "chunked", "Estimated-Content-Length": str(10 * P.MB)}
         def __enter__(self): return self
         def __exit__(self, *a): return False
     class _Opener:
@@ -177,7 +177,7 @@ async def main():
     with __import__("unittest.mock", fromlist=["patch"]).patch.object(_dl.urllib.request, "build_opener", lambda *a, **k: _Opener()), \
          __import__("unittest.mock", fromlist=["patch"]).patch.object(_dl, "bridge_progress", lambda dest, done, total: seen_totals.append(total)):
         _dl._download_bridge_file("https://example/tunnel", tmp / "est.mp4")
-    check(seen_totals and all(x == 40 * P.MB for x in seen_totals), "Estimated-Content-Length used as total when Content-Length missing")
+    check(seen_totals and all(x == 10 * P.MB for x in seen_totals), "Estimated-Content-Length used as total when Content-Length missing")
 
     print("ALL PASSED")
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.config import BOT_TOKEN, is_mtproto_enabled
+from app import jobstate
 
 logger = logging.getLogger("tg-downloader-bot.mtproto")
 
@@ -288,6 +289,9 @@ async def upload_file_parallel(client, file_path: Path, workers: Optional[int] =
             if not data or (len(data) != part_size and index < total_parts - 1):
                 raise IOError("short read while uploading")
             tasks.append(asyncio.create_task(_one(index, data)))
+            jobstate.note_progress(file_path, index + 1)
+            # به حلقه‌ی اصلی فرصت بده پیام‌ها و دکمه‌های کاربران دیگر را پردازش کند
+            await asyncio.sleep(0)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if first_error:

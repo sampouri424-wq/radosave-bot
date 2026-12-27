@@ -14,6 +14,8 @@ import logging
 import os
 import threading
 import time
+
+from app import jobstate
 from pathlib import Path
 from typing import Optional
 
@@ -31,6 +33,7 @@ SHOW_AFTER_SECONDS = 9.0
 LARGE_FILE_BYTES = 20 * 1024 * 1024
 MIN_EDIT_INTERVAL = 4.0
 BAR_SEGMENTS = 10
+LONG_VIDEO_BYTES = 100 * 1024 * 1024
 MB = 1024 * 1024
 
 _FA_DIGITS = str.maketrans("0123456789.", "۰۱۲۳۴۵۶۷۸۹٫")
@@ -120,7 +123,7 @@ def _emoji(ce: tuple[str, str], rich: bool) -> str:
 
 
 def render_progress(lang: str, downloaded: float, total: Optional[float], speed: Optional[float],
-                    eta: Optional[float], rich: bool = True) -> str:
+                    eta: Optional[float], rich: bool = True, long_video: bool = False) -> str:
     """Build the progress message. rich=True uses <tg-emoji> (send with parse_mode HTML)."""
     lang = "fa" if lang == "fa" else "en"
     pct = None
@@ -159,7 +162,14 @@ def render_progress(lang: str, downloaded: float, total: Optional[float], speed:
         d = _duration(eta, lang)
         lines.append(f"{_emoji(CE_TIME, rich)} حدود {d} دیگه" if lang == "fa" else f"{_emoji(CE_TIME, rich)} About {d} left")
     lines.append("")
-    lines.append("کمی صبر کن، به‌زودی می‌رسه 🦁☀️" if lang == "fa" else "Hang tight, it'll be ready soon 🦁☀️")
+    if long_video:
+        lines.append(
+            "این ویدیو طولانیه و ممکنه چند دقیقه طول بکشه. نگران نباش، دارم برات آماده‌اش می‌کنم. 🦁☀️"
+            if lang == "fa" else
+            "This is a long video and may take a few minutes. Don't worry, I'm preparing it for you. 🦁☀️"
+        )
+    else:
+        lines.append("کمی صبر کن، به‌زودی می‌رسه 🦁☀️" if lang == "fa" else "Hang tight, it'll be ready soon 🦁☀️")
     text = "\n".join(lines)
     if not rich:
         text = text.replace("<b>", "").replace("</b>", "")
@@ -194,6 +204,23 @@ class ProgressReporter:
         self.speed: Optional[float] = None
         self.eta_hint: Optional[float] = None
         self.last_update = 0.0
+        self.monitor = None
+        self.long_video = False
+
+    def snapshot_downloaded(self) -> float:
+        snap = self.snapshot()
+        return float(snap["downloaded"]) if snap else 0.0
+
+    def note_size(self, size) -> None:
+        try:
+            if size and float(size) >= LONG_VIDEO_BYTES:
+                self.long_video = True
+            if self.snapshot_downloaded() >= LONG_VIDEO_BYTES:
+                self.long_video = True
+            if size and self.monitor is not None:
+                self.monitor.set_size(int(float(size)))
+        except Exception:
+            pass
 
     # ---------- lifecycle ----------
     def start(self) -> None:
@@ -343,8 +370,8 @@ class ProgressReporter:
                 return False
             if self.last_edit_at is not None and (now - self.last_edit_at) < MIN_EDIT_INTERVAL:
                 return False
-            rich_text = render_progress(self.lang, snap["downloaded"], snap["total"], snap["speed"], snap["eta"], rich=True)
-            plain_text = render_progress(self.lang, snap["downloaded"], snap["total"], snap["speed"], snap["eta"], rich=False)
+            rich_text = render_progress(self.lang, snap["downloaded"], snap["total"], snap["speed"], snap["eta"], rich=True, long_video=self.long_video)
+            plain_text = render_progress(self.lang, snap["downloaded"], snap["total"], snap["speed"], snap["eta"], rich=False, long_video=self.long_video)
             text = rich_text if self.rich else plain_text
             if text == self.last_text:
                 return False
@@ -407,21 +434,27 @@ class ProgressReporter:
 
 
 def ydl_progress_hook(d: dict) -> None:
+    info = d.get("info_dict") or {}
+    path = d.get("filename") or d.get("tmpfilename") or info.get("_filename") or info.get("filepath")
+    if jobstate.is_aborted_for_path(path):
+        raise jobstate.DownloadAborted("download aborted: stalled with no progress")
     try:
-        info = d.get("info_dict") or {}
-        path = d.get("filename") or d.get("tmpfilename") or info.get("_filename") or info.get("filepath")
+        jobstate.note_progress(path, d.get("downloaded_bytes"))
         rep = reporter_for_path(path)
         if rep is not None:
             rep.on_ydl(d)
+            rep.note_size(d.get("total_bytes") or d.get("total_bytes_estimate"))
     except Exception:
         pass
 
 
 def bridge_progress(dest, done: int, total: Optional[int]) -> None:
     try:
+        jobstate.note_progress(dest, done)
         rep = reporter_for_path(dest)
         if rep is not None:
             rep.on_bridge(dest, done, total)
+            rep.note_size(total or done)
     except Exception:
         pass
 

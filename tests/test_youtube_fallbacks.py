@@ -65,7 +65,7 @@ class CobaltFailoverTests(unittest.TestCase):
         self.assertEqual(self.calls.count(A), 1)
         self.assertIn(B, self.calls)
 
-    def test_single_dead_host_tried_at_most_twice(self):
+    def test_single_dead_host_tried_at_most_four_times(self):
         self.p_apis.stop()
         with patch.object(downloader, "_ordered_cobalt_apis", return_value=(A,)):
             fake = self._fake_try({A}, lambda api: RuntimeError("bridge returned an empty file"))
@@ -73,8 +73,8 @@ class CobaltFailoverTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     downloader._cobalt_fetch(YT, Path(tempfile.mkdtemp()), "video", "480")
         self.p_apis.start()
-        self.assertLessEqual(len(self.calls), 2)
-        self.assertGreaterEqual(len(self.calls), 1)
+        self.assertLessEqual(len(self.calls), 4)
+        self.assertGreaterEqual(len(self.calls), 3, "transient failures on the only host are retried")
 
     def test_cooldown_skips_recently_failed_host(self):
         fake = self._fake_try({A}, lambda api: urllib.error.HTTPError(api, 502, "Bad Gateway", {}, None))

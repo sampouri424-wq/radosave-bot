@@ -19,6 +19,7 @@ from telegram import InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from app.progress import ProgressReporter
+from app import jobstate
 from telegram.ext import ContextTypes
 
 from app.config import (
@@ -1883,7 +1884,10 @@ async def _process_download_inner(
             # فقط در کانال خصوصی آرشیو: خط دانلودکننده (هرگز برای کاربران نمایش داده نمی‌شود)
             archive_post_caption = archive_caption_with_downloader(clean_caption, getattr(query, "from_user", None))
 
+            job = jobstate.start_job(tmp_dir, getattr(query.from_user, "id", None), url)
+            job.set_stage("downloading")
             progress = ProgressReporter(query, lang, tmp_dir)
+            progress.monitor = monitor
             progress.start()
             try:
                 if media_type == "video":
@@ -1898,6 +1902,7 @@ async def _process_download_inner(
             finally:
                 # قبل از هر پیام بعدی (آپلود/خطا) به‌روزرسانی پیشرفت متوقف و منتظر ویرایش در جریان می‌ماند
                 await progress.close()
+            jobstate.stage(locals().get("job"), "processing")
 
             if media_type == "video":
                 items = result.items
@@ -1905,6 +1910,7 @@ async def _process_download_inner(
                 # پست عکس / آلبوم (اینستاگرام یا اسلایدشوی تیک‌تاک)
                 if len(items) > 1 or items[0].kind == "photo":
                     request_monitor.safe(monitor, "set_stage", "upload")
+                    jobstate.stage(locals().get("job"), "uploading")
                     try:
                         request_monitor.safe(monitor, "set_size", sum(it.path.stat().st_size for it in items))
                     except OSError:
@@ -1933,6 +1939,7 @@ async def _process_download_inner(
                 # فایل بزرگ‌تر از سقف Bot API: بدون فشرده‌سازی و با همان کیفیت انتخابی، مستقیم با MTProto (تا ~۲ گیگابایت)
                 sent_kind = _mtproto_kind(media_type, file_path)
                 request_monitor.safe(monitor, "set_stage", "upload")
+                jobstate.stage(locals().get("job"), "uploading")
                 await safe_edit_message_text(query, t(lang, "uploading_large", size=f"{file_size / 1048576:.0f}"))
                 if get_archive_channel_id() is not None:
                     # کانال آرشیو وصل است: یک بار در آرشیو ذخیره و با copyMessage برای کاربر ارسال می‌شود.
@@ -1977,6 +1984,7 @@ async def _process_download_inner(
 
             if file_size > BOT_API_MAX_BYTES:
                 request_monitor.safe(monitor, "set_stage", "compress")
+                jobstate.stage(locals().get("job"), "processing")
                 if media_type == "video" and ext in VIDEO_EXTS:
                     await safe_edit_message_text(query, t(lang, "compressing_video"))
                     max_h = int(quality) if quality.isdigit() else None
@@ -1999,6 +2007,7 @@ async def _process_download_inner(
                     return
 
             request_monitor.safe(monitor, "set_stage", "upload")
+            jobstate.stage(locals().get("job"), "uploading")
             await safe_edit_message_text(query, t(lang, "uploading"))
             meta = await asyncio.to_thread(probe_media, file_path)
 
@@ -2143,6 +2152,15 @@ async def _process_download_inner(
         else:
             user_err = t(lang, "err_download_failed")
         await safe_edit_message_text(query, user_err)
+    except jobstate.DownloadAborted:
+        logger.warning("Download aborted by watchdog (stalled) for %s", url)
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", None, "stalled", "دانلود به دلیل توقف پیشرفت متوقف شد")
+        await safe_edit_message_text(
+            query,
+            "⚠️ دانلود به دلیل توقف طولانی پیشرفت متوقف شد. لطفاً دوباره تلاش کن." if lang == "fa"
+            else "⚠️ The download stopped because it made no progress for a long time. Please try again.",
+        )
     except subprocess.TimeoutExpired:
         if not queue_ok:
             request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
@@ -2163,6 +2181,7 @@ async def _process_download_inner(
         request_monitor.safe(monitor, "finish", queue_ok)
         if queue_ticket is not None:
             queue_ticket.release(queue_ok)
+        jobstate.end_job(locals().get("job"))
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
