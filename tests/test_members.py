@@ -159,7 +159,7 @@ class MemberTests(unittest.IsolatedAsyncioTestCase):
         pinned_text = BOT.messages[pinned_id]
         self.assertTrue(pinned_text.startswith(HEADER))
         self.assertIn([555, 9], [e[:2] for e in json.loads(pinned_text.split("\n", 1)[1]) if isinstance(e, list)])
-        self.assertIsNone(members.pinned_members_blob(pinned_text))
+        self.assertIsNotNone(members.pinned_members_blob(pinned_text))  # redundant copy in pinned state
 
         cold_restart_members()
         handlers._auto_delete_state_message_id = None
@@ -276,6 +276,74 @@ class MemberTests(unittest.IsolatedAsyncioTestCase):
         cold_restart_members()
         await members.restore_members(BOT, ARCHIVE)
         self.assertEqual(members.stats()[0], 3001)
+
+
+    async def test_deleted_chunk_is_recreated_from_pinned_redundancy(self):
+        BOT._next += 1
+        pinned_id = BOT._next
+        due = int(time.time() + 200)
+        BOT.messages[pinned_id] = HEADER + "\n" + json.dumps([[555, 9, due]])
+        BOT.pinned = pinned_id
+        handlers._auto_delete_bot = BOT
+        await handlers.restore_pending_auto_deletes(BOT)
+        await members.restore_members(BOT, ARCHIVE)
+        for uid in (111, 222):
+            members.note_user(uid)
+        await members.flush_members(BOT)
+        _, ids = members.parse_description(BOT.description)
+        self.assertEqual(len(ids), 1)
+        # redundant copy is inside the pinned auto-delete state, auto-delete entries intact
+        pinned_text = BOT.messages[pinned_id]
+        blob = members.pinned_members_blob(pinned_text)
+        self.assertIsNotNone(blob)
+        self.assertIn(222, members.decode_members(blob))
+        self.assertIn([555, 9], [e[:2] for e in json.loads(pinned_text.split("\n", 1)[1]) if isinstance(e, list)])
+        self.assertEqual(BOT.pinned, pinned_id)
+
+        # owner deletes the members storage message
+        del BOT.messages[ids[0]]
+
+        async def mt_with_deleted(archive_id, mids):
+            return [SimpleNamespace(message=BOT.messages.get(i)) if i in BOT.messages else None for i in mids]
+
+        members._mt_get_messages = mt_with_deleted
+        # fresh container after deploy: startup recreates storage without waiting for a new member
+        cold_restart_members()
+        handlers._AUTO_DELETE_PENDING.clear()
+        handlers._auto_delete_state_message_id = None
+        await handlers.restore_pending_auto_deletes(BOT)
+        await members.restore_members(BOT, ARCHIVE)
+        _, new_ids = members.parse_description(BOT.description)
+        self.assertEqual(len(new_ids), 1)
+        self.assertNotEqual(new_ids, ids)
+        self.assertIn(new_ids[0], BOT.messages)
+        self.assertTrue(BOT.messages[new_ids[0]].startswith(members.MEMBERS_HEADER))
+        for uid in (ADMIN_CHAT_ID, 111, 222):
+            self.assertIn(uid, members._members)
+        _, remote, mode = await members._read_remote(BOT)
+        self.assertEqual(mode, "description")
+        for uid in (111, 222):
+            self.assertIn(uid, remote)
+        self.assertEqual(BOT.pinned, pinned_id)
+        self.assertIn((555, 9), handlers._AUTO_DELETE_PENDING)
+        self.assertIn([555, 9], [e[:2] for e in json.loads(BOT.messages[pinned_id].split("\n", 1)[1]) if isinstance(e, list)])
+
+    async def test_transient_read_failure_still_skips_save(self):
+        await members.restore_members(BOT, ARCHIVE)
+        members.note_user(111)
+        await members.flush_members(BOT)
+        _, ids = members.parse_description(BOT.description)
+        before = dict(BOT.messages)
+
+        async def mt_fail(archive_id, mids):
+            return None
+
+        members._mt_get_messages = mt_fail
+        members.note_user(333)
+        ok = await members._write_remote(BOT)
+        self.assertFalse(ok)
+        self.assertEqual(BOT.messages, before)
+        self.assertEqual(members.parse_description(BOT.description)[1], ids)
 
 
 if __name__ == "__main__":

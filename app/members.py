@@ -54,6 +54,7 @@ _lock: Optional[asyncio.Lock] = None
 _desc_supported = True
 _last_remote_mode = "none"
 _chunks_unreadable = False
+_chunks_missing = False  # read ok but storage message(s) deleted
 _pinned_blob_seen: Optional[str] = None  # آخرین blob اعضا که در پیام سنجاق‌شده دیده شد
 
 
@@ -247,8 +248,9 @@ async def _read_remote(bot) -> tuple[bool, dict, str]:
     except Exception as exc:
         logger.warning("Members: get_chat failed (%s)", type(exc).__name__)
         return False, {}, "none"
-    global _chunks_unreadable
+    global _chunks_unreadable, _chunks_missing
     _chunks_unreadable = False
+    _chunks_missing = False
     _, ids = parse_description(getattr(chat, "description", None))
     if ids:
         msgs = await _mt_get_messages(_archive_id, ids)
@@ -266,6 +268,14 @@ async def _read_remote(bot) -> tuple[bool, dict, str]:
                 if decoded or not blob:
                     _chunk_ids = list(ids)
                     return True, decoded, "description"
+            gone = sum(1 for msg in msgs if _message_gone(msg))
+            if gone or len(msgs) < len(ids):
+                # Read succeeded but storage message(s) were deleted: recreate from memory + pinned redundancy.
+                _chunks_missing = True
+                logger.warning("Members: %d storage message(s) deleted (ids %s); will recreate storage.", gone, ids)
+                _chunk_ids = list(ids)
+                pinned_blob = _pinned_blob_from_chat(chat)
+                return True, (decode_members(pinned_blob) if pinned_blob else {}), "missing"
             logger.warning("Members: chunk messages incomplete (%d ids); trying pinned fallback.", len(ids))
             _chunks_unreadable = True
         else:
@@ -280,6 +290,19 @@ async def _read_remote(bot) -> tuple[bool, dict, str]:
         _pinned_blob_seen = blob
         return True, decode_members(blob), "pinned"
     return True, {}, "none"
+
+
+def _message_gone(msg) -> bool:
+    """Deleted message: None or MessageEmpty."""
+    if msg is None:
+        return True
+    return type(msg).__name__ == "MessageEmpty"
+
+
+def _pinned_blob_from_chat(chat) -> Optional[str]:
+    pinned = getattr(chat, "pinned_message", None)
+    text = getattr(pinned, "text", None) if pinned is not None else None
+    return pinned_members_blob(text)
 
 
 def pinned_members_blob(text: Optional[str]) -> Optional[str]:
@@ -313,8 +336,8 @@ def note_pinned_text(text: Optional[str]) -> None:
 
 def pinned_extra_entries() -> list:
     """عنصری که نویسنده وضعیت حذف خودکار به آرایه JSON اضافه می‌کند (فقط در حالت پشتیبان)."""
-    if _last_remote_mode == "description":
-        return []
+    # Redundant copy: kept in the pinned auto-delete state even when the description storage is healthy,
+    # so deleting one members message does not lose the list. The dict element is ignored by auto-delete readers.
     if not _loaded:
         # هنوز فهرست بارگذاری نشده (مثلاً بازیابی حذف خودکار در شروع): blob موجود حفظ می‌شود.
         return [{"rsm": _pinned_blob_seen}] if _pinned_blob_seen else []
@@ -327,7 +350,7 @@ def pinned_extra_entries() -> list:
 
 
 async def _write_remote(bot) -> bool:
-    global _chunk_ids, _dirty, _last_remote_mode, _desc_supported
+    global _chunk_ids, _dirty, _last_remote_mode, _desc_supported, _chunks_missing
     if _archive_id is None or bot is None:
         return False
     async with _get_lock():
@@ -338,7 +361,7 @@ async def _write_remote(bot) -> bool:
         if not available:
             return False
         wrote = False
-        if _desc_supported and _chunks_unreadable and _chunk_ids:
+        if _desc_supported and _chunks_unreadable and not _chunks_missing and _chunk_ids:
             # فهرست ذخیره‌شده خوانده نشد: چیزی نمی‌نویسیم تا فهرست قبلی از دست نرود.
             logger.warning("Members: stored list unreadable; skipping save to avoid overwriting it.")
             _save_local()
@@ -348,16 +371,18 @@ async def _write_remote(bot) -> bool:
                 chat = await bot.get_chat(_archive_id)
                 base, ids = parse_description(getattr(chat, "description", None))
                 ids = ids or list(_chunk_ids)
+                recreate = _chunks_missing
                 payloads = chunk_payloads(_members)
-                new_ids = list(ids)
+                new_ids = [] if recreate else list(ids)
                 for idx, payload in enumerate(payloads):
                     if idx < len(new_ids):
                         try:
                             await bot.edit_message_text(chat_id=_archive_id, message_id=new_ids[idx], text=payload)
                         except Exception as exc:
-                            if "not modified" in str(exc).lower():
+                            low = str(exc).lower()
+                            if "not modified" in low:
                                 pass
-                            elif "not found" in str(exc).lower():
+                            elif "not found" in low or "message_id_invalid" in low or "message to edit" in low:
                                 msg = await bot.send_message(_archive_id, payload, disable_notification=True)
                                 new_ids[idx] = int(msg.message_id)
                             else:
@@ -367,6 +392,8 @@ async def _write_remote(bot) -> bool:
                         new_ids.append(int(msg.message_id))
                 # پیام‌های اضافه قبلی (اگر فهرست کوچک‌تر شد) فقط خالی نمی‌شوند؛ دست نمی‌خورند مگر برای علامت پایان.
                 used = new_ids[:len(payloads)]
+                if recreate:
+                    logger.info("Members: storage recreated in archive (messages %s, replaced deleted %s).", used, ids)
                 if used != ids:
                     desc = build_description(base, used)
                     if desc is None:
@@ -375,6 +402,8 @@ async def _write_remote(bot) -> bool:
                 _chunk_ids = used
                 _last_remote_mode = "description"
                 wrote = True
+                if recreate:
+                    _chunks_missing = False
             except Exception as exc:
                 logger.warning("Members: description/chunk save failed (%s: %s); using pinned fallback.",
                                type(exc).__name__, str(exc)[:150])
@@ -388,10 +417,28 @@ async def _write_remote(bot) -> bool:
             except Exception as exc:
                 logger.warning("Members: pinned fallback save failed (%s)", type(exc).__name__)
                 wrote = False
+        if wrote and _last_remote_mode == "description":
+            await _sync_pinned_redundancy(bot)
         if wrote:
             _dirty = False
         _save_local()
         return wrote
+
+
+async def _sync_pinned_redundancy(bot) -> None:
+    """Keep a redundant copy of the member list inside the pinned auto-delete state (only if changed)."""
+    try:
+        extra = pinned_extra_entries()
+        if not extra:
+            return
+        chat = await bot.get_chat(_archive_id)
+        current = _pinned_blob_from_chat(chat)
+        if current == extra[0]["rsm"]:
+            return
+        from app import handlers
+        await handlers._write_archive_auto_delete_state(bot)
+    except Exception as exc:
+        logger.info("Members: pinned redundancy sync skipped (%s)", type(exc).__name__)
 
 
 def _schedule_save() -> None:
