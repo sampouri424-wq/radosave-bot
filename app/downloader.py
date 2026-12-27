@@ -146,24 +146,92 @@ def normalize_video_quality(quality: str) -> str:
     return quality
 
 
-def _build_video_format(quality: str) -> str:
+def _fmt_short_side(f: dict) -> Optional[int]:
+    dims = [int(v) for v in (f.get("width"), f.get("height")) if isinstance(v, (int, float)) and v > 0]
+    return min(dims) if dims else None
+
+
+_fmt_compat_cache: dict = {}
+
+
+def _fmt_compat(f: dict) -> int:
+    """۱ اگر H.264 در mp4 باشد (پخش مطمئن در تلگرام)، وگرنه ۰. قبل از بیت‌ریت مقایسه می‌شود."""
+    vc = str(f.get("vcodec") or "").lower()
+    ext = str(f.get("ext") or "").lower()
+    return 1 if vc.startswith(("avc", "h264")) and ext in {"mp4", "m4v", ""} else 0
+
+
+def _fmt_rank(f: dict) -> tuple:
+    """برای انتخاب بهترین فرمت <= ۳۶۰: ضلع کوتاه بزرگ‌تر، بعد H.264/mp4، بعد بیت‌ریت."""
+    return (
+        _fmt_short_side(f) or 0,
+        _fmt_compat(f),
+        float(f.get("tbr") or f.get("vbr") or 0),
+        int(f.get("filesize") or f.get("filesize_approx") or 0),
+    )
+
+
+def _fmt_smallest_rank(f: dict) -> tuple:
+    """برای وقتی هیچ فرمتی <= ۳۶۰ نیست: ضلع کوتاه کوچک‌تر، بعد H.264/mp4."""
+    return (
+        _fmt_short_side(f) or 0,
+        -_fmt_compat(f),
+        float(f.get("tbr") or f.get("vbr") or 0),
+    )
+
+
+def select_360_formats(ctx):
+    """انتخاب‌گر فرمت yt-dlp برای ۳۶۰p بر اساس ضلع کوتاه min(width, height).
+
+    بهترین فرمت ویدیویی (فقط-ویدیو یا ترکیبی با صدا) که ضلع کوتاهش <= ۳۶۰ است انتخاب می‌شود؛
+    اگر هیچ‌کدام نبود، کوچک‌ترین فرمت ویدیویی موجود. بدون تبدیل مجدد.
+    """
+    formats = list(ctx.get("formats") or [])
+    videos = [f for f in formats if f.get("vcodec") != "none" and not f.get("has_drm")]
+    known = [f for f in videos if _fmt_short_side(f)]
+    if not videos:
+        return
+    fitting = [f for f in known if _fmt_short_side(f) <= 360]
+    if fitting:
+        chosen = max(fitting, key=_fmt_rank)
+    elif known:
+        chosen = min(known, key=_fmt_smallest_rank)
+    else:
+        chosen = videos[-1]
+    if chosen.get("acodec") != "none":
+        yield chosen
+        return
+    audios = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none" and not f.get("has_drm")]
+    if not audios:
+        yield chosen
+        return
+    audio = max(audios, key=lambda a: (
+        1 if a.get("ext") in {"m4a", "mp4"} else 0,
+        float(a.get("abr") or a.get("tbr") or 0),
+    ))
+    # همان ساختار ادغام داخلی yt-dlp: acodec از صدای انتخابی و protocol ترکیبی (https+https).
+    # اگر protocol فقط «https» بماند دانلود DASH اینستاگرام 403 می‌گیرد و به فال‌بک کیفیت اصلی می‌افتد.
+    from yt_dlp.utils import determine_protocol
+    merged = dict(chosen)
+    merged.update({
+        "requested_formats": [chosen, audio],
+        "format_id": f"{chosen.get('format_id')}+{audio.get('format_id')}",
+        "format": "+".join(str(x.get("format") or x.get("format_id")) for x in (chosen, audio)),
+        "ext": "mp4" if chosen.get("ext") == "mp4" and audio.get("ext") in {"m4a", "mp4"} else chosen.get("ext"),
+        "protocol": f"{determine_protocol(chosen)}+{determine_protocol(audio)}",
+        "acodec": audio.get("acodec"),
+        "abr": audio.get("abr"),
+        "asr": audio.get("asr"),
+        "audio_ext": audio.get("audio_ext") or audio.get("ext"),
+        "vcodec": chosen.get("vcodec"),
+        "video_ext": chosen.get("video_ext") or chosen.get("ext"),
+    })
+    yield merged
+
+
+def _build_video_format(quality: str):
     if normalize_video_quality(quality) == "360":
-        # ۳۶۰p بر اساس ضلع کوتاه (min(width, height)) تا ویدیوهای عمودی هم درست انتخاب شوند:
-        # بهترین فرمتی که ضلع کوتاهش <= ۳۶۰ است (عرض <= ۳۶۰ یا ارتفاع <= ۳۶۰)؛
-        # اگر چنین فرمتی نبود، کوچک‌ترین فرمت ویدیویی موجود (نه بهترین).
-        return (
-            # ارتفاع <= ۳۶۰ اول: برای ویدیوی افقی ضلع کوتاه همان ارتفاع است؛ اگر اول عرض <= ۳۶۰
-            # بیاید، نسخه‌های خیلی کوچک مثل 256x144 انتخاب می‌شوند.
-            "bestvideo[height<=360]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=360]+bestaudio/"
-            "bestvideo[width<=360]+bestaudio[ext=m4a]/"
-            "bestvideo[width<=360]+bestaudio/"
-            "best[height<=360][vcodec!=none]/"
-            "best[width<=360][vcodec!=none]/"
-            "worstvideo+bestaudio/"
-            "worstvideo/"
-            "worst[vcodec!=none]/worst"
-        )
+        return select_360_formats
     # کیفیت اصلی (بهترین کیفیت موجود)
     return (
         "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
@@ -591,7 +659,7 @@ def _abs_tikwm(u: Optional[str]) -> Optional[str]:
     return u
 
 
-def tiktok_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
+def tiktok_fallback(url: str, output_dir: Path, quality: str = "best") -> Optional[DownloadResult]:
     """دانلود تیک‌تاک (ویدیو بدون واترمارک/HD یا اسلاید عکس) از طریق tikwm."""
     output_dir.mkdir(parents=True, exist_ok=True)
     data = _tikwm_lookup(url)
@@ -630,7 +698,9 @@ def tiktok_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
             logger.info("TikTok fallback via tikwm succeeded for %s (%d photos).", vid, len(items))
             return DownloadResult(items, title)
         return None
-    for key in ("hdplay", "play", "wmplay"):
+    # ۳۶۰p: نسخه‌ی کوچک‌تر «play» اگر موجود باشد؛ کیفیت اصلی: «hdplay» اول
+    order = ("play", "hdplay", "wmplay") if normalize_video_quality(quality) == "360" else ("hdplay", "play", "wmplay")
+    for key in order:
         vurl = _abs_tikwm(data.get(key))
         if not vurl:
             continue
@@ -1025,11 +1095,11 @@ def threads_cookie_free_fallback(url: str, output_dir: Path) -> Optional[Downloa
     return None
 
 
-def _platform_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
+def _platform_fallback(url: str, output_dir: Path, quality: str = "best") -> Optional[DownloadResult]:
     if is_instagram_url(url):
         return instagram_cookie_free_fallback(url, output_dir)
     if is_tiktok_url(url):
-        return tiktok_fallback(url, output_dir)
+        return tiktok_fallback(url, output_dir, quality)
     if is_threads_url(url):
         return threads_cookie_free_fallback(url, output_dir)
     return None
@@ -2524,7 +2594,7 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
             raise
         logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
         try:
-            result = _platform_fallback(url, output_dir)
+            result = _platform_fallback(url, output_dir, quality)
         except PostUnavailableError:
             raise
         if result:
@@ -2810,7 +2880,7 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
             raise
         else:
                 logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
-                result = _platform_fallback(url, output_dir)
+                result = _platform_fallback(url, output_dir, quality)
                 if not result:
                     raise
                 title = result.title

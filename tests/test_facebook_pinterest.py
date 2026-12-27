@@ -367,9 +367,7 @@ class FacebookDownloadTests(unittest.TestCase):
         # منوی جدید: فقط ۳۶۰p و کیفیت اصلی؛ 480 قدیمی به ۳۶۰ و 720/1080 به کیفیت اصلی نگاشت می‌شوند
         for q in ("360", "480"):
             fmt = downloader._build_video_format(q)
-            self.assertIn("height<=360", fmt)
-            self.assertIn("width<=360", fmt)
-            self.assertIn("worstvideo", fmt)
+            self.assertTrue(callable(fmt), "360p uses a short-side format selector")
         for q in ("best", "720", "1080"):
             self.assertNotIn("<=360", downloader._build_video_format(q))
             self.assertIn("bestvideo", downloader._build_video_format(q))

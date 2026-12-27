@@ -27,8 +27,7 @@ check("360 stays", n("360") == "360")
 check("best stays", n("best") == "best")
 check("audio stays", n("audio") == "audio")
 fmt = downloader._build_video_format("360")
-check("height before width", fmt.index("height<=360") < fmt.index("width<=360"))
-check("no re-encode selector", "worstvideo" in fmt)
+check("360 uses callable selector", callable(fmt) and fmt is downloader.select_360_formats)
 vids = [{"url": "a", "height": 1280, "width": 720, "hls": False}, {"url": "b", "height": 640, "width": 360, "hls": False}]
 check("pinterest/fb vertical 360 picks 360x640", _pick_video(vids, "360")["url"] == "b")
 check("pinterest/fb vertical best picks 720x1280", _pick_video(vids, "best")["url"] == "a")
@@ -42,6 +41,35 @@ inv = {"adaptiveFormats": [
 check("invidious 360", downloader._inv_video_candidates(inv, "360")[0]["qualityLabel"] == "360p")
 check("short side helper", handlers._short_side({"width": 720, "height": 1280}) == 720 and handlers._short_side({"width": 640, "height": 360}) == 360)
 check("cobalt 360", "360" in downloader._COBALT_QUALITY_LADDER)
+import yt_dlp  # noqa: E402
+
+def _v(fid, w, h, acodec="none", tbr=100, vc="avc1", ext="mp4"):
+    return {"format_id": fid, "width": w, "height": h, "vcodec": vc, "acodec": acodec, "ext": ext,
+            "tbr": tbr, "url": "http://x/" + fid, "protocol": "https"}
+
+_A = {"format_id": "a", "vcodec": "none", "acodec": "mp4a", "ext": "m4a", "abr": 128, "url": "http://x/a", "protocol": "https"}
+
+def _pick(fmts):
+    with yt_dlp.YoutubeDL({"quiet": True, "format": downloader.select_360_formats}) as y:
+        sel = list(y.format_selector({"formats": fmts, "has_merged_format": False, "incomplete_formats": False}))
+    return sel[0] if sel else {}
+
+sel = _pick([_v("144", 256, 144), _v("360", 640, 360), _v("720", 1280, 720), _A])
+check("landscape picks 640x360", (sel.get("width"), sel.get("height")) == (640, 360))
+check("merged dict has acodec+protocol", sel.get("acodec") == "mp4a" and sel.get("protocol") == "https+https")
+sel = _pick([_v("144", 144, 256), _v("360", 360, 640), _v("720", 720, 1280), _A])
+check("portrait picks 360x640", (sel.get("width"), sel.get("height")) == (360, 640))
+sel = _pick([_v("180", 180, 320), _v("144", 144, 256), _v("c360", 360, 640, "aac"), _v("720", 720, 1280), _A])
+check("portrait with tiny formats picks 360x640", (sel.get("width"), sel.get("height")) == (360, 640))
+sel = _pick([_v("av1", 640, 360, tbr=900, vc="av01"), _v("h264", 640, 360, tbr=500), _A])
+check("same short side prefers H.264", sel.get("format_id", "").startswith("h264"))
+sel = _pick([_v("240", 426, 240), _v("c360", 640, 360, "aac"), _A])
+check("combined 360 beats video-only 240", (sel.get("width"), sel.get("height")) == (640, 360))
+sel = _pick([_v("480", 854, 480), _v("720", 1280, 720), _A])
+check("landscape none<=360 -> smallest", (sel.get("width"), sel.get("height")) == (854, 480))
+sel = _pick([_v("480", 480, 854), _v("720", 720, 1280), _A])
+check("portrait none<=360 -> smallest", (sel.get("width"), sel.get("height")) == (480, 854))
+
 failed = [n for n, ok in checks if not ok]
 for n, ok in checks: print(("PASS " if ok else "FAIL ") + n)
 print(f"{len(checks)-len(failed)}/{len(checks)} passed")
