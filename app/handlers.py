@@ -1769,7 +1769,60 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
         raise
     return ticket, False
 
+# ---------- محدودیت دانلود هر کاربر ----------
+_active_user_downloads: set = set()
+
+
+def _begin_user_download(user_id) -> bool:
+    """True اگر اسلات گرفته شد؛ False اگر این کاربر همین حالا دانلودی در صف یا در حال انجام دارد."""
+    if not user_id:
+        return True
+    if user_id in _active_user_downloads:
+        return False
+    _active_user_downloads.add(user_id)
+    return True
+
+
+def _end_user_download(user_id) -> None:
+    if user_id:
+        _active_user_downloads.discard(user_id)
+
+
+async def _tell_user_download_busy(query, lang: str) -> None:
+    text = t(lang, "download_busy_user")
+    if isinstance(query, _MessageQuery):
+        # دانلود مستقیم (استوری اینستاگرام / پینترست): پیام وضعیت به متن انتظار تغییر می‌کند.
+        await safe_edit_message_text(query, text)
+        return
+    # دکمه‌ها: هشدار روی صفحه تا پیام دانلود در حال انجام دست نخورد.
+    try:
+        await _safe_answer_query(query, text, show_alert=True)
+    except TelegramError as exc:
+        logger.info("Per-user limit alert failed (%s)", str(exc)[:120])
+
+
 async def _process_download(
+    query,
+    context: ContextTypes.DEFAULT_TYPE,
+    url: str,
+    media_type: str,
+    quality: str,
+    lang: str,
+) -> None:
+    # محدودیت هر کاربر: فقط یک دانلود در صف یا در حال انجام. اسلات همین‌جا گرفته می‌شود
+    # (بدون await بین بررسی و ثبت) و در finally همیشه آزاد می‌شود.
+    limit_user_id = getattr(getattr(query, "from_user", None), "id", None)
+    if not _begin_user_download(limit_user_id):
+        logger.info("Per-user limit: user %s already has a download queued or running; rejected %s", limit_user_id, url)
+        await _tell_user_download_busy(query, lang)
+        return
+    try:
+        await _process_download_inner(query, context, url, media_type, quality, lang)
+    finally:
+        _end_user_download(limit_user_id)
+
+
+async def _process_download_inner(
     query,
     context: ContextTypes.DEFAULT_TYPE,
     url: str,
