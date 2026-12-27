@@ -201,6 +201,8 @@ def classify_failure(exc: Optional[BaseException], reason_key: str = "") -> tupl
     if exc is None:
         return "error", reason_key or "unknown"
     name = type(exc).__name__
+    if name == "DrmProtectedError" or "drm protected" in str(exc).lower():
+        return "user", "drm_protected"
     if name == "StoryUnavailableError":
         reason = getattr(exc, "reason", "failed")
         if reason in _STORY_USER_REASONS:

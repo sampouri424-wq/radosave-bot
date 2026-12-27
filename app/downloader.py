@@ -21,6 +21,49 @@ from app.config import (COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, cookies
 
 logger = logging.getLogger("tg-downloader-bot.downloader")
 
+
+class DrmProtectedError(BaseException):
+    """محتوای قفل‌شده با DRM (پیام yt-dlp: This video is DRM protected).
+
+    از BaseException ارث می‌برد تا مسیرهای جایگزین عمومی (`except Exception`) آن را
+    نبلعند و منبع دیگری جای ترک قفل‌شده را نگیرد. دلیل DRM تا هندلر حفظ می‌شود.
+    """
+
+
+def is_drm_error(exc: BaseException | None) -> bool:
+    """True اگر خود خطا یا علت زنجیره‌ای آن DRM باشد."""
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, DrmProtectedError) or "drm protected" in str(cur).lower():
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _drm_from(exc: BaseException) -> DrmProtectedError:
+    err = DrmProtectedError(str(exc) or "This video is DRM protected")
+    err.__cause__ = exc
+    return err
+
+
+_orig_extract_info = yt_dlp.YoutubeDL.extract_info
+
+
+def _extract_info_preserve_drm(self, *args, **kwargs):
+    try:
+        return _orig_extract_info(self, *args, **kwargs)
+    except Exception as exc:
+        if is_drm_error(exc):
+            raise _drm_from(exc)
+        raise
+
+
+if getattr(yt_dlp.YoutubeDL.extract_info, "_radosave_drm", False) is not True:
+    _extract_info_preserve_drm._radosave_drm = True
+    yt_dlp.YoutubeDL.extract_info = _extract_info_preserve_drm
+
 from app.fb_pinterest import (  # noqa: E402  (تشخیص لینک فیسبوک و پینترست)
     is_facebook_url,
     is_pinterest_url,
@@ -2650,9 +2693,13 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
     _cobalt_tls.rate_limited = False
     try:
         return _download_video_impl(url, output_dir, quality, user_id)
+    except DrmProtectedError:
+        raise
     except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError, SpotifyUnsupportedError, SpotifyNotFoundError):
         raise
     except Exception as exc:
+        if is_drm_error(exc):
+            raise _drm_from(exc)
         _reraise_if_cobalt_rate_limited(url, exc)
         raise
 
@@ -2661,8 +2708,12 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
     _cobalt_tls.rate_limited = False
     try:
         return _download_audio_impl(url, output_dir, as_voice, user_id)
+    except DrmProtectedError:
+        raise
     except (CobaltRateLimitError, PhotoOnlyError, PostUnavailableError, SpotifyUnsupportedError, SpotifyNotFoundError):
         raise
     except Exception as exc:
+        if is_drm_error(exc):
+            raise _drm_from(exc)
         _reraise_if_cobalt_rate_limited(url, exc)
         raise

@@ -40,6 +40,8 @@ from app.downloader import (
     VIDEO_EXTS,
     DownloadResult,
     PhotoOnlyError,
+    DrmProtectedError,
+    is_drm_error,
     CobaltRateLimitError,
     PostUnavailableError,
     user_cookies_path,
@@ -1062,19 +1064,41 @@ async def safe_edit_message_text(query, text: str, **kwargs) -> None:
 _EXPIRED_QUERY_MARKERS = ("query is too old", "query id is invalid", "response timeout expired")
 
 
+_ANSWER_RETRY_DELAYS = (0.3, 0.7)  # دو تلاش کوتاه بعد از قطعی لحظه‌ای اتصال تلگرام
+
+
 async def _safe_answer_query(query, *args, **kwargs) -> bool:
     """query.answer که خطای کلیک‌های منقضی‌شده (مثلاً کلیک هنگام خواب/بیدار شدن سرور رندر)
     را نادیده می‌گیرد تا handle_callback متوقف نشود و کار دکمه (ویرایش منو، دانلود و ...) انجام شود.
+    قطعی لحظه‌ای شبکه (NetworkError/TimedOut، مثل httpx.ConnectError) دو بار کوتاه دوباره تلاش می‌شود؛
+    اگر باز هم نشد فقط هشدار لاگ می‌شود و کار دکمه ادامه پیدا می‌کند.
     True اگر پاسخ با موفقیت ارسال شد."""
-    try:
-        await query.answer(*args, **kwargs)
-        return True
-    except BadRequest as exc:
-        msg = str(exc).lower()
-        if any(marker in msg for marker in _EXPIRED_QUERY_MARKERS):
-            logger.info("Ignored expired callback query answer: %s", exc)
-            return False
-        raise
+    attempt = 0
+    while True:
+        try:
+            await query.answer(*args, **kwargs)
+            return True
+        except BadRequest as exc:
+            # در python-telegram-bot نسخه ۲۲، BadRequest زیرمجموعه‌ی NetworkError است.
+            msg = str(exc).lower()
+            if any(marker in msg for marker in _EXPIRED_QUERY_MARKERS):
+                logger.info("Ignored expired callback query answer: %s", exc)
+                return False
+            raise
+        except (NetworkError, TimedOut) as exc:
+            if attempt >= len(_ANSWER_RETRY_DELAYS):
+                logger.warning(
+                    "Callback answer failed after %d retries (%s: %s); continuing button action.",
+                    attempt, type(exc).__name__, str(exc)[:150],
+                )
+                return False
+            delay = _ANSWER_RETRY_DELAYS[attempt]
+            attempt += 1
+            logger.info(
+                "Callback answer transient error (%s: %s); retry %d in %.1fs",
+                type(exc).__name__, str(exc)[:100], attempt, delay,
+            )
+            await asyncio.sleep(delay)
 
 
 def is_authorized(user_id: Optional[int]) -> bool:
@@ -2038,12 +2062,19 @@ async def _process_download(
             "highlight": "err_story_highlight",
         }.get(exc.reason, "err_story_unavailable")
         await safe_edit_message_text(query, t(lang, key))
+    except DrmProtectedError as exc:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", exc)
+        logger.info("DRM-protected content, not downloadable: %s (%s)", url, str(exc)[:160])
+        await safe_edit_message_text(query, t(lang, "err_drm"))
     except yt_dlp.utils.DownloadError as exc:
         if not queue_ok:
             request_monitor.safe(monitor, "report_failure", exc)
         logger.warning("yt-dlp DownloadError for %s: %s", url, exc)
         err_text = str(exc).lower()
-        if "private" in err_text or "login" in err_text or "sign in" in err_text:
+        if "drm protected" in err_text:
+            user_err = t(lang, "err_drm")
+        elif "private" in err_text or "login" in err_text or "sign in" in err_text:
             user_err = t(lang, "err_private")
         elif "file is larger than max-filesize" in err_text:
             user_err = t(lang, "err_max_size")
@@ -2056,10 +2087,16 @@ async def _process_download(
         logger.error("ffmpeg timeout for %s", url)
         await safe_edit_message_text(query, t(lang, "err_timeout"))
     except Exception as exc:
-        if not queue_ok:
-            request_monitor.safe(monitor, "report_failure", exc)
-        logger.exception("Unexpected error processing %s: %s", url, exc)
-        await safe_edit_message_text(query, t(lang, "err_unexpected"))
+        if is_drm_error(exc):
+            if not queue_ok:
+                request_monitor.safe(monitor, "report_failure", exc)
+            logger.info("DRM-protected content, not downloadable: %s (%s)", url, str(exc)[:160])
+            await safe_edit_message_text(query, t(lang, "err_drm"))
+        else:
+            if not queue_ok:
+                request_monitor.safe(monitor, "report_failure", exc)
+            logger.exception("Unexpected error processing %s: %s", url, exc)
+            await safe_edit_message_text(query, t(lang, "err_unexpected"))
     finally:
         request_monitor.safe(monitor, "finish", queue_ok)
         if queue_ticket is not None:
