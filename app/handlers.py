@@ -1961,7 +1961,7 @@ async def _try_use_prefetch(
             context.bot, url, media_type, quality, getattr(query, "from_user", None),
             queue_wait=0.0,
         )
-        progress = ProgressReporter(query, lang, entry.tmp_dir)
+        progress = ProgressReporter(query, lang, entry.tmp_dir, show_progress=is_youtube_url(url))
         progress.monitor = monitor
         progress.start()
         adopted_ticket = None
@@ -2228,7 +2228,7 @@ async def _process_download_inner(
             else:
                 job = jobstate.start_job(tmp_dir, req_user_id, url)
                 job.set_stage("downloading")
-                progress = ProgressReporter(query, lang, tmp_dir)
+                progress = ProgressReporter(query, lang, tmp_dir, show_progress=is_youtube_url(url))
                 progress.monitor = monitor
                 progress.start()
                 try:

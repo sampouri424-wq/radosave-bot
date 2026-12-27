@@ -180,8 +180,11 @@ class ProgressReporter:
     """Collects progress from download threads and edits the status message in place."""
 
     def __init__(self, query, lang: str, directory, loop: Optional[asyncio.AbstractEventLoop] = None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, show_progress: bool = True):
         self.query = query
+        # show_progress=False keeps collecting progress (monitor size, watchdog/size
+        # checks) but never edits the status message. Used for every platform except YouTube.
+        self.show_progress = show_progress
         self.lang = lang
         self.directory = _key(directory)
         self.loop = loop
@@ -368,6 +371,8 @@ class ProgressReporter:
 
     # ---------- output ----------
     async def maybe_edit(self) -> bool:
+        if not self.show_progress:
+            return False
         async with self.lock:
             if self.closed:
                 return False
