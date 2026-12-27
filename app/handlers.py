@@ -1,4 +1,5 @@
 import asyncio
+import html
 import threading
 import time
 from collections import OrderedDict
@@ -63,6 +64,8 @@ from app import mtproto_uploader
 from app.youtube_queue import QueueFullError, download_queue, is_cobalt_backed_url
 from app import monitor as request_monitor
 from app.keyboards import (
+    PLATFORM_CUSTOM_EMOJI,
+    PLATFORM_CUSTOM_EMOJI_ALT,
     audio_only_keyboard,
     force_join_keyboard,
     back_to_menu_keyboard,
@@ -975,6 +978,47 @@ async def tg_retry(factory, what: str = "telegram call"):
             await asyncio.sleep(delay)
 
 
+def platform_prompt_texts(lang: str, platform: str) -> tuple[str, Optional[str]]:
+    """متن درخواست لینک بعد از انتخاب پلتفرم: (متن ساده، نسخه HTML با لوگوی custom emoji یا None).
+
+    لوگوی custom emoji همان لوگوی دکمه همان پلتفرم در منو است (PLATFORM_CUSTOM_EMOJI) و جای ایموجی
+    یونیکد اول متن (مثلاً 📌 پینترست) می‌نشیند. اگر تلگرام custom emoji را رد کند، متن ساده نمایش داده می‌شود.
+    """
+    if platform == "pinterest":
+        plain = t(lang, "send_link_prompt_pinterest")
+    else:
+        plain = t(lang, "send_link_prompt", platform=t(lang, f"plat_{platform}"))
+    emoji_id = PLATFORM_CUSTOM_EMOJI.get(platform)
+    label = t(lang, f"plat_{platform}")
+    if not emoji_id or " " not in label:
+        return plain, None
+    lead, name = label.split(" ", 1)
+    if not plain.startswith(lead + " "):
+        return plain, None
+    rest = plain[len(lead):]
+    alt = PLATFORM_CUSTOM_EMOJI_ALT.get(platform) or lead
+    rich = f'<tg-emoji emoji-id="{html.escape(str(emoji_id), quote=True)}">{html.escape(alt)}</tg-emoji>' + html.escape(rest)
+    return plain, rich
+
+
+async def edit_platform_prompt(query, lang: str, platform: str, **kwargs) -> None:
+    """نمایش «… انتخاب شد» با لوگوی custom emoji پلتفرم؛ در صورت رد شدن توسط تلگرام، متن ساده."""
+    plain, rich = platform_prompt_texts(lang, platform)
+    if rich is not None:
+        try:
+            await tg_retry(
+                lambda: query.edit_message_text(rich, parse_mode="HTML", **kwargs), "edit_message_text"
+            )
+            return
+        except BadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            logger.info("Platform prompt with custom emoji failed (%s); falling back to plain text", str(exc)[:150])
+        except TelegramError as exc:
+            logger.info("Platform prompt with custom emoji failed (%s); falling back to plain text", str(exc)[:150])
+    await safe_edit_message_text(query, plain, **kwargs)
+
+
 async def safe_edit_message_text(query, text: str, **kwargs) -> None:
     """edit_message_text که خطای بی‌خطر «Message is not modified» را نادیده می‌گیرد."""
     try:
@@ -1373,15 +1417,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if user_id:
             flow_store.set_platform(user_id, platform)
         await _safe_answer_query(query)
-        if platform == "pinterest":
-            prompt = t(lang, "send_link_prompt_pinterest")
-        else:
-            prompt = t(lang, "send_link_prompt", platform=t(lang, f"plat_{platform}"))
-        await safe_edit_message_text(
-            query,
-            prompt,
-            reply_markup=link_prompt_keyboard(lang),
-        )
+        await edit_platform_prompt(query, lang, platform, reply_markup=link_prompt_keyboard(lang))
         return
 
     # دکمه‌های «🔙 بازگشت»

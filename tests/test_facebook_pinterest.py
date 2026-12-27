@@ -662,7 +662,7 @@ class PinterestDirectFlowTests(unittest.TestCase):
                                      effective_chat=SimpleNamespace(id=uid))
             asyncio.run(handlers.handle_callback(update, self.ctx))
             prompt = status.edits[-1]
-            self.assertEqual(prompt, t(lang, "send_link_prompt_pinterest"))
+            self.assertEqual(prompt, handlers.platform_prompt_texts(lang, "pinterest")[1])  # لوگوی custom emoji پینترست
             self.assertIn("Pinterest" if lang == "en" else "پینترست", prompt)
             self.assertIn("GIF", prompt)
             for bad in ("MP3", "mp3", "ویس", "Voice", "موزیک"):
@@ -678,7 +678,7 @@ class PinterestDirectFlowTests(unittest.TestCase):
         asyncio.run(handlers.handle_callback(
             SimpleNamespace(callback_query=q, effective_user=user, effective_message=status,
                             effective_chat=SimpleNamespace(id=uid)), self.ctx))
-        self.assertEqual(status.edits[-1], t("fa", "send_link_prompt", platform=t("fa", "plat_facebook")))
+        self.assertEqual(status.edits[-1], handlers.platform_prompt_texts("fa", "facebook")[1])  # لوگوی custom emoji فیسبوک
 
 
 # ---------------- Facebook share links that hit the login wall ----------------

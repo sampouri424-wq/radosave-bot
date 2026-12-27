@@ -45,6 +45,20 @@ UI_CUSTOM_EMOJI = {
 }
 
 
+# ایموجی جایگزین داخل تگ <tg-emoji> در متن پیام: همان مقدار فیلد emoji خود استیکر custom emoji
+# (با getCustomEmojiStickers خوانده شد). طبق Bot API محتوای تگ باید یک ایموجی معتبر باشد.
+PLATFORM_CUSTOM_EMOJI_ALT = {
+    "instagram": "📱",
+    "tiktok": "📱",
+    "youtube": "📱",
+    "threads": "📱",
+    "x": "📱",
+    "soundcloud": "📱",
+    "spotify": "🎵",
+    "facebook": "📘",
+    "pinterest": "📌",
+}
+
 def _platform_button(lang: str, platform: str) -> InlineKeyboardButton:
     """دکمه پلتفرم با لوگوی پریمیوم کنار اسم؛ ایموجی یونیکد اول متن حذف می‌شود تا دو ایموجی کنار هم نیفتد."""
     label = t(lang, f"plat_{platform}")
