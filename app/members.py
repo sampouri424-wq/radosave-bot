@@ -553,12 +553,15 @@ async def _edit_members_file(bot, mid: int, payload: bytes) -> str:
     """ویرایش فایل در جای خودش. نتیجه: ok | missing | failed"""
     if _file_payload_written.get(mid) == payload:
         return "ok"
-    from telegram import InputMediaDocument
+    from telegram import InputFile, InputMediaDocument
     try:
         await bot.edit_message_media(
             chat_id=_archive_id,
             message_id=mid,
-            media=InputMediaDocument(media=_members_document(payload), caption=MEMBERS_HEADER),
+            # attach=True لازم است؛ InputFile ساده در editMessageMedia خطای «media not found» می‌دهد
+            media=InputMediaDocument(
+                media=InputFile(io.BytesIO(payload), filename=MEMBERS_FILE_NAME, attach=True), caption=MEMBERS_HEADER
+            ),
         )
         _file_payload_written[mid] = payload
         return "ok"
@@ -567,7 +570,7 @@ async def _edit_members_file(bot, mid: int, payload: bytes) -> str:
         if "not modified" in low:
             _file_payload_written[mid] = payload
             return "ok"
-        if "not found" in low or "message_id_invalid" in low or "message to edit" in low:
+        if "message to edit not found" in low or "message_id_invalid" in low:
             return "missing"
         logger.warning("Members: editing members file %s failed (%s: %s)", mid, type(exc).__name__, str(exc)[:150])
         return "failed"

@@ -164,6 +164,21 @@ async def main():
     import yt_dlp
     import app.downloader  # noqa: F401  (installs the hook)
     check(getattr(yt_dlp.YoutubeDL.__init__, "_radosave_progress", False), "yt-dlp progress hook installed")
+    # ---- Cobalt Estimated-Content-Length feeds the percentage ----
+    import io as _io
+    from app import downloader as _dl
+    class _Resp(_io.BytesIO):
+        headers = {"Transfer-Encoding": "chunked", "Estimated-Content-Length": str(40 * P.MB)}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    class _Opener:
+        def open(self, req, timeout=None): return _Resp(b"\x00" * (10 * P.MB))
+    seen_totals = []
+    with __import__("unittest.mock", fromlist=["patch"]).patch.object(_dl.urllib.request, "build_opener", lambda *a, **k: _Opener()), \
+         __import__("unittest.mock", fromlist=["patch"]).patch.object(_dl, "bridge_progress", lambda dest, done, total: seen_totals.append(total)):
+        _dl._download_bridge_file("https://example/tunnel", tmp / "est.mp4")
+    check(seen_totals and all(x == 40 * P.MB for x in seen_totals), "Estimated-Content-Length used as total when Content-Length missing")
+
     print("ALL PASSED")
 
 

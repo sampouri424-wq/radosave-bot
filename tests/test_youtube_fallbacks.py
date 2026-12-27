@@ -86,13 +86,28 @@ class CobaltFailoverTests(unittest.TestCase):
         self.assertNotIn(A, self.calls, "host that just returned 502 must be skipped")
         self.assertEqual(self.calls, [B])
 
-    def test_all_hosts_in_cooldown_skips_cobalt_without_calls(self):
+    def test_all_hosts_in_cooldown_are_retried_anyway(self):
+        # یک خطای گذرا نباید Cobalt را برای درخواست‌های بعدی (تا پایان cooldown) کاملاً کنار بگذارد
         for api in (A, B):
             downloader._cobalt_mark_failed(api)
-        with patch.object(downloader, "_cobalt_try_one", side_effect=AssertionError("should not be called")):
-            with self.assertRaises(RuntimeError) as cm:
-                downloader._cobalt_fetch(YT, Path(tempfile.mkdtemp()), "video", "720")
-        self.assertIn("cooldown", str(cm.exception))
+        fake = self._fake_try(set(), lambda api: None)
+        with patch.object(downloader, "_cobalt_try_one", side_effect=fake):
+            path, _ = downloader._cobalt_fetch(YT, Path(tempfile.mkdtemp()), "video", "720")
+        self.assertTrue(path.exists())
+        self.assertTrue(self.calls, "cooling hosts must still be tried when all are in cooldown")
+
+    def test_single_host_in_cooldown_is_retried(self):
+        self.p_apis.stop()
+        try:
+            with patch.object(downloader, "_ordered_cobalt_apis", return_value=(A,)):
+                downloader._cobalt_mark_failed(A)
+                fake = self._fake_try(set(), lambda api: None)
+                with patch.object(downloader, "_cobalt_try_one", side_effect=fake):
+                    path, _ = downloader._cobalt_fetch(YT, Path(tempfile.mkdtemp()), "video", "720")
+                self.assertTrue(path.exists())
+                self.assertIn(A, self.calls)
+        finally:
+            self.p_apis.start()
 
     def test_cooldown_expires(self):
         downloader._cobalt_mark_failed(A)

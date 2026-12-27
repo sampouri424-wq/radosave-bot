@@ -1442,6 +1442,11 @@ def _download_bridge_file(url: str, dest: Path, timeout: Optional[float] = None)
             cl = resp.headers.get("Content-Length")
             if cl and not resp.headers.get("Content-Encoding"):
                 expected = int(cl)
+            if not expected:
+                # تونل Cobalt معمولاً chunked است و حجم را فقط تقریبی در Estimated-Content-Length می‌فرستد
+                est = resp.headers.get("Estimated-Content-Length")
+                if est and int(est) > 0:
+                    expected = int(est)
         except Exception:
             expected = None
         while True:
@@ -1541,9 +1546,11 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
     ranked = _cobalt_ranked_apis()
     healthy = [a for a in ranked if not _cobalt_in_cooldown(a)]
     if ranked and not healthy:
-        # همه‌ی میزبان‌ها اخیراً خطا داده‌اند: بدون معطلی به لایه‌ی بعدی (Invidious / yt-dlp) می‌رویم
-        logger.info("Cobalt: all %d instance(s) are in cooldown; skipping Cobalt for %s.", len(ranked), url)
-        raise RuntimeError("cobalt bridge skipped: all instances in cooldown")
+        # همه‌ی میزبان‌ها در cooldown هستند. قبلاً Cobalt کلاً رد می‌شد و چون فقط یک نمونه تنظیم شده،
+        # یک خطای گذرا (فایل خالی/۵۰۲) باعث می‌شد ۴ دقیقه همه‌ی درخواست‌های یوتیوب بدون Cobalt شکست بخورند.
+        # حالا همان نمونه‌ها دوباره امتحان می‌شوند (خطاهای Cobalt معمولاً در چند ثانیه برمی‌گردند).
+        logger.info("Cobalt: all %d instance(s) are in cooldown; retrying them anyway for %s.", len(ranked), url)
+        healthy = list(ranked)
     if len(healthy) < len(ranked):
         skipped = [_cobalt_host(a) for a in ranked if a not in healthy]
         logger.info("Cobalt: skipping instance(s) in cooldown %s for %s.", ", ".join(skipped), url)

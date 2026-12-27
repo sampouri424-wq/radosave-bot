@@ -474,5 +474,39 @@ class MemberTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(members.parse_storage_pointers(BOT.description)[1], ids)
 
 
+class MembersFileEditTests(unittest.IsolatedAsyncioTestCase):
+    async def test_edit_uses_attach_input_file(self):
+        seen = {}
+
+        class B:
+            async def edit_message_media(self, media, chat_id=None, message_id=None, **kw):
+                seen["media"] = media.media
+                return SimpleNamespace(message_id=message_id)
+
+        members._archive_id = ARCHIVE
+        members._file_payload_written.pop(44, None)
+        res = await members._edit_members_file(B(), 44, b"payload-bytes")
+        self.assertEqual(res, "ok")
+        m = seen["media"]
+        self.assertIsNotNone(getattr(m, "attach_name", None), "edit media must be an attach InputFile")
+        self.assertTrue(str(m.attach_uri).startswith("attach://"))
+        self.assertEqual(bytes(m.input_file_content), b"payload-bytes")
+
+    async def test_media_not_found_is_not_treated_as_deleted(self):
+        class B:
+            async def edit_message_media(self, media, chat_id=None, message_id=None, **kw):
+                raise BadRequest("Can't parse inputmedia: media not found")
+
+        members._archive_id = ARCHIVE
+        members._file_payload_written.pop(45, None)
+        self.assertEqual(await members._edit_members_file(B(), 45, b"x"), "failed")
+
+        class C:
+            async def edit_message_media(self, media, chat_id=None, message_id=None, **kw):
+                raise BadRequest("Message to edit not found")
+
+        self.assertEqual(await members._edit_members_file(C(), 46, b"x"), "missing")
+
+
 if __name__ == "__main__":
     unittest.main()
