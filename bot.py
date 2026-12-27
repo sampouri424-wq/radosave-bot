@@ -24,6 +24,7 @@ from app.handlers import (
     help_command,
     lang_command,
     precache_command,
+    flush_auto_delete_state,
     restore_pending_auto_deletes,
     setcookies_command,
     start_command,
@@ -243,7 +244,7 @@ async def run_webhook(base_url: str) -> None:
         await application.start()
         started = True
         try:
-            restore_pending_auto_deletes(application.bot)
+            await restore_pending_auto_deletes(application.bot)
         except Exception as exc:
             logger.warning("Auto-delete restore failed: %s", type(exc).__name__)
 
@@ -264,6 +265,12 @@ async def run_webhook(base_url: str) -> None:
             await runner.cleanup()
         except Exception as exc:
             logger.warning("HTTP server cleanup error: %s", type(exc).__name__)
+        if initialized:
+            try:
+                # قبل از توقف کانتینر، وضعیت حذف خودکار در پیام سنجاق‌شده آرشیو نوشته شود.
+                await flush_auto_delete_state(application.bot)
+            except Exception as exc:
+                logger.warning("Auto-delete state flush failed: %s", type(exc).__name__)
         if started:
             try:
                 await application.stop()
@@ -291,11 +298,19 @@ def main() -> None:
     logger.info("Bot started and polling...")
     async def _post_init(application):
         try:
-            restore_pending_auto_deletes(application.bot)
+            await restore_pending_auto_deletes(application.bot)
         except Exception as exc:
             logger.warning("Auto-delete restore failed: %s", type(exc).__name__)
 
+    async def _post_stop(application):
+        try:
+            # post_stop قبل از shutdown اجرا می‌شود، پس bot هنوز می‌تواند درخواست بفرستد.
+            await flush_auto_delete_state(application.bot)
+        except Exception as exc:
+            logger.warning("Auto-delete state flush failed: %s", type(exc).__name__)
+
     app.post_init = _post_init
+    app.post_stop = _post_stop
     app.run_polling(drop_pending_updates=True)
 
 

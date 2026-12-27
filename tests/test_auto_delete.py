@@ -227,7 +227,7 @@ async def unit():
     saved = json.loads(handlers._auto_delete_state_path().read_text())
     check("cancelled (shutdown) task stays persisted", any(e[0] == 333 and e[1] == 47 for e in saved))
     handlers._AUTO_DELETE_PENDING.clear()
-    restored = handlers.restore_pending_auto_deletes(b)
+    restored = await handlers.restore_pending_auto_deletes(b)
     await asyncio.sleep(0.3)
     check("restore reschedules and deletes after restart", restored >= 1 and (333, 47) in b.deleted)
 

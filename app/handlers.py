@@ -319,6 +319,7 @@ async def _auto_delete_after(bot, chat_id: int, message_id: int, delay_seconds: 
         if finished:
             _AUTO_DELETE_PENDING.pop((int(chat_id), int(message_id)), None)
             _save_auto_delete_state()
+            _request_auto_delete_remote_sync()
 
 
 def _schedule_auto_delete(bot, chat_id: int, message_id: int, delay_seconds: Optional[float] = None, _due: Optional[float] = None):
@@ -349,6 +350,7 @@ def _schedule_auto_delete(bot, chat_id: int, message_id: int, delay_seconds: Opt
         return None
     _AUTO_DELETE_PENDING[key] = due
     _save_auto_delete_state()
+    _request_auto_delete_remote_sync()
     task = asyncio.create_task(_auto_delete_after(bot, chat_id, int(message_id), max(0.0, delay_seconds), due))
     _AUTO_DELETE_TASKS.add(task)
     task.add_done_callback(_AUTO_DELETE_TASKS.discard)
@@ -361,32 +363,249 @@ def _schedule_auto_delete_many(bot, chat_id: int, message_ids) -> None:
             _schedule_auto_delete(bot, chat_id, mid)
 
 
-def restore_pending_auto_deletes(bot) -> int:
-    """بعد از ری‌استارت: حذف‌های زمان‌بندی‌شده قبلی را از فایل وضعیت دوباره زمان‌بندی می‌کند."""
+# ---------- ماندگاری صف حذف خودکار در پیام سنجاق‌شده کانال آرشیو ----------
+# فایل‌سیستم پلن رایگان رندر موقتی است: با هر دیپلوی/ری‌استارت فایل محلی پاک می‌شود و
+# تایمرهای حذف در انتظار از بین می‌رفتند. برای همین فهرست حذف‌های در انتظار در یک پیام
+# بی‌صدا و سنجاق‌شده در کانال خصوصی Rado Archive هم ذخیره می‌شود (بدون دیتابیس خارجی).
+AUTO_DELETE_STATE_HEADER = "⏳ RadoSave Auto-Delete State (System — Do Not Unpin)"
+_AUTO_DELETE_STATE_PREFIX = "⏳ RadoSave Auto-Delete State"
+_AUTO_DELETE_STATE_MAX_CHARS = 3800
+_AUTO_DELETE_SYNC_DEBOUNCE = 1.5
+_auto_delete_state_message_id: Optional[int] = None
+_auto_delete_state_lock: Optional[asyncio.Lock] = None
+_auto_delete_sync_task = None
+_auto_delete_sync_dirty = False
+
+
+def _auto_delete_archive_id() -> Optional[int]:
+    try:
+        archive_id = get_archive_channel_id()
+        return int(archive_id) if archive_id is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _auto_delete_entries_snapshot() -> list:
+    entries = [[int(c), int(m), int(due)] for (c, m), due in _AUTO_DELETE_PENDING.items()]
+    entries.sort(key=lambda e: e[2])
+    return entries
+
+
+def _build_auto_delete_state_text(entries: list) -> str:
+    """متن پیام وضعیت؛ همیشه زیر سقف ۴۰۹۶ کاراکتر تلگرام (حداکثر ۳۸۰۰)."""
     import json
-    if AUTO_DELETE_SECONDS <= 0:
-        return 0
+    kept = [list(e) for e in entries]
+    body = json.dumps(kept, separators=(",", ":"))
+    # اگر خیلی زیاد شد، زودترین حذف‌ها (مهم‌ترین‌ها) نگه داشته می‌شوند.
+    while kept and len(AUTO_DELETE_STATE_HEADER) + 1 + len(body) > _AUTO_DELETE_STATE_MAX_CHARS:
+        kept.pop()
+        body = json.dumps(kept, separators=(",", ":"))
+    return f"{AUTO_DELETE_STATE_HEADER}\n{body}"
+
+
+def _parse_auto_delete_state_text(text: Optional[str]) -> list:
+    import json
+    if not text:
+        return []
+    lines = text.split("\n", 1)
+    if len(lines) < 2:
+        return []
+    try:
+        data = json.loads(lines[1].strip() or "[]")
+    except Exception:
+        return []
+    out = []
+    for entry in data if isinstance(data, list) else []:
+        try:
+            out.append((int(entry[0]), int(entry[1]), float(entry[2])))
+        except Exception:
+            continue
+    return out
+
+
+def _pinned_is_state_message(pinned) -> bool:
+    if pinned is None:
+        return False
+    text = getattr(pinned, "text", None) or getattr(pinned, "caption", None) or ""
+    return isinstance(text, str) and text.startswith(_AUTO_DELETE_STATE_PREFIX)
+
+
+def _get_auto_delete_state_lock() -> asyncio.Lock:
+    global _auto_delete_state_lock
+    if _auto_delete_state_lock is None:
+        _auto_delete_state_lock = asyncio.Lock()
+    return _auto_delete_state_lock
+
+
+async def _read_archive_auto_delete_state(bot):
+    """(available, entries): پیام سنجاق‌شده وضعیت را پیدا می‌کند. available=False یعنی آرشیو در دسترس نیست."""
+    global _auto_delete_state_message_id
+    archive_id = _auto_delete_archive_id()
+    if archive_id is None or bot is None:
+        return False, []
+    try:
+        chat = await bot.get_chat(archive_id)
+    except Exception as exc:
+        logger.warning("Auto-delete state: archive get_chat failed (%s); using local state only.", type(exc).__name__)
+        return False, []
+    pinned = getattr(chat, "pinned_message", None)
+    if _pinned_is_state_message(pinned):
+        _auto_delete_state_message_id = int(pinned.message_id)
+        text = getattr(pinned, "text", None) or getattr(pinned, "caption", None)
+        return True, _parse_auto_delete_state_text(text)
+    return True, []
+
+
+async def _write_archive_auto_delete_state(bot) -> bool:
+    """وضعیت فعلی را در پیام سنجاق‌شده آرشیو می‌نویسد (ساخت + سنجاق در اولین بار، ویرایش بعداً)."""
+    global _auto_delete_state_message_id
+    archive_id = _auto_delete_archive_id()
+    if archive_id is None or bot is None:
+        return False
+    async with _get_auto_delete_state_lock():
+        try:
+            entries = _auto_delete_entries_snapshot()
+            text = _build_auto_delete_state_text(entries)
+            if _auto_delete_state_message_id is None:
+                try:
+                    chat = await bot.get_chat(archive_id)
+                except Exception as exc:
+                    logger.warning("Auto-delete state: archive get_chat failed (%s); kept local state only.", type(exc).__name__)
+                    return False
+                pinned = getattr(chat, "pinned_message", None)
+                if _pinned_is_state_message(pinned):
+                    _auto_delete_state_message_id = int(pinned.message_id)
+                elif not entries:
+                    # چیزی برای ذخیره نیست و پیام وضعیتی هم وجود ندارد: پیام خالی ساخته نمی‌شود.
+                    return True
+                else:
+                    msg = await bot.send_message(archive_id, text, disable_notification=True)
+                    _auto_delete_state_message_id = int(msg.message_id)
+                    try:
+                        await bot.pin_chat_message(archive_id, msg.message_id, disable_notification=True)
+                    except Exception as exc:
+                        logger.warning("Auto-delete state: pin failed (%s)", type(exc).__name__)
+                    logger.info("Auto-delete state message created in archive channel (message %s).", msg.message_id)
+                    return True
+            try:
+                await bot.edit_message_text(chat_id=archive_id, message_id=_auto_delete_state_message_id, text=text)
+            except BadRequest as exc:
+                if "not modified" in str(exc).lower():
+                    return True
+                if "not found" in str(exc).lower():
+                    # پیام وضعیت پاک شده: دفعه بعد دوباره ساخته می‌شود.
+                    _auto_delete_state_message_id = None
+                logger.info("Auto-delete state edit skipped (%s)", str(exc)[:120])
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("Auto-delete state sync failed (%s: %s)", type(exc).__name__, str(exc)[:120])
+            return False
+
+
+def _request_auto_delete_remote_sync() -> None:
+    """همگام‌سازی با تأخیر کوتاه (debounce) تا آلبوم‌ها/دانلودهای پشت‌سرهم پیام وضعیت را اسپم نکنند."""
+    global _auto_delete_sync_task, _auto_delete_sync_dirty
+    if _auto_delete_archive_id() is None:
+        return
+    _auto_delete_sync_dirty = True
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _auto_delete_sync_task is None or _auto_delete_sync_task.done():
+        _auto_delete_sync_task = asyncio.create_task(_debounced_auto_delete_sync())
+        _AUTO_DELETE_TASKS.add(_auto_delete_sync_task)
+        _auto_delete_sync_task.add_done_callback(_AUTO_DELETE_TASKS.discard)
+
+
+async def _debounced_auto_delete_sync() -> None:
+    global _auto_delete_sync_dirty
+    try:
+        while _auto_delete_sync_dirty:
+            await asyncio.sleep(_AUTO_DELETE_SYNC_DEBOUNCE)
+            _auto_delete_sync_dirty = False
+            await _write_archive_auto_delete_state(_auto_delete_bot)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Auto-delete state debounce failed (%s)", type(exc).__name__)
+
+
+async def flush_auto_delete_state(bot=None) -> None:
+    """هنگام خاموش شدن: هر به‌روزرسانی در انتظار را فوراً در پیام وضعیت آرشیو می‌نویسد."""
+    global _auto_delete_sync_task, _auto_delete_sync_dirty
+    task = _auto_delete_sync_task
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+    _auto_delete_sync_task = None
+    if _auto_delete_archive_id() is None:
+        return
+    _auto_delete_sync_dirty = False
+    try:
+        await asyncio.wait_for(_write_archive_auto_delete_state(bot or _auto_delete_bot), timeout=15)
+        logger.info("Auto-delete state flushed to archive channel on shutdown (%d pending).", len(_AUTO_DELETE_PENDING))
+    except Exception as exc:
+        logger.warning("Auto-delete state flush on shutdown failed (%s)", type(exc).__name__)
+
+
+def _load_local_auto_delete_state() -> list:
+    import json
     try:
         path = _auto_delete_state_path()
         if not path.is_file():
-            return 0
+            return []
         data = json.loads(path.read_text(encoding="utf-8") or "[]")
     except Exception as exc:
-        logger.warning("Auto-delete state restore skipped (%s)", type(exc).__name__)
-        return 0
-    restored = 0
-    now = time.time()
+        logger.warning("Auto-delete local state restore skipped (%s)", type(exc).__name__)
+        return []
+    out = []
     for entry in data if isinstance(data, list) else []:
         try:
-            chat_id, message_id, due = int(entry[0]), int(entry[1]), float(entry[2])
+            out.append((int(entry[0]), int(entry[1]), float(entry[2])))
         except Exception:
             continue
+    return out
+
+
+async def restore_pending_auto_deletes(bot) -> int:
+    """بعد از ری‌استارت/دیپلوی: حذف‌های در انتظار را از فایل محلی + پیام سنجاق‌شده آرشیو بازیابی می‌کند."""
+    if AUTO_DELETE_SECONDS <= 0:
+        return 0
+    merged: dict = {}
+    for chat_id, message_id, due in _load_local_auto_delete_state():
+        key = (chat_id, message_id)
+        merged[key] = min(due, merged[key]) if key in merged else due
+    remote_available, remote_entries = await _read_archive_auto_delete_state(bot)
+    for chat_id, message_id, due in remote_entries:
+        key = (chat_id, message_id)
+        merged[key] = min(due, merged[key]) if key in merged else due
+
+    restored = 0
+    overdue_tasks = []
+    now = time.time()
+    for (chat_id, message_id), due in sorted(merged.items(), key=lambda kv: kv[1]):
         if (chat_id, message_id) in _AUTO_DELETE_PENDING:
             continue
-        if _schedule_auto_delete(bot, chat_id, message_id, max(0.0, due - now), _due=due) is not None:
+        task = _schedule_auto_delete(bot, chat_id, message_id, max(0.0, due - now), _due=due)
+        if task is not None:
             restored += 1
-    if restored:
-        logger.info("Restored %d pending auto-delete(s) after restart.", restored)
+            if due <= now:
+                overdue_tasks.append(task)
+    if overdue_tasks:
+        # حذف‌های عقب‌افتاده فوراً انجام می‌شوند؛ بعد وضعیت تمیزشده ذخیره می‌شود.
+        await asyncio.gather(*overdue_tasks, return_exceptions=True)
+    logger.info(
+        "Auto-delete restore completed: %d pending restored (%d overdue deleted now; archive state %s, %d remote entries).",
+        restored, len(overdue_tasks), "available" if remote_available else "unavailable", len(remote_entries),
+    )
+    if remote_available:
+        # وضعیت ادغام/تمیزشده را برگردان (debounce را هم لغو نمی‌کند؛ نوشتن مستقیم امن است).
+        await _write_archive_auto_delete_state(bot)
     return restored
 
 
