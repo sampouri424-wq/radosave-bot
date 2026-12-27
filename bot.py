@@ -26,9 +26,12 @@ from app.handlers import (
     precache_command,
     flush_auto_delete_state,
     restore_pending_auto_deletes,
+    get_archive_channel_id,
     setcookies_command,
     start_command,
 )
+from app import members
+from telegram.ext import TypeHandler
 from app.support import (
     route_document_message,
     route_media_message,
@@ -155,6 +158,9 @@ def build_application() -> Application:
         .get_updates_request(updates_request)
         .build()
     )
+    # شمارنده اعضا: قبل از همه هندلرها، فقط در حافظه ثبت می‌کند
+    app.add_handler(TypeHandler(Update, members.track_update), group=-1)
+    app.add_handler(CommandHandler("stats", members.stats_command))
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["lang", "language"], lang_command))
@@ -247,6 +253,10 @@ async def run_webhook(base_url: str) -> None:
             await restore_pending_auto_deletes(application.bot)
         except Exception as exc:
             logger.warning("Auto-delete restore failed: %s", type(exc).__name__)
+        try:
+            await members.restore_members(application.bot, get_archive_channel_id())
+        except Exception as exc:
+            logger.warning("Members restore failed: %s", type(exc).__name__)
 
         webhook_url = f"{base_url}/webhook"
         await application.bot.set_webhook(
@@ -271,6 +281,10 @@ async def run_webhook(base_url: str) -> None:
                 await flush_auto_delete_state(application.bot)
             except Exception as exc:
                 logger.warning("Auto-delete state flush failed: %s", type(exc).__name__)
+            try:
+                await members.flush_members(application.bot)
+            except Exception as exc:
+                logger.warning("Members flush failed: %s", type(exc).__name__)
         if started:
             try:
                 await application.stop()
@@ -301,6 +315,10 @@ def main() -> None:
             await restore_pending_auto_deletes(application.bot)
         except Exception as exc:
             logger.warning("Auto-delete restore failed: %s", type(exc).__name__)
+        try:
+            await members.restore_members(application.bot, get_archive_channel_id())
+        except Exception as exc:
+            logger.warning("Members restore failed: %s", type(exc).__name__)
 
     async def _post_stop(application):
         try:
@@ -308,6 +326,10 @@ def main() -> None:
             await flush_auto_delete_state(application.bot)
         except Exception as exc:
             logger.warning("Auto-delete state flush failed: %s", type(exc).__name__)
+        try:
+            await members.flush_members(application.bot)
+        except Exception as exc:
+            logger.warning("Members flush failed: %s", type(exc).__name__)
 
     app.post_init = _post_init
     app.post_stop = _post_stop

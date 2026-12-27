@@ -397,15 +397,30 @@ def _auto_delete_entries_snapshot() -> list:
     return entries
 
 
+def pinned_extra_entries_safe() -> list:
+    try:
+        from app import members as _members_mod
+        return _members_mod.pinned_extra_entries()
+    except Exception:
+        return []
+
+
 def _build_auto_delete_state_text(entries: list) -> str:
     """متن پیام وضعیت؛ همیشه زیر سقف ۴۰۹۶ کاراکتر تلگرام (حداکثر ۳۸۰۰)."""
     import json
     kept = [list(e) for e in entries]
-    body = json.dumps(kept, separators=(",", ":"))
+    extra: list = []
+    try:
+        # شمارنده اعضا: فقط در حالت پشتیبان (وقتی توضیحات/MTProto در دسترس نیست) فهرست اعضا اینجا نگه داشته می‌شود.
+        from app import members as _members_mod
+        extra = _members_mod.pinned_extra_entries()
+    except Exception:
+        extra = []
+    body = json.dumps(kept + extra, separators=(",", ":"))
     # اگر خیلی زیاد شد، زودترین حذف‌ها (مهم‌ترین‌ها) نگه داشته می‌شوند.
     while kept and len(AUTO_DELETE_STATE_HEADER) + 1 + len(body) > _AUTO_DELETE_STATE_MAX_CHARS:
         kept.pop()
-        body = json.dumps(kept, separators=(",", ":"))
+        body = json.dumps(kept + extra, separators=(",", ":"))
     return f"{AUTO_DELETE_STATE_HEADER}\n{body}"
 
 
@@ -458,6 +473,11 @@ async def _read_archive_auto_delete_state(bot):
     if _pinned_is_state_message(pinned):
         _auto_delete_state_message_id = int(pinned.message_id)
         text = getattr(pinned, "text", None) or getattr(pinned, "caption", None)
+        try:
+            from app import members as _members_mod
+            _members_mod.note_pinned_text(text)
+        except Exception:
+            pass
         return True, _parse_auto_delete_state_text(text)
     return True, []
 
@@ -481,7 +501,7 @@ async def _write_archive_auto_delete_state(bot) -> bool:
                 pinned = getattr(chat, "pinned_message", None)
                 if _pinned_is_state_message(pinned):
                     _auto_delete_state_message_id = int(pinned.message_id)
-                elif not entries:
+                elif not entries and not pinned_extra_entries_safe():
                     # چیزی برای ذخیره نیست و پیام وضعیتی هم وجود ندارد: پیام خالی ساخته نمی‌شود.
                     return True
                 else:
