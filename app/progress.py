@@ -453,6 +453,12 @@ def ydl_progress_hook(d: dict) -> None:
     path = d.get("filename") or d.get("tmpfilename") or info.get("_filename") or info.get("filepath")
     if jobstate.is_aborted_for_path(path):
         raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+    if (
+        jobstate.check_size_limit(path, d.get("total_bytes"))
+        or jobstate.check_size_limit(path, d.get("total_bytes_estimate"))
+        or jobstate.check_size_limit(path, d.get("downloaded_bytes"))
+    ):
+        raise jobstate.DownloadAborted("download aborted: size limit exceeded")
     try:
         jobstate.note_progress(path, d.get("downloaded_bytes"))
         rep = reporter_for_path(path)
@@ -465,6 +471,8 @@ def ydl_progress_hook(d: dict) -> None:
 
 def bridge_progress(dest, done: int, total: Optional[int]) -> None:
     try:
+        jobstate.check_size_limit(dest, total)
+        jobstate.check_size_limit(dest, done)
         jobstate.note_progress(dest, done)
         rep = reporter_for_path(dest)
         if rep is not None:

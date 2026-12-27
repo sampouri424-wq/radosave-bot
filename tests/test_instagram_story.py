@@ -291,7 +291,7 @@ class HandlerTests(unittest.TestCase):
                 self.assertNotEqual(text, key)
                 self.assertNotIn("سلام", text)
                 self.assertNotIn("\U0001F1EE\U0001F1F7", text)
-        self.assertEqual(AUTO_DELETE_SECONDS, 300)
+        self.assertEqual(AUTO_DELETE_SECONDS, 180)
 
 
 if __name__ == "__main__":

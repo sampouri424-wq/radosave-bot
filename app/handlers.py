@@ -61,6 +61,9 @@ from app.downloader import (
     SpotifyNotFoundError,
     probe_media,
     is_pinterest_url,
+    is_youtube_url,
+    _convert_audio,
+    _media_ok,
 )
 from app.ig_story import StoryUnavailableError
 from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
@@ -68,6 +71,7 @@ from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, archive_caption, busy_messag
 from app import mtproto_uploader
 from app.youtube_queue import QueueFullError, download_queue, is_cobalt_backed_url
 from app import monitor as request_monitor
+from app.prefetch import is_prefetchable_url, prefetch_manager
 from app.keyboards import (
     PLATFORM_CUSTOM_EMOJI,
     PLATFORM_CUSTOM_EMOJI_ALT,
@@ -274,8 +278,8 @@ def get_archive_channel_id() -> Optional[int]:
     return ARCHIVE_CHANNEL_ID
 
 
-# ---------- حذف خودکار فایل‌های ارسالی از چت کاربر بعد از ۵ دقیقه ----------
-# فایل‌های تحویلی به کاربر بعد از AUTO_DELETE_SECONDS (پیش‌فرض ۳۰۰ ثانیه) از چت خود کاربر پاک می‌شوند.
+# ---------- حذف خودکار فایل‌های ارسالی از چت کاربر بعد از ۳ دقیقه ----------
+# فایل‌های تحویلی به کاربر بعد از AUTO_DELETE_SECONDS (پیش‌فرض ۱۸۰ ثانیه) از چت خود کاربر پاک می‌شوند.
 # کانال خصوصی آرشیو (Rado Archive) هرگز هدف حذف نیست و برای همیشه دست‌نخورده می‌ماند.
 _AUTO_DELETE_TASKS: set = set()
 _AUTO_DELETE_PENDING: dict = {}  # (chat_id, message_id) -> زمان حذف (unix)
@@ -334,7 +338,7 @@ async def _auto_delete_after(bot, chat_id: int, message_id: int, delay_seconds: 
 
 
 def _schedule_auto_delete(bot, chat_id: int, message_id: int, delay_seconds: Optional[float] = None, _due: Optional[float] = None):
-    """زمان‌بندی حذف پیام رسانه‌ای از چت کاربر بعد از delay_seconds (پیش‌فرض AUTO_DELETE_SECONDS = ۳۰۰).
+    """زمان‌بندی حذف پیام رسانه‌ای از چت کاربر بعد از delay_seconds (پیش‌فرض AUTO_DELETE_SECONDS = ۱۸۰).
 
     محافظ ایمنی: اگر chat_id همان کانال آرشیو خصوصی باشد هیچ حذفی زمان‌بندی نمی‌شود.
     """
@@ -1194,6 +1198,7 @@ async def show_platform_menu_message(message, lang: str) -> None:
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """گام ۱: انتخاب زبان — بدون جوین اجباری."""
     user_id = update.effective_user.id if update.effective_user else None
+    prefetch_manager.cancel_user(user_id)
     from app.support import clear_support_state
     clear_support_state(context)
     if not update.effective_message or not is_authorized(user_id):
@@ -1285,6 +1290,9 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         url = prepared
 
+    if user_id:
+        prefetch_manager.cancel_user(user_id)
+
     from app.ig_story import is_instagram_story_url
     if is_instagram_story_url(url):
         # استوری اینستاگرام: مثل پینترست بدون منوی نوع فایل/کیفیت؛ مستقیم دانلود
@@ -1334,12 +1342,14 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             reply_markup=audio_only_keyboard(token, lang),
             reply_to_message_id=message.message_id,
         ))
+        _schedule_prefetch(user_id, url, context)
         return
     await tg_retry(lambda: message.reply_text(
         t(lang, "choose_type"),
         reply_markup=media_type_keyboard(token, lang),
         reply_to_message_id=message.message_id,
     ))
+    _schedule_prefetch(user_id, url, context)
 
 
 class _MessageQuery:
@@ -1455,6 +1465,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if parts[1] == "platforms":
             if user_id:
                 _awaiting_cookies.discard(user_id)
+                prefetch_manager.cancel_user(user_id)
             from app.support import clear_support_state
             clear_support_state(context)
             await _safe_answer_query(query)
@@ -1496,6 +1507,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
                     return
                 link_store.pop(parts[2])
+            prefetch_manager.cancel_user(user_id)
             await _safe_answer_query(query)
             await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
             return
@@ -1533,6 +1545,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
             return
         link_store.pop(token)
+        prefetch_manager.cancel_user(user_id)
         await _safe_answer_query(query, t(lang, "cancelled_alert"))
         await safe_edit_message_text(query, t(lang, "cancelled_msg"))
         return
@@ -1714,7 +1727,7 @@ def _downloading_status_text(lang: str, media_type: str, quality: str) -> str:
     return t(lang, "downloading_audio")
 
 
-async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tuple):
+async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tuple, cobalt_override: Optional[bool] = None):
     """Join the global FIFO download queue (all platforms) for an uncached request.
 
     Returns (ticket, served):
@@ -1734,7 +1747,7 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
     async def on_duplicate() -> None:
         await safe_edit_message_text(query, t(lang, "queue_duplicate"))
 
-    cobalt = is_cobalt_backed_url(url)
+    cobalt = is_cobalt_backed_url(url) if cobalt_override is None else bool(cobalt_override)
     for _attempt in range(3):
         try:
             ticket = await download_queue.acquire(
@@ -1820,6 +1833,271 @@ async def _tell_user_download_busy(query, lang: str) -> None:
         logger.info("Per-user limit alert failed (%s)", str(exc)[:120])
 
 
+def _schedule_prefetch(user_id: Optional[int], url: str, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Start a silent background prefetch of the original file (never blocks the menu)."""
+    if not user_id or not is_prefetchable_url(url):
+        return
+    try:
+        prefetch_manager.schedule(
+            user_id=user_id,
+            url=url,
+            norm_url=_normalize_cache_url(url),
+            audio_only=is_audio_only_url(url),
+            check_must_join=lambda: must_join_channel(context, user_id),
+            is_user_busy=lambda uid: uid in _active_user_downloads,
+            is_cached=lambda u, mt, q: file_id_cache_get(_cache_key(u, mt, q)) is not None,
+            download_queue=download_queue,
+            download_semaphore=download_semaphore,
+            download_video_fn=download_video,
+            download_audio_fn=download_audio,
+        )
+    except Exception as exc:
+        logger.debug("Prefetch schedule skipped (%s): %s", type(exc).__name__, str(exc)[:120])
+
+
+async def _materialize_prefetch_output(entry, tmp_dir: Path, media_type: str, quality: str) -> Optional[dict]:
+    """Turn a completed prefetch into the exact payload _process_download_inner expects, or None to fall back."""
+    try:
+        if media_type == "video":
+            if entry.audio_only or entry.result is None or not entry.result.items:
+                return None
+            if quality in {"480", "720", "1080"}:
+                items = entry.result.items
+                if len(items) == 1 and items[0].kind == "video":
+                    meta = await asyncio.to_thread(probe_media, items[0].path)
+                    height = meta.get("height")
+                    if height is None or height > int(quality):
+                        return None
+            return {"result": entry.result}
+
+        # media_type is "audio" or "voice"
+        if entry.audio_only:
+            if not entry.audio_result:
+                return None
+            src_path, title = entry.audio_result
+            if not src_path.is_file():
+                return None
+            if media_type == "audio":
+                return {"audio_result": (src_path, title)}
+            voice_path = await asyncio.to_thread(_convert_audio, src_path, tmp_dir, True)
+            if not voice_path.is_file() or voice_path.stat().st_size == 0:
+                return None
+            return {"audio_result": (voice_path, title)}
+
+        # Audio/voice extracted from a prefetched video
+        if entry.result is None or not entry.result.items:
+            return None
+        items = entry.result.items
+        if len(items) != 1 or items[0].kind != "video":
+            return None
+        src_path = items[0].path
+        if not src_path.is_file():
+            return None
+        has_audio = await asyncio.to_thread(_media_ok, src_path, False)
+        if not has_audio:
+            return None
+        out_path = await asyncio.to_thread(_convert_audio, src_path, tmp_dir, media_type == "voice")
+        if not out_path.is_file() or out_path.stat().st_size == 0:
+            return None
+        return {"audio_result": (out_path, entry.result.title)}
+    except Exception as exc:
+        logger.info("Prefetch materialization failed (%s); falling back to normal download", type(exc).__name__)
+        return None
+
+
+async def _try_use_prefetch(
+    *,
+    query,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: Optional[int],
+    url: str,
+    media_type: str,
+    quality: str,
+    lang: str,
+    cache_key: tuple,
+    queue_wait_started: float,
+) -> Optional[dict]:
+    """Reuse or adopt the user's background prefetch when it matches their choice.
+
+    Returns:
+    - None: fall through to the normal queue + download path.
+    - {"queue_served": True}: already handled by the queue (duplicate/full).
+    - dict with tmp_dir, queue_ticket, job, monitor, and result/audio_result: ready to deliver.
+    """
+    entry = prefetch_manager.pop_for_user(user_id)
+    if entry is None:
+        await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+        return None
+
+    if entry.norm_url != _normalize_cache_url(url):
+        await prefetch_manager.cancel_entry_and_wait(entry)
+        await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+        return None
+
+    # Case 1: Prefetch hasn't even started downloading yet, or already failed/cancelled.
+    if entry.state in {"checking", "failed", "cancelled"}:
+        await prefetch_manager.cancel_entry_and_wait(entry)
+        await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+        return None
+
+    # Case 2: Prefetch is still downloading right now (holds queue ticket + job).
+    if entry.state == "downloading":
+        can_adopt = (
+            (media_type == "video" and quality == "best" and not entry.audio_only)
+            or (media_type in {"audio", "voice"} and entry.audio_only)
+            or (media_type in {"audio", "voice"} and not entry.audio_only and not is_youtube_url(url))
+        )
+        if not can_adopt:
+            await prefetch_manager.cancel_entry_and_wait(entry)
+            await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+            return None
+
+        entry.adopted = True
+        if media_type == "video" and quality == "best" and entry.job is not None:
+            # User explicitly chose original quality: lift the speculative prefetch size cap.
+            entry.job.max_bytes = None
+
+        monitor = request_monitor.begin(
+            context.bot, url, media_type, quality, getattr(query, "from_user", None),
+            queue_wait=0.0,
+        )
+        progress = ProgressReporter(query, lang, entry.tmp_dir)
+        progress.monitor = monitor
+        progress.start()
+        adopted_ticket = None
+        adopted_job = None
+        adopted_dir = None
+        try:
+            await entry.done_event.wait()
+            adopted_ticket = entry.take_ticket()
+            adopted_job = entry.take_job()
+            adopted_dir = entry.take_tmp_dir()
+        except BaseException:
+            entry.adopted = False
+            await prefetch_manager.cancel_entry_and_wait(entry, timeout=1.0)
+            if adopted_ticket is not None:
+                adopted_ticket.release(False)
+            if adopted_job is not None:
+                jobstate.end_job(adopted_job)
+            if adopted_dir is not None:
+                shutil.rmtree(adopted_dir, ignore_errors=True)
+            request_monitor.safe(monitor, "finish", False)
+            raise
+        finally:
+            await progress.close()
+
+        if entry.state != "ready" or adopted_dir is None:
+            # Prefetch failed/aborted silently: release everything and fall back to normal download.
+            if adopted_ticket is not None:
+                adopted_ticket.release(False)
+            if adopted_job is not None:
+                jobstate.end_job(adopted_job)
+            if adopted_dir is not None:
+                shutil.rmtree(adopted_dir, ignore_errors=True)
+            request_monitor.safe(monitor, "finish", True)  # do not emit failure ticket for silent prefetch
+            await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+            return None
+
+        try:
+            jobstate.stage(adopted_job, "processing")
+            materialized = await _materialize_prefetch_output(entry, adopted_dir, media_type, quality)
+        except BaseException:
+            if adopted_ticket is not None:
+                adopted_ticket.release(False)
+            if adopted_job is not None:
+                jobstate.end_job(adopted_job)
+            shutil.rmtree(adopted_dir, ignore_errors=True)
+            request_monitor.safe(monitor, "finish", False)
+            raise
+        if materialized is None:
+            if adopted_ticket is not None:
+                adopted_ticket.release(False)
+            if adopted_job is not None:
+                jobstate.end_job(adopted_job)
+            shutil.rmtree(adopted_dir, ignore_errors=True)
+            request_monitor.safe(monitor, "finish", True)
+            await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+            return None
+
+        logger.info("Prefetch adopted (in-flight) for user %s: %s (%s/%s)", user_id, url, media_type, quality)
+        return {
+            "tmp_dir": adopted_dir,
+            "queue_ticket": adopted_ticket,
+            "job": adopted_job,
+            "monitor": monitor,
+            **materialized,
+        }
+
+    # Case 3: Prefetch already finished ("ready") before the user clicked.
+    adopted_dir = entry.take_tmp_dir()
+    if adopted_dir is None or not adopted_dir.is_dir():
+        await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+        return None
+
+    # Check cheap eligibility before acquiring queue slot (resolution check for 480/720/1080, photo check for audio).
+    if media_type == "video":
+        if entry.audio_only or entry.result is None or not entry.result.items:
+            shutil.rmtree(adopted_dir, ignore_errors=True)
+            await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+            return None
+        if quality in {"480", "720", "1080"}:
+            items = entry.result.items
+            if len(items) == 1 and items[0].kind == "video":
+                meta = await asyncio.to_thread(probe_media, items[0].path)
+                height = meta.get("height")
+                if height is None or height > int(quality):
+                    logger.info(
+                        "Prefetch resolution (%s) exceeds requested %sp for %s; downloading requested quality",
+                        height, quality, url,
+                    )
+                    shutil.rmtree(adopted_dir, ignore_errors=True)
+                    await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+                    return None
+    else:
+        if not entry.audio_only:
+            if entry.result is None or len(entry.result.items) != 1 or entry.result.items[0].kind != "video":
+                shutil.rmtree(adopted_dir, ignore_errors=True)
+                await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+                return None
+
+    await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
+    ticket = None
+    try:
+        ticket, queue_served = await _queue_acquire_turn(
+            query, context, lang, url, cache_key, cobalt_override=False
+        )
+        if queue_served:
+            shutil.rmtree(adopted_dir, ignore_errors=True)
+            return {"queue_served": True}
+
+        materialized = await _materialize_prefetch_output(entry, adopted_dir, media_type, quality)
+        if materialized is None:
+            if ticket is not None:
+                ticket.release(False)
+            shutil.rmtree(adopted_dir, ignore_errors=True)
+            return None
+
+        job = jobstate.start_job(adopted_dir, user_id, url)
+        job.set_stage("processing")
+        monitor = request_monitor.begin(
+            context.bot, url, media_type, quality, getattr(query, "from_user", None),
+            queue_wait=time.monotonic() - queue_wait_started,
+        )
+        logger.info("Prefetch reused (ready) for user %s: %s (%s/%s)", user_id, url, media_type, quality)
+        return {
+            "tmp_dir": adopted_dir,
+            "queue_ticket": ticket,
+            "job": job,
+            "monitor": monitor,
+            **materialized,
+        }
+    except BaseException:
+        if ticket is not None:
+            ticket.release(False)
+        shutil.rmtree(adopted_dir, ignore_errors=True)
+        raise
+
+
 async def _process_download(
     query,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1863,6 +2141,7 @@ async def _process_download_inner(
     lang: str,
 ) -> None:
     chat_id = query.message.chat_id
+    req_user_id = getattr(getattr(query, "from_user", None), "id", None)
     quality_label = t(lang, f"q_label_{quality}")
 
     if media_type == "video":
@@ -1876,6 +2155,7 @@ async def _process_download_inner(
     cache_key = _cache_key(url, media_type, quality)
     cached = file_id_cache_get(cache_key)
     if cached:
+        prefetch_manager.cancel_user(req_user_id)
         try:
             sent_ids = await _send_cached(context, chat_id, cached, user_delivery_caption(lang))
             _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
@@ -1897,43 +2177,74 @@ async def _process_download_inner(
     queue_ticket = None
     queue_ok = False
     monitor = None
+    job = None
     queue_wait_started = time.monotonic()
     try:
-        queue_ticket, queue_served = await _queue_acquire_turn(query, context, lang, url, cache_key)
-        if queue_served:
+        pf_hit = await _try_use_prefetch(
+            query=query,
+            context=context,
+            user_id=req_user_id,
+            url=url,
+            media_type=media_type,
+            quality=quality,
+            lang=lang,
+            cache_key=cache_key,
+            queue_wait_started=queue_wait_started,
+        )
+        if pf_hit is not None and pf_hit.get("queue_served"):
             return
+
+        if pf_hit is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            tmp_dir = pf_hit["tmp_dir"]
+            queue_ticket = pf_hit["queue_ticket"]
+            job = pf_hit["job"]
+            monitor = pf_hit["monitor"]
+        else:
+            queue_ticket, queue_served = await _queue_acquire_turn(query, context, lang, url, cache_key)
+            if queue_served:
+                return
+
         async with download_semaphore:
             # زمان‌سنجی از شروع واقعی دانلود (بعد از صف FIFO و سمافور)؛ انتظار صف جدا ثبت می‌شود.
-            monitor = request_monitor.begin(
-                context.bot, url, media_type, quality, getattr(query, "from_user", None),
-                queue_wait=time.monotonic() - queue_wait_started,
-            )
+            if monitor is None:
+                monitor = request_monitor.begin(
+                    context.bot, url, media_type, quality, getattr(query, "from_user", None),
+                    queue_wait=time.monotonic() - queue_wait_started,
+                )
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
-            caption = user_delivery_caption(lang)  # کپشن کاربر + یادآوری حذف ۵ دقیقه‌ای
+            caption = user_delivery_caption(lang)  # کپشن کاربر + یادآوری حذف ۳ دقیقه‌ای
             clean_caption = archive_caption(lang)  # کپشن تمیز برای کانال آرشیو
             # فقط در کانال خصوصی آرشیو: خط دانلودکننده (هرگز برای کاربران نمایش داده نمی‌شود)
             archive_post_caption = archive_caption_with_downloader(clean_caption, getattr(query, "from_user", None))
 
-            job = jobstate.start_job(tmp_dir, getattr(query.from_user, "id", None), url)
-            job.set_stage("downloading")
-            progress = ProgressReporter(query, lang, tmp_dir)
-            progress.monitor = monitor
-            progress.start()
-            try:
+            if pf_hit is not None:
                 if media_type == "video":
-                    result = await asyncio.to_thread(
-                        download_video, url, tmp_dir, quality, query.from_user.id if query.from_user else None
-                    )
+                    result = pf_hit["result"]
                 else:
-                    file_path, title = await asyncio.to_thread(
-                        download_audio, url, tmp_dir, media_type == "voice",
-                        query.from_user.id if query.from_user else None,
-                    )
-            finally:
-                # قبل از هر پیام بعدی (آپلود/خطا) به‌روزرسانی پیشرفت متوقف و منتظر ویرایش در جریان می‌ماند
-                await progress.close()
-            jobstate.stage(locals().get("job"), "processing")
+                    file_path, title = pf_hit["audio_result"]
+                jobstate.stage(job, "processing")
+            else:
+                job = jobstate.start_job(tmp_dir, req_user_id, url)
+                job.set_stage("downloading")
+                progress = ProgressReporter(query, lang, tmp_dir)
+                progress.monitor = monitor
+                progress.start()
+                try:
+                    if media_type == "video":
+                        result = await asyncio.to_thread(
+                            download_video, url, tmp_dir, quality, req_user_id
+                        )
+                    else:
+                        file_path, title = await asyncio.to_thread(
+                            download_audio, url, tmp_dir, media_type == "voice",
+                            req_user_id,
+                        )
+                finally:
+                    # قبل از هر پیام بعدی (آپلود/خطا) به‌روزرسانی پیشرفت متوقف و منتظر ویرایش در جریان می‌ماند
+                    await progress.close()
+                jobstate.stage(job, "processing")
 
             if media_type == "video":
                 items = result.items

@@ -59,7 +59,7 @@ STRINGS: dict[str, dict[str, str]] = {
         'download_busy_user': '⏳ دانلود قبلی‌ات هنوز تموم نشده. لطفاً صبر کن تا تموم بشه، بعد دوباره امتحان کن.',
         'queue_duplicate': '⏳ همین لینک با همین کیفیت الان در حال آماده‌شدنه؛ به‌محض آماده شدن، خودکار برات ارسال می‌شه.',
         'promo_caption': 'دانلود شده توسط @RadoSave_bot\nما اینجاییم تا دانلودتو از هر پلتفرمی راحت کنیم. هرچی بخوای سریع دانلود کن، همین\u200cجا.',
-        'auto_delete_notice': '⚠️ لطفاً این پست رو در Saved Messages ذخیره کنید؛ تا ۵ دقیقه دیگه حذف می‌شود.',
+        'auto_delete_notice': '⚠️ لطفاً این پست رو در Saved Messages ذخیره کنید؛ تا ۳ دقیقه دیگه حذف می‌شود.',
         'err_photo_no_audio': '🖼 این پست فقط عکس است و صدایی ندارد، بنابراین ویس یا MP3 برایش ساخته نمی\u200cشود. لطفاً گزینه\u200cی 🎬 ویدیو را بزن تا عکس\u200cها برایت فرستاده شوند.',
         'err_unavailable': '❌ این پست در اینستاگرام برای بازدید بدون ورود به حساب نمایش داده نمی\u200cشود (حذف شده، خصوصی یا محدود است).',
         'force_join_prompt': '📢 برای دریافت فایل، اول باید عضو کانال {channel} بشی.\n\nبعد از عضویت، دکمه «✅ بررسی عضویت» رو بزن تا دانلودت خودکار شروع بشه.',
@@ -158,7 +158,7 @@ STRINGS: dict[str, dict[str, str]] = {
         'download_busy_user': "⏳ Your previous download isn't finished yet. Please wait until it finishes, then try again.",
         'queue_duplicate': '⏳ This same link and quality is already being prepared; it will be sent to you automatically as soon as it is ready.',
         'promo_caption': "Downloaded by @RadoSave_bot\nWe're here to make downloading from any platform effortless. Fast downloads, right here.",
-        'auto_delete_notice': "⚠️ Please save this post to your Saved Messages because it will be automatically deleted in 5 minutes.",
+        'auto_delete_notice': "⚠️ Please save this post to your Saved Messages because it will be automatically deleted in 3 minutes.",
         'err_photo_no_audio': "🖼 This post contains only photos and has no audio, so a voice message or MP3 can't be made. Please choose 🎬 Video to receive the photos.",
         'err_unavailable': "❌ Instagram does not show this post to visitors who aren't logged in (it was removed, is private, or is restricted).",
         'force_join_prompt': '📢 To receive your file, please join our channel {channel} first.\n\nAfter joining, tap «✅ Check Membership» and your download will start automatically.',
@@ -274,7 +274,7 @@ def busy_message(lang: str, url: str = "") -> str:
     return t(lang, "err_youtube_busy", platform=name)
 
 
-# ---------- کپشن فایل‌های تحویلی به کاربر: کپشن تبلیغاتی + یادآوری حذف خودکار ۵ دقیقه‌ای ----------
+# ---------- کپشن فایل‌های تحویلی به کاربر: کپشن تبلیغاتی + یادآوری حذف خودکار ۳ دقیقه‌ای ----------
 TELEGRAM_CAPTION_LIMIT = 1024  # سقف طول کپشن رسانه در تلگرام
 
 

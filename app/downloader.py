@@ -1454,6 +1454,8 @@ def _download_bridge_file(url: str, dest: Path, timeout: Optional[float] = None)
                     expected = int(est)
         except Exception:
             expected = None
+        if expected and jobstate.check_size_limit(dest, expected):
+            raise jobstate.DownloadAborted("download aborted: size limit exceeded")
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
@@ -2326,12 +2328,16 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
         # اسپاتیفای فقط صدا دارد
         path, title = download_audio(url, output_dir, as_voice=False, user_id=user_id)
         return _single(path, title)
+    _active_job = jobstate.job_for_path(output_dir)
+    _max_fs = effective_source_max_bytes()
+    if _active_job is not None and _active_job.max_bytes:
+        _max_fs = min(_max_fs, _active_job.max_bytes)
     ydl_opts = {
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
         "format": _build_video_format(quality),
         "merge_output_format": "mp4",
         "noplaylist": not is_instagram_url(url),
-        "max_filesize": effective_source_max_bytes(),
+        "max_filesize": _max_fs,
         "quiet": True,
         "no_warnings": True,
         "socket_timeout": 30,

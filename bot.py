@@ -291,6 +291,11 @@ async def run_webhook(base_url: str) -> None:
             except Exception as exc:
                 logger.warning("Members flush failed: %s", type(exc).__name__)
             try:
+                from app.prefetch import prefetch_manager
+                prefetch_manager.cancel_all()
+            except Exception as exc:
+                logger.warning("Prefetch cleanup failed: %s", type(exc).__name__)
+            try:
                 await inflight.flush(application.bot)
             except Exception as exc:
                 logger.warning("In-flight flush failed: %s", type(exc).__name__)
@@ -343,6 +348,11 @@ def main() -> None:
             await members.flush_members(application.bot)
         except Exception as exc:
             logger.warning("Members flush failed: %s", type(exc).__name__)
+        try:
+            from app.prefetch import prefetch_manager
+            prefetch_manager.cancel_all()
+        except Exception as exc:
+            logger.warning("Prefetch cleanup failed: %s", type(exc).__name__)
         try:
             await inflight.flush(application.bot)
         except Exception as exc:

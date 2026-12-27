@@ -40,10 +40,11 @@ def _key(path) -> str:
 
 
 class Job:
-    def __init__(self, directory, user_id=None, label: str = ""):
+    def __init__(self, directory, user_id=None, label: str = "", max_bytes: Optional[int] = None):
         self.directory = _key(directory)
         self.user_id = user_id
         self.label = label
+        self.max_bytes = max_bytes
         self.stage = "queued"
         self.stage_started = time.monotonic()
         self.last_progress = time.monotonic()
@@ -68,8 +69,8 @@ class Job:
         self.last_progress = time.monotonic()
 
 
-def start_job(directory, user_id=None, label: str = "") -> Job:
-    job = Job(directory, user_id, label)
+def start_job(directory, user_id=None, label: str = "", max_bytes: Optional[int] = None) -> Job:
+    job = Job(directory, user_id, label, max_bytes=max_bytes)
     with _lock:
         _jobs[job.directory] = job
     _ensure_watchdog()
@@ -115,6 +116,37 @@ def is_aborted_for_path(path) -> bool:
     return bool(job is not None and job.aborted)
 
 
+def abort_job(job: Optional[Job], reason: str = "cancelled") -> None:
+    if job is None or job.aborted:
+        return
+    job.aborted = True
+    job.abort_reason = reason
+    logger.info("Job %s aborted: %s", Path(job.directory).name, reason)
+
+
+def check_size_limit(path, size: Optional[float]) -> bool:
+    """Return True and abort the job if size exceeds job.max_bytes."""
+    if not size:
+        return False
+    job = job_for_path(path)
+    if job is None or not job.max_bytes:
+        return False
+    try:
+        n = int(float(size))
+    except Exception:
+        return False
+    if n > job.max_bytes:
+        if not job.aborted:
+            job.aborted = True
+            job.abort_reason = f"size {n} exceeds limit {job.max_bytes}"
+            logger.info(
+                "Job %s aborted: size %.1f MB exceeds limit %.1f MB",
+                Path(job.directory).name, n / 1048576, job.max_bytes / 1048576,
+            )
+        return True
+    return False
+
+
 def active_jobs() -> list:
     with _lock:
         return list(_jobs.values())
@@ -146,6 +178,15 @@ def check_stalls(now: Optional[float] = None) -> list:
         if size != job.dir_bytes:
             job.dir_bytes = size
             job.last_progress = now
+        if job.max_bytes and size > job.max_bytes:
+            job.aborted = True
+            job.abort_reason = f"size {size} exceeds limit {job.max_bytes}"
+            logger.info(
+                "Job %s aborted by watchdog: dir size %.1f MB exceeds limit %.1f MB",
+                Path(job.directory).name, size / 1048576, job.max_bytes / 1048576,
+            )
+            stalled.append(job)
+            continue
         limit = STALL_LIMITS.get(job.stage)
         if limit is None:
             continue
