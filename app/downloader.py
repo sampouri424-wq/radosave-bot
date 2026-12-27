@@ -208,6 +208,10 @@ class PhotoOnlyError(RuntimeError):
     """کاربر ویس/MP3 خواسته ولی پست فقط عکس است و صدایی ندارد."""
 
 
+class RedditMediaUnavailableError(RuntimeError):
+    """پست ردیت که رسانه‌اش از سرور قابل خواندن نیست (پست عکس/گالری، حذف‌شده و ...)."""
+
+
 class PostUnavailableError(RuntimeError):
     """پست توسط خود اینستاگرام برای بازدید بدون ورود نمایش داده نمی‌شود (حذف/محدود)."""
 
@@ -2320,6 +2324,9 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
         # پین ویدیویی -> ویدیو، پین GIF -> ویدیوی MP4، پین عکس -> عکس (مثل پست عکس اینستاگرام)
         from app.fb_pinterest import download_pinterest_video
         return download_pinterest_video(url, output_dir, quality, user_id)
+    from app.reddit import is_reddit_url, download_reddit_video
+    if is_reddit_url(url):
+        return download_reddit_video(url, output_dir, quality, user_id)
     if is_soundcloud_url(url):
         # ساندکلود فقط صدا دارد: اگر حالت ویدیو خواسته شد، MP3 برمی‌گردانیم
         path, title = download_audio(url, output_dir, as_voice=False, user_id=user_id)
@@ -2580,6 +2587,9 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
     if is_pinterest_url(url):
         from app.fb_pinterest import download_pinterest_audio
         return download_pinterest_audio(url, output_dir, as_voice, user_id)
+    from app.reddit import is_reddit_url, download_reddit_audio
+    if is_reddit_url(url):
+        return download_reddit_audio(url, output_dir, as_voice, user_id)
     if is_soundcloud_url(url) and not as_voice:
         return _download_soundcloud_original(url, output_dir, user_id)
     if is_soundcloud_url(url):

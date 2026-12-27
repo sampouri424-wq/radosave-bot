@@ -154,12 +154,12 @@ class MenuTests(unittest.TestCase):
     def test_two_column_grid(self):
         rows = platform_keyboard("fa").inline_keyboard
         platform_rows = [r for r in rows if any((b.callback_data or "").startswith("plat:") for b in r)]
-        self.assertEqual(len(PLATFORM_ORDER), 9)
+        self.assertEqual(len(PLATFORM_ORDER), 10)
         self.assertTrue(all(len(r) <= 2 for r in platform_rows))
-        # Spotify paired with Facebook, Pinterest on the last platform row
+        # Spotify paired with Facebook, Pinterest paired with Reddit on the last platform row
         pair = [b.callback_data for b in platform_rows[3]]
         self.assertEqual(pair, ["plat:spotify", "plat:facebook"])
-        self.assertEqual([b.callback_data for b in platform_rows[4]], ["plat:pinterest"])
+        self.assertEqual([b.callback_data for b in platform_rows[4]], ["plat:pinterest", "plat:reddit"])
         tail = [[b.callback_data for b in r] for r in rows[len(platform_rows):]]
         self.assertEqual(tail, [["support:open", "menu:lang"], ["menu:lang"]])
 

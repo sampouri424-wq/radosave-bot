@@ -43,6 +43,7 @@ from app.downloader import (
     is_youtube_url,
 )
 from app.fb_pinterest import is_facebook_url, is_pinterest_url
+from app.reddit import is_reddit_url
 from app.ig_story import is_instagram_story_url
 from app.spotify import is_spotify_url
 from app.youtube_queue import is_cobalt_backed_url
@@ -65,6 +66,7 @@ def is_prefetchable_url(url: str) -> bool:
         or is_twitter_url(url)
         or is_threads_url(url)
         or is_facebook_url(url)
+        or is_reddit_url(url)
         or is_soundcloud_url(url)
         or is_spotify_url(url)
         or is_youtube_url(url)

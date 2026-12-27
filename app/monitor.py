@@ -85,6 +85,7 @@ _PLATFORM_FA = {
     "threads": "تردز",
     "facebook": "فیسبوک",
     "pinterest": "پینترست",
+    "reddit": "ردیت",
 }
 
 _MEDIA_FA = {"video": "ویدیو", "audio": "صدا (MP3)", "voice": "ویس"}
