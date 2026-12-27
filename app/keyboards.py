@@ -188,13 +188,13 @@ def force_join_keyboard(lang: str, channel_url: str) -> InlineKeyboardMarkup:
     )
 
 
-def audio_only_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
+def audio_only_keyboard(token: str, lang: str, soundcloud: bool = False) -> InlineKeyboardMarkup:
     """برای سکوهای فقط‌صدا مثل ساندکلود: فقط ویس تلگرام و فایل MP3 + بازگشت به منوی پلتفرم‌ها."""
     return InlineKeyboardMarkup(
         [
             [
                 _ui_button(lang, "btn_voice", "voice", callback_data=f"type:voice:{token}"),
-                _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
+                _ui_button(lang, "btn_audio_soundcloud" if soundcloud else "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
             ],
             [
                 _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),

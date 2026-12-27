@@ -2472,6 +2472,88 @@ class _YtDirectSkipped(Exception):
     """نشانه‌ی داخلی: تلاش مستقیم یوتیوب به‌خاطر circuit breaker رد شد."""
 
 
+def _probe_audio_codec(path: Path) -> tuple[str, str]:
+    """(codec_name, format_name) of the first audio stream, or ('', '') if unknown."""
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=codec_name:format=format_name", "-of", "json", str(path)],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        data = json.loads(res.stdout)
+        streams = data.get("streams") or []
+        codec = (streams[0].get("codec_name") or "").lower() if streams else ""
+        fmt = ((data.get("format") or {}).get("format_name") or "").lower()
+        return codec, fmt
+    except Exception as exc:
+        logger.info("ffprobe audio codec check failed for %s: %s", path.name, type(exc).__name__)
+        return "", ""
+
+
+def _download_soundcloud_original(url: str, output_dir: Path, user_id: Optional[int] = None) -> tuple[Path, str]:
+    """SoundCloud audio (not voice): deliver the best original stream without re-encoding.
+
+    AAC is delivered as .m4a (stream-copy remux only if the container is not MP4/M4A);
+    an MP3 source is kept as .mp3; anything else falls back to the MP3 conversion.
+    """
+    url = resolve_soundcloud_url(url)
+    ydl_opts = {
+        "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "max_filesize": effective_source_max_bytes(),
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 3,
+        "fragment_retries": 3,
+    }
+    _apply_common_opts(ydl_opts, user_id)
+    try:
+        with yt_dlp.YoutubeDL(_with_pot_logger(ydl_opts)) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+            if "entries" in info and info["entries"]:
+                info = next((e for e in info["entries"] if e), info["entries"][0])
+            title = (info.get("title") or "").strip()
+            src = _find_downloaded_file(info, ydl, output_dir)
+    except Exception as exc:
+        _raise_if_job_aborted(output_dir, exc)
+        raise
+    if src.suffix.lower() in IMAGE_EXTS:
+        raise PhotoOnlyError(url)
+
+    codec, fmt = _probe_audio_codec(src)
+    suffix = src.suffix.lower()
+    if codec == "mp3" or (not codec and suffix == ".mp3"):
+        if suffix != ".mp3":
+            dst = src.with_suffix(".mp3")
+            src.replace(dst)
+            src = dst
+        logger.info("SoundCloud original MP3 delivered without conversion for %s.", url)
+        return src, title
+    if codec == "aac" or (not codec and suffix in {".m4a", ".mp4", ".aac"}):
+        if suffix == ".m4a" and "mp4" in fmt:
+            logger.info("SoundCloud original AAC/M4A delivered without conversion for %s.", url)
+            return src, title
+        out = output_dir / f"{src.stem}.m4a"
+        if out == src:
+            out = output_dir / f"{src.stem}_audio.m4a"
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(src), "-vn", "-c:a", "copy", "-movflags", "+faststart", str(out)],
+                capture_output=True, text=True, check=True, timeout=120,
+            )
+            logger.info("SoundCloud AAC remuxed (stream copy) to M4A for %s.", url)
+            return out, title
+        except Exception as exc:
+            _raise_if_job_aborted(output_dir, exc)
+            logger.info("SoundCloud M4A remux failed (%s); converting to MP3 for %s.", type(exc).__name__, url)
+    logger.info("SoundCloud source codec %s (%s) is not AAC/MP3; converting to MP3 for %s.", codec or "?", suffix, url)
+    return _convert_audio(src, output_dir, False), title
+
+
 def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
     """دانلود صدا و تبدیل به ویس تلگرام (OGG Opus) یا فایل MP3."""
     if is_spotify_url(url):
@@ -2491,6 +2573,8 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
     if is_pinterest_url(url):
         from app.fb_pinterest import download_pinterest_audio
         return download_pinterest_audio(url, output_dir, as_voice, user_id)
+    if is_soundcloud_url(url) and not as_voice:
+        return _download_soundcloud_original(url, output_dir, user_id)
     if is_soundcloud_url(url):
         url = resolve_soundcloud_url(url)
     target_codec = "opus" if as_voice else "mp3"

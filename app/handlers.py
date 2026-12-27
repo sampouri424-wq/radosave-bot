@@ -1339,7 +1339,7 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if is_audio_only_url(url):
         await tg_retry(lambda: message.reply_text(
             _audio_choice_text(lang, url),
-            reply_markup=audio_only_keyboard(token, lang),
+            reply_markup=audio_only_keyboard(token, lang, soundcloud=is_soundcloud_url(url)),
             reply_to_message_id=message.message_id,
         ))
         _schedule_prefetch(user_id, url, context)
@@ -1524,7 +1524,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
             elif is_audio_only_url(pending.url):
                 await safe_edit_message_text(
-                    query, t(lang, "choose_type_spotify" if is_spotify_url(pending.url) else "choose_type_audio"), reply_markup=audio_only_keyboard(token, lang)
+                    query, t(lang, "choose_type_spotify" if is_spotify_url(pending.url) else "choose_type_audio"), reply_markup=audio_only_keyboard(token, lang, soundcloud=is_soundcloud_url(pending.url))
                 )
             elif pending.media_type == "video":
                 # صفحه قبلی: انتخاب کیفیت ویدیو
@@ -1564,7 +1564,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if is_audio_only_url(item.url):
             await safe_edit_message_text(query,
                 _audio_choice_text(lang, item.url),
-                reply_markup=audio_only_keyboard(token, lang),
+                reply_markup=audio_only_keyboard(token, lang, soundcloud=is_soundcloud_url(item.url)),
             )
             return
         await safe_edit_message_text(query,
@@ -1719,11 +1719,13 @@ def _mtproto_kind(media_type: str, file_path: Path) -> str:
     return "document"
 
 
-def _downloading_status_text(lang: str, media_type: str, quality: str) -> str:
+def _downloading_status_text(lang: str, media_type: str, quality: str, url: str = "") -> str:
     if media_type == "video":
         return t(lang, "downloading_video", quality=t(lang, f"q_label_{quality}"))
     if media_type == "voice":
         return t(lang, "downloading_voice")
+    if url and is_soundcloud_url(url):
+        return t(lang, "downloading_audio_soundcloud")
     return t(lang, "downloading_audio")
 
 
@@ -1742,7 +1744,7 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
         await safe_edit_message_text(query, t(lang, "queued", position=position))
 
     async def on_start() -> None:
-        await safe_edit_message_text(query, _downloading_status_text(lang, cache_key[1], cache_key[2]))
+        await safe_edit_message_text(query, _downloading_status_text(lang, cache_key[1], cache_key[2], url))
 
     async def on_duplicate() -> None:
         await safe_edit_message_text(query, t(lang, "queue_duplicate"))
@@ -2149,7 +2151,10 @@ async def _process_download_inner(
     elif media_type == "voice":
         await safe_edit_message_text(query, t(lang, "downloading_voice"))
     else:
-        await safe_edit_message_text(query, t(lang, "downloading_audio"))
+        await safe_edit_message_text(
+            query,
+            t(lang, "downloading_audio_soundcloud" if is_soundcloud_url(url) else "downloading_audio"),
+        )
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="tgdl_"))
     cache_key = _cache_key(url, media_type, quality)
