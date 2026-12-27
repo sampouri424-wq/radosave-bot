@@ -20,6 +20,7 @@ from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from app.progress import ProgressReporter
 from app import jobstate
+from app import inflight
 from telegram.ext import ContextTypes
 
 from app.config import (
@@ -420,6 +421,12 @@ def _build_auto_delete_state_text(entries: list) -> str:
         extra = _members_mod.pinned_extra_entries()
     except Exception:
         extra = []
+    try:
+        # دانلودهای در صف/در حال انجام (برای خبر دادن به کاربر بعد از ری‌استارت)
+        from app import inflight as _inflight_mod
+        extra = list(extra) + _inflight_mod.extra_entries()
+    except Exception:
+        pass
     body = json.dumps(kept + extra, separators=(",", ":"))
     # اگر خیلی زیاد شد، زودترین حذف‌ها (مهم‌ترین‌ها) نگه داشته می‌شوند.
     while kept and len(AUTO_DELETE_STATE_HEADER) + 1 + len(body) > _AUTO_DELETE_STATE_MAX_CHARS:
@@ -1812,14 +1819,27 @@ async def _process_download(
 ) -> None:
     # محدودیت هر کاربر: فقط یک دانلود در صف یا در حال انجام. اسلات همین‌جا گرفته می‌شود
     # (بدون await بین بررسی و ثبت) و در finally همیشه آزاد می‌شود.
+    inflight_token = None
     limit_user_id = getattr(getattr(query, "from_user", None), "id", None)
     if not _begin_user_download(limit_user_id):
         logger.info("Per-user limit: user %s already has a download queued or running; rejected %s", limit_user_id, url)
         await _tell_user_download_busy(query, lang)
         return
     try:
+        try:
+            _msg = getattr(query, "message", None)
+            inflight_token = inflight.start(
+                limit_user_id,
+                getattr(_msg, "chat_id", None) or getattr(getattr(_msg, "chat", None), "id", None),
+                lang,
+                getattr(_msg, "message_id", None),
+                getattr(context, "bot", None),
+            )
+        except Exception:
+            inflight_token = None
         await _process_download_inner(query, context, url, media_type, quality, lang)
     finally:
+        inflight.finish(inflight_token)
         _end_user_download(limit_user_id)
 
 

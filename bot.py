@@ -31,6 +31,7 @@ from app.handlers import (
     start_command,
 )
 from app import members
+from app import inflight
 from telegram.ext import TypeHandler
 from app.support import (
     route_document_message,
@@ -257,6 +258,10 @@ async def run_webhook(base_url: str) -> None:
             await members.restore_members(application.bot, get_archive_channel_id())
         except Exception as exc:
             logger.warning("Members restore failed: %s", type(exc).__name__)
+        try:
+            inflight.start_startup_check(application.bot)
+        except Exception as exc:
+            logger.warning("In-flight restart check failed to start: %s", type(exc).__name__)
 
         webhook_url = f"{base_url}/webhook"
         await application.bot.set_webhook(
@@ -285,6 +290,10 @@ async def run_webhook(base_url: str) -> None:
                 await members.flush_members(application.bot)
             except Exception as exc:
                 logger.warning("Members flush failed: %s", type(exc).__name__)
+            try:
+                await inflight.flush(application.bot)
+            except Exception as exc:
+                logger.warning("In-flight flush failed: %s", type(exc).__name__)
         if started:
             try:
                 await application.stop()
@@ -319,6 +328,10 @@ def main() -> None:
             await members.restore_members(application.bot, get_archive_channel_id())
         except Exception as exc:
             logger.warning("Members restore failed: %s", type(exc).__name__)
+        try:
+            inflight.start_startup_check(application.bot)
+        except Exception as exc:
+            logger.warning("In-flight restart check failed to start: %s", type(exc).__name__)
 
     async def _post_stop(application):
         try:
@@ -330,6 +343,10 @@ def main() -> None:
             await members.flush_members(application.bot)
         except Exception as exc:
             logger.warning("Members flush failed: %s", type(exc).__name__)
+        try:
+            await inflight.flush(application.bot)
+        except Exception as exc:
+            logger.warning("In-flight flush failed: %s", type(exc).__name__)
 
     app.post_init = _post_init
     app.post_stop = _post_stop
