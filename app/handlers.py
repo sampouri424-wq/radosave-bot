@@ -489,6 +489,11 @@ async def _read_archive_auto_delete_state(bot):
             _members_mod.note_pinned_text(text)
         except Exception:
             pass
+        try:
+            from app import inflight as _inflight_mod
+            _inflight_mod.note_pinned_text(text)
+        except Exception:
+            pass
         return True, _parse_auto_delete_state_text(text)
     return True, []
 
@@ -496,6 +501,12 @@ async def _read_archive_auto_delete_state(bot):
 async def _write_archive_auto_delete_state(bot) -> bool:
     """وضعیت فعلی را در پیام سنجاق‌شده آرشیو می‌نویسد (ساخت + سنجاق در اولین بار، ویرایش بعداً)."""
     global _auto_delete_state_message_id
+    try:
+        from app import inflight as _inflight_mod
+        if _inflight_mod.writes_frozen():
+            return True  # بعد از flush خاموش‌شدن دیگر چیزی نوشته نمی‌شود
+    except Exception:
+        pass
     archive_id = _auto_delete_archive_id()
     if archive_id is None or bot is None:
         return False

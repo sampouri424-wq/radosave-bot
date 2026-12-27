@@ -64,6 +64,9 @@ class FakeBot:
 def reset():
     F._records.clear()
     F._notified.clear()
+    F._previous.clear()
+    F._prev_shutdown.clear()
+    F._frozen = False
     F._dirty = False
     H._auto_delete_state_message_id = 10
 
@@ -91,7 +94,7 @@ class InflightTests(unittest.IsolatedAsyncioTestCase):
     def test_finish_removes_record(self):
         tok = F.start(1, 100, "fa", 7)
         F.finish(tok)
-        self.assertEqual(F.extra_entries(), [])
+        self.assertEqual([e for e in F.extra_entries() if "rsif" in e], [])
 
     def test_start_never_raises(self):
         self.assertIsNone(F.start("bad", object(), "fa"))
@@ -100,32 +103,32 @@ class InflightTests(unittest.IsolatedAsyncioTestCase):
         old = H.AUTO_DELETE_STATE_HEADER + '\n[[100,5,123],{"rsif":[[1,100,"fa",7,"oldboot"],[2,200,"en",8,"oldboot"]]}]'
         bot = FakeBot(old)
         H._AUTO_DELETE_PENDING[(100, 5)] = 123
-        n = await F.check_interrupted(bot)
+        n = await F.check_interrupted(bot, final=True)
         self.assertEqual(n, 2)
         self.assertIn((100, 7, F.MSG_FA), bot.edits)
         self.assertIn((200, 8, F.MSG_EN), bot.edits)
         # records cleared from archive, auto-delete entry kept
         self.assertEqual(F.parse_records(bot.pinned_text), [])
         self.assertEqual(H._parse_auto_delete_state_text(bot.pinned_text), [(100, 5, 123.0)])
-        self.assertEqual(await F.check_interrupted(bot), 0)
+        self.assertEqual(await F.check_interrupted(bot, final=True), 0)
         self.assertEqual(len([e for e in bot.edits if e[0] != "archive"]), 2)
 
     async def test_current_boot_records_not_notified(self):
         F.start(3, 300, "fa", 9)
         bot = FakeBot(H._build_auto_delete_state_text([]))
-        self.assertEqual(await F.check_interrupted(bot), 0)
+        self.assertEqual(await F.check_interrupted(bot, final=True), 0)
         self.assertEqual(bot.edits, [])
 
     async def test_edit_failure_falls_back_to_new_message(self):
         bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot"]]}]')
         bot.fail_edit = BadRequest("Message to edit not found")
-        self.assertEqual(await F.check_interrupted(bot), 1)
+        self.assertEqual(await F.check_interrupted(bot, final=True), 1)
         self.assertEqual(bot.sent, [(100, F.MSG_FA)])
 
     async def test_blocked_user_handled(self):
         bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"en",7,"oldboot"]]}]')
         bot.fail_edit = Forbidden("bot was blocked by the user")
-        self.assertEqual(await F.check_interrupted(bot), 1)
+        self.assertEqual(await F.check_interrupted(bot, final=True), 1)
         self.assertEqual(bot.sent, [])
         self.assertEqual(F.parse_records(bot.pinned_text), [])
 
@@ -133,6 +136,60 @@ class InflightTests(unittest.IsolatedAsyncioTestCase):
         for m in (F.MSG_FA, F.MSG_EN):
             self.assertNotIn("\U0001F1EE\U0001F1F7", m)
             self.assertNotIn("سلام", m)
+
+
+class RestoreRegressionTests(unittest.IsolatedAsyncioTestCase):
+    """The real restore_pending_auto_deletes path must not erase previous-boot records."""
+
+    def setUp(self):
+        reset()
+        self.old_archive = H.ARCHIVE_CHANNEL_ID
+        self.old_runtime = H._runtime_archive_channel_id
+        H._runtime_archive_channel_id = None
+        H.ARCHIVE_CHANNEL_ID = 555
+        H._auto_delete_state_message_id = None
+
+    def tearDown(self):
+        H.ARCHIVE_CHANNEL_ID = self.old_archive
+        H._runtime_archive_channel_id = self.old_runtime
+
+    async def test_restore_rewrite_keeps_previous_record_and_user_is_notified(self):
+        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot"]]},{"rsifm":{"w":"oldboot","sd":"oldboot"}}]')
+        await H.restore_pending_auto_deletes(bot)
+        self.assertIn("oldboot", bot.pinned_text)
+        tok = F.start(5, 500, "fa", 3)
+        await F.write_state(bot)
+        F.finish(tok)
+        await F.write_state(bot)
+        self.assertIn("oldboot", bot.pinned_text)
+        n = await F.check_interrupted(bot)
+        self.assertEqual(n, 1)
+        self.assertIn((100, 7, F.MSG_FA), bot.edits)
+        self.assertNotIn("oldboot", bot.pinned_text)
+
+    async def test_overlap_uses_latest_old_list_and_waits_for_shutdown(self):
+        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot"]]},{"rsifm":{"w":"oldboot"}}]')
+        await H.restore_pending_auto_deletes(bot)
+        self.assertEqual(await F.check_interrupted(bot), 0)
+        bot.pinned_text = H.AUTO_DELETE_STATE_HEADER + '\n[{"rsifm":{"w":"oldboot","sd":"oldboot"}}]'
+        self.assertEqual(await F.check_interrupted(bot), 0)
+        self.assertEqual([e for e in bot.edits if e[0] != "archive"], [])
+
+    async def test_frozen_after_shutdown_flush(self):
+        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[]')
+        tok = F.start(1, 100, "fa", 7)
+        await F.flush(bot)
+        self.assertIn('"sd"', bot.pinned_text)
+        F.finish(tok)
+        before = bot.pinned_text
+        self.assertTrue(await H._write_archive_auto_delete_state(bot))
+        self.assertEqual(bot.pinned_text, before)
+
+    def test_records_capped(self):
+        for i in range(F.MAX_RECORDS + 10):
+            F.start(i + 1, 1000 + i, "fa", i + 1)
+        rows = [e for e in F.extra_entries() if "rsif" in e][0]["rsif"]
+        self.assertLessEqual(len(rows), F.MAX_RECORDS)
 
 
 if __name__ == "__main__":

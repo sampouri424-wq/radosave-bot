@@ -81,7 +81,8 @@ class ArchiveBot:
             return None
         text = self.messages[self.pinned]
         assert text.split("\n")[0] == HEADER, text
-        return json.loads(text.split("\n", 1)[1])
+        # dict elements (members blob, in-flight records/metadata) are not auto-delete entries
+        return [e for e in json.loads(text.split("\n", 1)[1]) if not isinstance(e, dict)]
 
 
 def reset_state(archive=ARCHIVE):
@@ -279,7 +280,7 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(text), 3800)
         kept = json.loads(text.split("\n", 1)[1])
         self.assertEqual(kept[0], entries[0], "earliest entries kept")
-        self.assertEqual(handlers._build_auto_delete_state_text([]), HEADER + "\n[]")
+        self.assertEqual([e for e in json.loads(handlers._build_auto_delete_state_text([]).split("\n", 1)[1]) if not isinstance(e, dict)], [])
 
     async def test_late_reconcile_picks_up_old_container_shutdown_flush(self):
         # Render starts the new container before stopping the old one: the old container's

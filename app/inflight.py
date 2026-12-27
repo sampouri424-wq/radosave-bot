@@ -26,6 +26,8 @@ DEBOUNCE_SECONDS = 3.0
 MIN_WRITE_INTERVAL = 4.0
 # Render starts the new container before stopping the old one; the old one flushes on shutdown.
 CHECK_DELAYS = (30.0, 30.0, 45.0, 60.0)
+MAX_RECORDS = 40          # cap so the pinned state message stays far below 4096 chars
+META_KEY = "rsifm"        # {"w": writer boot id, "sd": boot id whose shutdown flush wrote this}
 
 MSG_FA = "⚠️ ربات وسط دانلودت دوباره راه‌اندازی شد و دانلود قطع شد. لطفاً لینک رو دوباره بفرست."
 MSG_EN = "⚠️ The bot restarted during your download and it was interrupted. Please send the link again."
@@ -38,6 +40,9 @@ _writer_task: Optional[asyncio.Task] = None
 _last_write = 0.0
 _notified: set = set()
 _check_task: Optional[asyncio.Task] = None
+_previous: dict = {}         # key -> record from an earlier process, not yet notified
+_prev_shutdown: set = set()  # earlier boot ids whose shutdown flush has been seen
+_frozen = False              # set after this process's shutdown flush: no more writes
 
 
 def message_for(lang: str) -> str:
@@ -53,28 +58,78 @@ def _archive_id() -> Optional[int]:
         return None
 
 
+def _row(r: dict, boot: str) -> list:
+    return [r["user_id"], r["chat_id"], r["lang"], r["message_id"], boot]
+
+
+def writes_frozen() -> bool:
+    return _frozen
+
+
 def extra_entries() -> list:
-    """Element added by the auto-delete state writer so its rewrites keep our records."""
+    """Element added by the auto-delete state writer so its rewrites keep our records.
+
+    Previous-process records that have not been notified yet are kept too, so the
+    startup rewrite in restore_pending_auto_deletes (or any later rewrite) cannot erase them.
+    """
     try:
-        recs = _serializable()
-        return [{KEY: recs}] if recs else []
+        own = [_row(r, BOOT_ID) for r in list(_records.values())]
+        prev = [_row(r, r["boot"]) for r in list(_previous.values())]
+        recs = (own + prev)[:MAX_RECORDS]
+        meta = {"w": BOOT_ID}
+        if _frozen:
+            meta["sd"] = BOOT_ID
+        out = []
+        if recs:
+            out.append({KEY: recs})
+        out.append({META_KEY: meta})
+        return out
     except Exception:
         return []
 
 
-def _serializable() -> list:
-    return [[r["user_id"], r["chat_id"], r["lang"], r["message_id"], BOOT_ID] for r in list(_records.values())]
+def _key(r: dict) -> tuple:
+    return (r["boot"], r["user_id"], r["chat_id"], r["message_id"])
 
 
-def parse_records(text: Optional[str]) -> list:
+def note_pinned_text(text: Optional[str]) -> None:
+    """Called whenever the pinned state message is read. Remembers earlier-process records.
+
+    If the text was written by an earlier process, its list is authoritative for that
+    process (a download that finished there during the deploy overlap disappears from it).
+    """
+    try:
+        recs, meta = parse_state(text)
+        writer = meta.get("w")
+        sd = meta.get("sd")
+        if sd and sd != BOOT_ID:
+            _prev_shutdown.add(str(sd))
+        old = [r for r in recs if r["boot"] != BOOT_ID]
+        if writer and writer != BOOT_ID:
+            boots = {writer} | {r["boot"] for r in old}
+            for k in [k for k, r in _previous.items() if r["boot"] in boots]:
+                if k not in _notified:
+                    _previous.pop(k, None)
+        for r in old:
+            k = _key(r)
+            if k not in _notified:
+                _previous[k] = r
+    except Exception:
+        pass
+
+
+def parse_state(text: Optional[str]) -> tuple:
     if not text or "\n" not in text:
-        return []
+        return [], {}
     try:
         data = json.loads(text.split("\n", 1)[1].strip() or "[]")
     except Exception:
-        return []
+        return [], {}
     out = []
+    meta: dict = {}
     for entry in data if isinstance(data, list) else []:
+        if isinstance(entry, dict) and isinstance(entry.get(META_KEY), dict):
+            meta = entry[META_KEY]
         if isinstance(entry, dict) and isinstance(entry.get(KEY), list):
             for rec in entry[KEY]:
                 try:
@@ -87,7 +142,11 @@ def parse_records(text: Optional[str]) -> list:
                     })
                 except Exception:
                     continue
-    return out
+    return out, meta
+
+
+def parse_records(text: Optional[str]) -> list:
+    return parse_state(text)[0]
 
 
 # ---------- download lifecycle (called from handlers) ----------
@@ -125,7 +184,7 @@ def finish(token) -> None:
 
 def _schedule_write() -> None:
     global _dirty, _writer_task
-    if _archive_id() is None:
+    if _archive_id() is None or _frozen:
         return
     _dirty = True
     try:
@@ -167,6 +226,7 @@ async def write_state(bot=None) -> bool:
                 pinned = getattr(chat, "pinned_message", None)
                 if H._pinned_is_state_message(pinned):
                     H._auto_delete_state_message_id = int(pinned.message_id)
+                    note_pinned_text(getattr(pinned, "text", None))
                 else:
                     msg = await bot.send_message(archive_id, H._build_auto_delete_state_text(H._auto_delete_entries_snapshot()), disable_notification=True)
                     H._auto_delete_state_message_id = int(msg.message_id)
@@ -197,7 +257,7 @@ async def write_state(bot=None) -> bool:
 
 async def flush(bot=None) -> None:
     """On shutdown: persist the current in-flight set immediately."""
-    global _writer_task
+    global _writer_task, _frozen
     task = _writer_task
     if task is not None and not task.done():
         task.cancel()
@@ -209,6 +269,7 @@ async def flush(bot=None) -> None:
     if _archive_id() is None:
         return
     try:
+        _frozen = True  # mark this write as the shutdown flush; later writes are refused
         await asyncio.wait_for(write_state(bot), timeout=10)
         logger.info("In-flight downloads flushed on shutdown (%d).", len(_records))
     except Exception as exc:
@@ -228,6 +289,7 @@ async def _read_records(bot) -> Optional[list]:
         from app import handlers as H
         if pinned is not None and H._pinned_is_state_message(pinned) and H._auto_delete_state_message_id is None:
             H._auto_delete_state_message_id = int(pinned.message_id)
+        note_pinned_text(text)
         return parse_records(text)
     except Exception as exc:
         logger.warning("In-flight state read failed (%s)", type(exc).__name__)
@@ -266,27 +328,25 @@ async def _notify(bot, rec: dict) -> bool:
         return False
 
 
-async def check_interrupted(bot) -> int:
+async def check_interrupted(bot, final: bool = False) -> int:
     records = await _read_records(bot)
-    if records is None:
+    if records is None and not _previous:
         return 0
-    old = [r for r in records if r["boot"] != BOOT_ID]
     notified = 0
-    pending_retry = False
-    done_keys = set()
-    for rec in old:
-        key = (rec["boot"], rec["user_id"], rec["chat_id"], rec["message_id"])
-        if key in _notified or key in done_keys:
-            done_keys.add(key)
+    changed = False
+    for key, rec in list(_previous.items()):
+        if key in _notified:
+            _previous.pop(key, None)
             continue
-        done_keys.add(key)
+        # Wait for the old container's shutdown flush, unless this is the final check (crash).
+        if not final and rec["boot"] not in _prev_shutdown:
+            continue
         if await _notify(bot, rec):
             _notified.add(key)
+            _previous.pop(key, None)
             notified += 1
-        else:
-            pending_retry = True
-    if old and not pending_retry:
-        # Drop the interrupted records; keep this process's own records.
+            changed = True
+    if changed:
         await write_state(bot)
     if notified:
         logger.info("Notified %d user(s) whose download was interrupted by a restart.", notified)
@@ -306,11 +366,20 @@ def start_startup_check(bot) -> None:
         _check_task = asyncio.create_task(_startup_checks(bot))
 
 
+async def capture_previous(bot) -> None:
+    """Read the pinned state once at startup (covers AUTO_DELETE_SECONDS <= 0, when restore skips it)."""
+    await _read_records(bot)
+
+
 async def _startup_checks(bot) -> None:
     try:
-        for delay in CHECK_DELAYS:
+        await capture_previous(bot)
+        last = len(CHECK_DELAYS) - 1
+        for i, delay in enumerate(CHECK_DELAYS):
             await asyncio.sleep(delay)
-            await check_interrupted(bot)
+            await check_interrupted(bot, final=(i == last))
+        if _previous:
+            logger.info("In-flight startup checks done; %d earlier-process record(s) still un-notified.", len(_previous))
     except asyncio.CancelledError:
         raise
     except Exception as exc:
