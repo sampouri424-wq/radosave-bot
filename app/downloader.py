@@ -1391,7 +1391,7 @@ def _offip_opts(ydl_opts: dict, proxy: str, client: str) -> dict:
 
 _COBALT_API_TIMEOUT = float(os.getenv("COBALT_API_TIMEOUT", "22"))      # قبلاً ۸ ثانیه
 _COBALT_FILE_TIMEOUT = float(os.getenv("COBALT_FILE_TIMEOUT", "120"))   # مهلت هر خواندن سوکت (بی‌حرکتی)، نه کل زمان دانلود
-_BRIDGE_TRUNCATED_RATIO = 0.8   # اگر کمتر از ۸۰٪ حجم تخمینی برسد، فایل ناقص حساب می‌شود   # قبلاً ۶۰ ثانیه
+_BRIDGE_TRUNCATED_RATIO = 0.5   # اگر کمتر از ۵۰٪ حجم تخمینی برسد، فایل ناقص حساب می‌شود   # قبلاً ۶۰ ثانیه
 _COBALT_ROUNDS = 5            # حداکثر دور تلاش (هر دور: مسابقه‌ی موازی بین حداکثر ۳ نمونه)؛ سرور واسط گاهی فایل خالی از clxxped-lime می‌دهد
 _COBALT_RACE_WIDTH = 3        # حداکثر تعداد نمونه‌ی همزمان در هر مسابقه
 _COBALT_BACKOFF = (0.8, 1.6)  # مکث کوتاه بین دورها (ثانیه)
@@ -1399,6 +1399,7 @@ _cobalt_host_latency: dict = {}   # host -> آخرین زمان پاسخ موف�
 _cobalt_host_bad: dict = {}       # host -> زمان آخرین خطای اتصال
 _cobalt_latency_lock = threading.Lock()
 _COBALT_HOST_COOLDOWN = float(os.getenv("COBALT_HOST_COOLDOWN", "240"))  # میزبان خطادار ۴ دقیقه کنار گذاشته می‌شود
+_COBALT_QUICK_FAILURE_SECONDS = 30.0   # تلاش‌های اضافه فقط بعد از شکست سریع
 _COBALT_MAX_ATTEMPTS_PER_HOST = 4   # حداکثر تلاش برای هر میزبان در یک درخواست (قبلاً تا ۵ دور روی همان میزبان)
 _cobalt_host_cooldown_until: dict = {}   # host -> زمان پایان cooldown (time.time)
 
@@ -1506,6 +1507,12 @@ def _cobalt_ranked_apis() -> list:
     return sorted(apis, key=key)
 
 
+def _raise_if_job_aborted(path, exc=None) -> None:
+    """Stop this download (no further fallbacks) if the watchdog aborted its job."""
+    if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(path):
+        raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+
+
 def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow_picker: bool) -> str:
     """یک تلاش کامل روی یک نمونه: درخواست API + دانلود فایل. عنوان را برمی‌گرداند یا خطا می‌دهد."""
     host = urllib.parse.urlsplit(api).hostname or api
@@ -1513,8 +1520,7 @@ def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow
     try:
         data = _cobalt_request(api, payload)
     except Exception as exc:
-        if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+        _raise_if_job_aborted(dest, exc)
         _cobalt_mark_failed(api, str(exc))
         raise
     status = data.get("status")
@@ -1531,8 +1537,7 @@ def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow
     try:
         _download_bridge_file(media_url, dest)
     except Exception as exc:
-        if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+        _raise_if_job_aborted(dest, exc)
         dest.unlink(missing_ok=True)
         _cobalt_mark_failed(api, str(exc))
         raise
@@ -1572,6 +1577,8 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
     errors: list = []
     attempts: dict = {}
     dropped: set = set()   # میزبان‌هایی که در همین درخواست کنار گذاشته شده‌اند
+    quick_failure: dict = {}   # آخرین شکست هر میزبان سریع بود (زیر ۳۰ ثانیه)؟
+    started_at: dict = {}
     max_passes = _COBALT_MAX_ATTEMPTS_PER_HOST if rounds is None else max(1, min(int(rounds), _COBALT_MAX_ATTEMPTS_PER_HOST))
     if rounds is not None and int(rounds) < _COBALT_MAX_ATTEMPTS_PER_HOST:
         max_passes = max(1, int(rounds))
@@ -1591,6 +1598,7 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
         for idx, api in enumerate(group):
             dest = output_dir / f"cobalt_{mode}_{q if mode == 'video' else 'audio'}_{token}_{idx}{ext}"
             dests[api] = dest
+            started_at[api] = time.monotonic()
             futures[pool.submit(_cobalt_try_one, api, payload, dest, mode == "video", mode == "video")] = api
         winner = None
         try:
@@ -1602,11 +1610,11 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
                     winner = (dests[api], title, host)
                     break
                 except Exception as exc:
-                    if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                        raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                    _raise_if_job_aborted(output_dir, exc)
                     errors.append(f"{host}: {str(exc)[:100]}")
                     logger.info("Cobalt %s attempt %d failed for %s: %s", host, attempts.get(api, 0), url, str(exc)[:150])
                     dropped.add(api)  # خطای سخت یا فایل خالی: در همین درخواست دوباره روی همین میزبان نمی‌رویم
+                    quick_failure[api] = (time.monotonic() - started_at.get(api, time.monotonic())) < _COBALT_QUICK_FAILURE_SECONDS
                     if getattr(exc, "code", None) == 429 or "429" in str(exc):
                         _note_cobalt_rate_limit()
                         logger.info("Cobalt %s returned HTTP 429; skipping it for the rest of this request for %s.", host, url)
@@ -1626,6 +1634,10 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
         # برای فایل خالی گذرا یک بار دیگر امتحان می‌کنیم اگر هیچ میزبان دیگری نبود و خطا 429 نبود.
         transient = [a for a in group if a in dropped and attempts.get(a, 0) < _COBALT_MAX_ATTEMPTS_PER_HOST
                      and not any("429" in e for e in errors[-len(group):])]
+        # تلاش‌های ۳ و ۴ فقط وقتی شکست قبلی سریع بوده (فایل خالی/5xx در چند ثانیه)؛
+        # تایم‌اوت طولانی یا انتقال ناقص بزرگ چهار بار تکرار نمی‌شود.
+        if rnd >= 1:
+            transient = [a for a in transient if quick_failure.get(a, False)]
         if transient and len(healthy) == 1 and max_passes > 1:
             for a in transient:
                 dropped.discard(a)
@@ -1664,8 +1676,7 @@ def _cobalt_video_with_stepdown(url: str, output_dir: Path, quality: str) -> tup
         try:
             cand, cand_title = _cobalt_fetch(url, output_dir, "video", lower)
         except Exception as exc:
-            if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+            _raise_if_job_aborted(output_dir, exc)
             logger.info("Cobalt step-down to %s failed for %s: %s", lower, url, str(exc)[:150])
             continue
         cand_size = cand.stat().st_size
@@ -1689,8 +1700,7 @@ def _cobalt_only_video(url: str, output_dir: Path, quality: str) -> Optional[Dow
         path, title = _cobalt_video_with_stepdown(url, output_dir, quality)
         return _single(path, title)
     except Exception as exc:
-        if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+        _raise_if_job_aborted(output_dir, exc)
         logger.info("Cobalt video bridge failed for %s: %s", url, str(exc)[:200])
     return None
 
@@ -1705,8 +1715,7 @@ def _cobalt_only_audio(url: str, output_dir: Path, as_voice: bool) -> Optional[t
             return _convert_audio(src, output_dir, False), title
         return src, title
     except Exception as exc:
-        if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+        _raise_if_job_aborted(output_dir, exc)
         logger.info("Cobalt audio bridge failed for %s: %s", url, str(exc)[:200])
     return None
 
@@ -1841,8 +1850,7 @@ def _invidious_video(url: str, output_dir: Path, quality: str) -> Optional[Downl
                 try:
                     _inv_download(vf["url"], vpath)
                 except Exception as dl_exc:
-                    if isinstance(dl_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                        raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                    _raise_if_job_aborted(output_dir, dl_exc)
                     vpath.unlink(missing_ok=True)
                     if first_ok is not None:
                         logger.info("Invidious %s step %sp failed (%s); keeping the requested quality for %s.", host, _inv_height(vf), str(dl_exc)[:100], url)
@@ -1889,8 +1897,7 @@ def _invidious_video(url: str, output_dir: Path, quality: str) -> Optional[Downl
             logger.info("YouTube fallback succeeded via Invidious %s (video, %.1f MB) for %s.", host, final.stat().st_size / 1048576, url)
             return _single(final, title)
         except Exception as exc:
-            if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+            _raise_if_job_aborted(output_dir, exc)
             _invidious_bad_until[host] = time.time() + _INVIDIOUS_COOLDOWN
             logger.info("Invidious %s video fallback failed for %s: %s", host, url, str(exc)[:160])
             _clear_dir_files(output_dir)
@@ -1924,8 +1931,7 @@ def _invidious_audio(url: str, output_dir: Path, as_voice: bool) -> Optional[tup
             logger.info("YouTube fallback succeeded via Invidious %s (audio%s) for %s.", host, ", voice" if as_voice else ", mp3", url)
             return out, title
         except Exception as exc:
-            if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+            _raise_if_job_aborted(output_dir, exc)
             _invidious_bad_until[host] = time.time() + _INVIDIOUS_COOLDOWN
             logger.info("Invidious %s audio fallback failed for %s: %s", host, url, str(exc)[:160])
             _clear_dir_files(output_dir)
@@ -1964,8 +1970,7 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
                 logger.info("YouTube off-IP fallback succeeded via configured proxy %s (%s) for %s.", _proxy_label(proxy), client, url)
                 return result
             except Exception as exc:
-                if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                    raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                _raise_if_job_aborted(output_dir, exc)
                 logger.info("Configured proxy %s (%s) failed for %s: %s", _proxy_label(proxy), client, url, str(exc)[:150])
     if not _yt_skip_direct():
         cobalt = _cobalt_only_video(url, output_dir, quality)
@@ -1987,8 +1992,7 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
             logger.info("YouTube off-IP fallback succeeded via free proxy %s for %s.", _proxy_label(proxy), url)
             return result
         except Exception as exc:
-            if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+            _raise_if_job_aborted(output_dir, exc)
             _remember_proxy(proxy, False)
             logger.info("Free proxy %s failed for %s: %s", _proxy_label(proxy), url, str(exc)[:150])
     _clear_dir_files(output_dir)
@@ -2018,8 +2022,7 @@ def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: 
                 logger.info("YouTube off-IP fallback succeeded via configured proxy %s (%s, audio) for %s.", _proxy_label(proxy), client, url)
                 return path, title
             except Exception as exc:
-                if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                    raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                _raise_if_job_aborted(output_dir, exc)
                 logger.info("Configured proxy %s (%s, audio) failed for %s: %s", _proxy_label(proxy), client, url, str(exc)[:150])
     if not _yt_skip_direct():
         cobalt = _cobalt_only_audio(url, output_dir, as_voice)
@@ -2041,8 +2044,7 @@ def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: 
             logger.info("YouTube off-IP fallback succeeded via free proxy %s (audio) for %s.", _proxy_label(proxy), url)
             return path, title
         except Exception as exc:
-            if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+            _raise_if_job_aborted(output_dir, exc)
             _remember_proxy(proxy, False)
             logger.info("Free proxy %s failed for %s: %s", _proxy_label(proxy), url, str(exc)[:150])
     _clear_dir_files(output_dir)
@@ -2266,8 +2268,7 @@ def _youtube_direct_last_resort_video(url: str, output_dir: Path, attempt, ydl_o
                 logger.info("YouTube direct yt-dlp last resort succeeded (%s) for %s.", label, url)
                 return result
         except Exception as exc:
-            if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+            _raise_if_job_aborted(output_dir, exc)
             logger.info("YouTube direct yt-dlp last resort (%s) failed for %s: %s", label, url, str(exc)[:180])
             _clear_dir_files(output_dir)
             if isinstance(exc, TimeoutError):
@@ -2295,8 +2296,7 @@ def _youtube_direct_last_resort_audio(url: str, output_dir: Path, ydl_opts: dict
                 logger.info("YouTube direct yt-dlp last resort succeeded (audio, %s) for %s.", label, url)
                 return result
         except Exception as exc:
-            if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+            _raise_if_job_aborted(output_dir, exc)
             logger.info("YouTube direct yt-dlp last resort (audio, %s) failed for %s: %s", label, url, str(exc)[:180])
             _clear_dir_files(output_dir)
             if isinstance(exc, TimeoutError):
@@ -2375,8 +2375,7 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
     except PostUnavailableError:
         raise
     except Exception as exc:
-        if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+        _raise_if_job_aborted(output_dir, exc)
         if is_youtube_url(url) and _is_yt_bot_check(exc):
             logger.warning("YouTube bot-check on direct yt-dlp for %s (%s); one fast mweb retry, then Cobalt.", url, str(exc)[:160])
             _clear_dir_files(output_dir)
@@ -2385,8 +2384,7 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
                 logger.info("YouTube fast mweb retry succeeded for %s.", url)
                 return result
             except Exception as second_exc:
-                if isinstance(second_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                    raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                _raise_if_job_aborted(output_dir, second_exc)
                 logger.info("YouTube fast mweb retry failed for %s: %s", url, str(second_exc)[:200])
                 if _is_yt_bot_check(second_exc):
                     _trip_yt_breaker(str(second_exc))
@@ -2398,8 +2396,7 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
                 if offip:
                     return offip
             except Exception as off_exc:
-                if isinstance(off_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                    raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                _raise_if_job_aborted(output_dir, off_exc)
                 logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
             _clear_dir_files(output_dir)
             raise exc
@@ -2414,8 +2411,7 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
                         logger.info("YouTube fallback succeeded via client %s with cookies for %s.", client, url)
                         return result
                     except Exception as client_exc:
-                        if isinstance(client_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                        _raise_if_job_aborted(output_dir, client_exc)
                         logger.info("YouTube client %s with cookies failed for %s: %s", client, url, str(client_exc)[:200])
             clients = (["default"] if had_cookies else []) + list(_YT_FALLBACK_CLIENTS)
             for client in clients:
@@ -2429,15 +2425,13 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
                     logger.info("YouTube fallback succeeded via yt-dlp client %s for %s.", client, url)
                     return result
                 except Exception as client_exc:
-                    if isinstance(client_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                        raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                    _raise_if_job_aborted(output_dir, client_exc)
                     logger.info("YouTube client %s failed for %s: %s", client, url, str(client_exc)[:200])
             _clear_dir_files(output_dir)
             try:
                 return _pytubefix_video(url, output_dir, quality)
             except Exception as ptb_exc:
-                if isinstance(ptb_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                    raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                _raise_if_job_aborted(output_dir, ptb_exc)
                 logger.info("pytubefix video fallback failed for %s: %s", url, str(ptb_exc)[:200])
             _clear_dir_files(output_dir)
             try:
@@ -2445,8 +2439,7 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
                 if offip:
                     return offip
             except Exception as off_exc:
-                if isinstance(off_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                    raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                _raise_if_job_aborted(output_dir, off_exc)
                 logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
             _clear_dir_files(output_dir)
             raise exc
@@ -2534,8 +2527,7 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
     except PhotoOnlyError:
         raise
     except Exception as exc:
-        if isinstance(exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+        _raise_if_job_aborted(output_dir, exc)
         if skip_direct:
             logger.info("YouTube direct attempts skipped (Render/Cobalt-first or circuit breaker); going straight to Cobalt (audio) for %s.", url)
             offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
@@ -2561,8 +2553,7 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
                 logger.info("YouTube fast mweb retry succeeded (audio) for %s.", url)
                 fast = True
             except Exception as second_exc:
-                if isinstance(second_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                    raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                _raise_if_job_aborted(output_dir, second_exc)
                 logger.info("YouTube fast mweb retry failed (audio) for %s: %s", url, str(second_exc)[:200])
                 _trip_yt_breaker(str(second_exc) if _is_yt_bot_check(second_exc) else str(exc))
             if not fast:
@@ -2571,8 +2562,7 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
                 try:
                     offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
                 except Exception as off_exc:
-                    if isinstance(off_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                        raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                    _raise_if_job_aborted(output_dir, off_exc)
                     logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
                 if not offip:
                     _clear_dir_files(output_dir)
@@ -2598,8 +2588,7 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
                         cookie_client_ok = True
                         break
                     except Exception as client_exc:
-                        if isinstance(client_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                        _raise_if_job_aborted(output_dir, client_exc)
                         logger.info("YouTube client %s with cookies failed for %s: %s", client, url, str(client_exc)[:200])
             clients = [] if cookie_client_ok else ((["default"] if had_cookies else []) + list(_YT_FALLBACK_CLIENTS))
             if not cookie_client_ok:
@@ -2621,24 +2610,21 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
                         logger.info("YouTube fallback succeeded via yt-dlp client %s (audio) for %s.", client, url)
                         break
                     except Exception as client_exc:
-                        if isinstance(client_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                        _raise_if_job_aborted(output_dir, client_exc)
                         logger.info("YouTube client %s failed for %s: %s", client, url, str(client_exc)[:200])
                 else:
                     _clear_dir_files(output_dir)
                     try:
                         return _pytubefix_audio(url, output_dir, as_voice)
                     except Exception as ptb_exc:
-                        if isinstance(ptb_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                        _raise_if_job_aborted(output_dir, ptb_exc)
                         logger.info("pytubefix audio fallback failed for %s: %s", url, str(ptb_exc)[:200])
                     _clear_dir_files(output_dir)
                     offip = None
                     try:
                         offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
                     except Exception as off_exc:
-                        if isinstance(off_exc, jobstate.DownloadAborted) or jobstate.is_aborted_for_path(output_dir if "output_dir" in dir() else dest):
-                            raise jobstate.DownloadAborted("download aborted: stalled with no progress")
+                        _raise_if_job_aborted(output_dir, off_exc)
                         logger.info("YouTube off-IP fallback error for %s: %s", url, str(off_exc)[:200])
                     if not offip:
                         _clear_dir_files(output_dir)

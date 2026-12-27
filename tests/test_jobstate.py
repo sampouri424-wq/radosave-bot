@@ -55,6 +55,7 @@ try:
 except RuntimeError as e:
     check("truncated" in str(e), "clearly truncated tunnel rejected")
 check(run(b"\x00" * (19 * MB), {"Estimated-Content-Length": str(20 * MB)}).stat().st_size == 19 * MB, "small difference from estimate accepted")
+check(run(b"\x00" * (12 * MB), {"Estimated-Content-Length": str(20 * MB)}).stat().st_size == 12 * MB, "rough estimate (60% received) accepted")
 check(run(b"\x00" * (2 * MB), {"Estimated-Content-Length": "-1"}).stat().st_size == 2 * MB, "unknown estimate accepted")
 try:
     run(b"\x00" * (2 * MB), {"Content-Length": str(3 * MB)})

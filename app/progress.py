@@ -206,19 +206,30 @@ class ProgressReporter:
         self.last_update = 0.0
         self.monitor = None
         self.long_video = False
-
-    def snapshot_downloaded(self) -> float:
-        snap = self.snapshot()
-        return float(snap["downloaded"]) if snap else 0.0
+        self.pending_monitor_size: Optional[int] = None
+        self.applied_monitor_size: Optional[int] = None
 
     def note_size(self, size) -> None:
+        """Called from download worker threads: only record plain numbers here.
+        The monitor (which touches an asyncio.Event) is updated from the event loop."""
         try:
-            if size and float(size) >= LONG_VIDEO_BYTES:
+            if not size:
+                return
+            n = int(float(size))
+            if n >= LONG_VIDEO_BYTES:
                 self.long_video = True
-            if self.snapshot_downloaded() >= LONG_VIDEO_BYTES:
-                self.long_video = True
-            if size and self.monitor is not None:
-                self.monitor.set_size(int(float(size)))
+            if self.pending_monitor_size is None or n > self.pending_monitor_size:
+                self.pending_monitor_size = n
+        except Exception:
+            pass
+
+    def apply_pending_size(self) -> None:
+        """Event-loop side: hand the recorded size to the monitor."""
+        try:
+            n = self.pending_monitor_size
+            if n and self.monitor is not None and n != self.applied_monitor_size:
+                self.applied_monitor_size = n
+                self.monitor.set_size(n)
         except Exception:
             pass
 
@@ -232,6 +243,7 @@ class ProgressReporter:
     async def close(self) -> None:
         """Stop updates. Waits for an in-flight edit so a late progress edit can never
         overwrite the uploading/done/error message written afterwards."""
+        self.apply_pending_size()
         async with self.lock:
             self.closed = True
         with _registry_lock:
@@ -247,6 +259,7 @@ class ProgressReporter:
         try:
             while not self.closed:
                 await asyncio.sleep(1.0)
+                self.apply_pending_size()
                 try:
                     await self.maybe_edit()
                 except Exception as exc:  # never break anything
@@ -361,6 +374,8 @@ class ProgressReporter:
             snap = self.snapshot()
             if not snap or snap["downloaded"] <= 0:
                 return False
+            if snap["downloaded"] >= LONG_VIDEO_BYTES:
+                self.long_video = True
             now = self.clock()
             if not self.shown:
                 large = (snap["total"] or 0) >= LARGE_FILE_BYTES or snap["downloaded"] >= LARGE_FILE_BYTES
