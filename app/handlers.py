@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 import urllib.parse
@@ -60,6 +61,7 @@ from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, archive_caption, busy_message, t, user_delivery_caption
 from app import mtproto_uploader
 from app.youtube_queue import QueueFullError, download_queue, is_cobalt_backed_url
+from app import monitor as request_monitor
 from app.keyboards import (
     audio_only_keyboard,
     force_join_keyboard,
@@ -1728,11 +1730,18 @@ async def _process_download(
 
     queue_ticket = None
     queue_ok = False
+    monitor = None
+    queue_wait_started = time.monotonic()
     try:
         queue_ticket, queue_served = await _queue_acquire_turn(query, context, lang, url, cache_key)
         if queue_served:
             return
         async with download_semaphore:
+            # زمان‌سنجی از شروع واقعی دانلود (بعد از صف FIFO و سمافور)؛ انتظار صف جدا ثبت می‌شود.
+            monitor = request_monitor.begin(
+                context.bot, url, media_type, quality, getattr(query, "from_user", None),
+                queue_wait=time.monotonic() - queue_wait_started,
+            )
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
             caption = user_delivery_caption(lang)  # کپشن کاربر + یادآوری حذف ۵ دقیقه‌ای
@@ -1748,6 +1757,11 @@ async def _process_download(
 
                 # پست عکس / آلبوم (اینستاگرام یا اسلایدشوی تیک‌تاک)
                 if len(items) > 1 or items[0].kind == "photo":
+                    request_monitor.safe(monitor, "set_stage", "upload")
+                    try:
+                        request_monitor.safe(monitor, "set_size", sum(it.path.stat().st_size for it in items))
+                    except OSError:
+                        pass
                     await safe_edit_message_text(query, t(lang, "uploading"))
                     photo_msg_ids: list = []
                     refs = await _send_photo_items(context, chat_id, items, caption, sent_ids=photo_msg_ids)
@@ -1767,6 +1781,7 @@ async def _process_download(
                 )
 
             file_size = file_path.stat().st_size
+            request_monitor.safe(monitor, "set_size", file_size)
             ext = file_path.suffix.lower()
 
             upload_limit = effective_max_bytes()
@@ -1775,6 +1790,7 @@ async def _process_download(
             if file_size > BOT_API_MAX_BYTES and is_mtproto_enabled() and file_size <= upload_limit:
                 # فایل بزرگ‌تر از سقف Bot API: بدون فشرده‌سازی و با همان کیفیت انتخابی، مستقیم با MTProto (تا ~۲ گیگابایت)
                 sent_kind = _mtproto_kind(media_type, file_path)
+                request_monitor.safe(monitor, "set_stage", "upload")
                 await safe_edit_message_text(query, t(lang, "uploading_large", size=f"{file_size / 1048576:.0f}"))
                 if get_archive_channel_id() is not None:
                     # کانال آرشیو وصل است: یک بار در آرشیو ذخیره و با copyMessage برای کاربر ارسال می‌شود.
@@ -1818,6 +1834,7 @@ async def _process_download(
                 return
 
             if file_size > BOT_API_MAX_BYTES:
+                request_monitor.safe(monitor, "set_stage", "compress")
                 if media_type == "video" and ext in VIDEO_EXTS:
                     await safe_edit_message_text(query, t(lang, "compressing_video"))
                     max_h = int(quality) if quality.isdigit() else None
@@ -1833,8 +1850,13 @@ async def _process_download(
                 file_size = file_path.stat().st_size
                 if file_size > BOT_API_MAX_BYTES:
                     await safe_edit_message_text(query, t(lang, "still_too_large"))
+                    request_monitor.safe(
+                        monitor, "report_failure", None, "still_too_large",
+                        f"فایل بعد از فشرده‌سازی هنوز بزرگ‌تر از سقف ارسال است ({file_size / 1048576:.1f} MB)",
+                    )
                     return
 
+            request_monitor.safe(monitor, "set_stage", "upload")
             await safe_edit_message_text(query, t(lang, "uploading"))
             meta = await asyncio.to_thread(probe_media, file_path)
 
@@ -1927,21 +1949,33 @@ async def _process_download(
             await query.message.delete()
 
     except SpotifyUnsupportedError:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
         logger.info("Rejected non-track Spotify link during download: %s", url)
         await safe_edit_message_text(query, t(lang, "err_spotify_unsupported"))
     except SpotifyNotFoundError:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
         logger.info("Spotify track not found / unresolved: %s", url)
         await safe_edit_message_text(query, t(lang, "err_spotify_not_found"))
     except CobaltRateLimitError:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
         logger.info("YouTube busy (Cobalt HTTP 429); showing polite retry message for %s", url)
         await safe_edit_message_text(query, busy_message(lang, url))
     except PhotoOnlyError:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
         logger.info("Photo-only post requested as audio: %s", url)
         await safe_edit_message_text(query, t(lang, "err_photo_no_audio"))
     except PostUnavailableError:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
         logger.info("Post not viewable anonymously: %s", url)
         await safe_edit_message_text(query, t(lang, "err_unavailable"))
     except StoryUnavailableError as exc:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", exc)
         logger.info("Instagram story unavailable (%s): %s", exc.reason, url)
         key = {
             "private": "err_story_private",
@@ -1949,6 +1983,8 @@ async def _process_download(
         }.get(exc.reason, "err_story_unavailable")
         await safe_edit_message_text(query, t(lang, key))
     except yt_dlp.utils.DownloadError as exc:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", exc)
         logger.warning("yt-dlp DownloadError for %s: %s", url, exc)
         err_text = str(exc).lower()
         if "private" in err_text or "login" in err_text or "sign in" in err_text:
@@ -1959,12 +1995,17 @@ async def _process_download(
             user_err = t(lang, "err_download_failed")
         await safe_edit_message_text(query, user_err)
     except subprocess.TimeoutExpired:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
         logger.error("ffmpeg timeout for %s", url)
         await safe_edit_message_text(query, t(lang, "err_timeout"))
     except Exception as exc:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", exc)
         logger.exception("Unexpected error processing %s: %s", url, exc)
         await safe_edit_message_text(query, t(lang, "err_unexpected"))
     finally:
+        request_monitor.safe(monitor, "finish", queue_ok)
         if queue_ticket is not None:
             queue_ticket.release(queue_ok)
         shutil.rmtree(tmp_dir, ignore_errors=True)
