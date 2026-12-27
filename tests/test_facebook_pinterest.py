@@ -456,8 +456,8 @@ class IntegrationTests(unittest.TestCase):
             fb_mid = bot.videos[-1][2]
             self.assertIn((6101, fb_mid), handlers._AUTO_DELETE_PENDING)
             due = handlers._AUTO_DELETE_PENDING[(6101, fb_mid)]
-            self.assertEqual(AUTO_DELETE_SECONDS, 600)
-            self.assertTrue(540 < due - time.time() <= 600, due - time.time())
+            self.assertEqual(AUTO_DELETE_SECONDS, 300)
+            self.assertTrue(240 < due - time.time() <= 300, due - time.time())
             mirrors = [c for c in bot.copies if c["chat_id"] == ARCHIVE and c["from_chat_id"] == 6101]
             self.assertEqual(len(mirrors), 1)
             self.assertIn("@tester", mirrors[0]["caption"])

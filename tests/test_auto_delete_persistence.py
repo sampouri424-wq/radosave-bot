@@ -137,7 +137,7 @@ class PersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0][:2], [111, 42])
         self.assertIsInstance(entries[0][2], int)
-        self.assertAlmostEqual(entries[0][2], time.time() + 600, delta=5)
+        self.assertAlmostEqual(entries[0][2], time.time() + 300, delta=5)
 
         handlers._schedule_auto_delete(self.bot, 111, 43)
         await asyncio.sleep(0.2)
