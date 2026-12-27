@@ -1174,7 +1174,7 @@ _COBALT_EXTRA_DEFAULTS: tuple = ()
 def _ordered_cobalt_apis() -> tuple:
     """نمونه‌های پیش‌فرض تأییدشده (فقط نمونه‌هایی که بدون احراز هویت/Turnstile برای یوتیوب جواب دادند)
     + نمونه‌های COBALT_API_URLS (با کاما جدا شوند) به عنوان پشتیبان."""
-    raw = [u.strip().rstrip("/") for u in (os.getenv("COBALT_API_URLS") or "").split(",") if u.strip()]
+    raw = [u.strip().rstrip("/") for u in ",".join([os.getenv("COBALT_API_URLS") or "", os.getenv("COBALT_INSTANCES") or ""]).split(",") if u.strip()]
     out = [_COBALT_PRIMARY]
     for u in _COBALT_EXTRA_DEFAULTS:
         u = u.strip().rstrip("/")
@@ -1347,6 +1347,30 @@ _COBALT_BACKOFF = (0.8, 1.6)  # مکث کوتاه بین دورها (ثانیه)
 _cobalt_host_latency: dict = {}   # host -> آخرین زمان پاسخ موفق (ثانیه)، برای مرتب‌سازی سریع‌ترین اول
 _cobalt_host_bad: dict = {}       # host -> زمان آخرین خطای اتصال
 _cobalt_latency_lock = threading.Lock()
+_COBALT_HOST_COOLDOWN = float(os.getenv("COBALT_HOST_COOLDOWN", "240"))  # میزبان خطادار ۴ دقیقه کنار گذاشته می‌شود
+_COBALT_MAX_ATTEMPTS_PER_HOST = 2   # حداکثر تلاش برای هر میزبان در یک درخواست (قبلاً تا ۵ دور روی همان میزبان)
+_cobalt_host_cooldown_until: dict = {}   # host -> زمان پایان cooldown (time.time)
+
+
+def _cobalt_host(api: str) -> str:
+    return urllib.parse.urlsplit(api).hostname or api
+
+
+def _cobalt_mark_failed(api: str, reason: str = "") -> None:
+    host = _cobalt_host(api)
+    with _cobalt_latency_lock:
+        _cobalt_host_bad[host] = time.time()
+        _cobalt_host_cooldown_until[host] = time.time() + _COBALT_HOST_COOLDOWN
+
+
+def _cobalt_in_cooldown(api: str) -> bool:
+    with _cobalt_latency_lock:
+        return time.time() < _cobalt_host_cooldown_until.get(_cobalt_host(api), 0)
+
+
+def _cobalt_clear_cooldown(api: str) -> None:
+    with _cobalt_latency_lock:
+        _cobalt_host_cooldown_until.pop(_cobalt_host(api), None)
 
 
 def _cobalt_request(api: str, payload: dict) -> dict:
@@ -1415,9 +1439,8 @@ def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow
     t0 = time.monotonic()
     try:
         data = _cobalt_request(api, payload)
-    except Exception:
-        with _cobalt_latency_lock:
-            _cobalt_host_bad[host] = time.time()
+    except Exception as exc:
+        _cobalt_mark_failed(api, str(exc))
         raise
     status = data.get("status")
     media_url = None
@@ -1428,47 +1451,60 @@ def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow
         if items:
             media_url = items[0]["url"]
     if not media_url:
+        _cobalt_mark_failed(api, f"status {status}")
         raise RuntimeError(f"cobalt status {status} {(data.get('error') or {}).get('code', '')}")
     try:
         _download_bridge_file(media_url, dest)
-    except Exception:
+    except Exception as exc:
         dest.unlink(missing_ok=True)
+        _cobalt_mark_failed(api, str(exc))
         raise
     if not _media_ok(dest, need_video=need_video):
         dest.unlink(missing_ok=True)
+        _cobalt_mark_failed(api, "not playable")
         raise RuntimeError("bridge file is not playable")
     with _cobalt_latency_lock:
         _cobalt_host_latency[host] = time.monotonic() - t0
         _cobalt_host_bad.pop(host, None)
+        _cobalt_host_cooldown_until.pop(host, None)
     return (data.get("filename") or "").rsplit(".", 1)[0]
 
 
 def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: Optional[int] = None) -> tuple[Path, str]:
     """mode: video | audio. خروجی: فایل خام دانلودشده از Cobalt و عنوان.
-    مسابقه‌ی موازی: در هر دور تا ۳ نمونه همزمان درخواست می‌شوند و اولین فایل معتبر برنده است.
-    روی 429 / 5xx / تایم‌اوت / فایل خالی تا ۳ دور با مکث کوتاه دوباره تلاش می‌شود."""
+    چرخش سریع بین میزبان‌ها: در هر دور میزبان‌های سالم (خارج از cooldown) همزمان امتحان می‌شوند و
+    اولین فایل معتبر برنده است. هر میزبان حداکثر ۲ بار در یک درخواست امتحان می‌شود؛ میزبانی که
+    502/503/504/429/403/401/خطای احراز هویت/تایم‌اوت/فایل خالی بدهد بلافاصله کنار گذاشته می‌شود و
+    برای چند دقیقه (cooldown) در درخواست‌های بعدی رد می‌شود تا روی یک میزبان مرده معطل نشویم."""
     q = quality if quality in {"360", "480", "720", "1080"} else "max"
     payload = {"url": url, "videoQuality": q, "youtubeVideoCodec": "h264", "filenameStyle": "basic"}
     if mode == "audio":
         payload.update({"downloadMode": "audio", "audioFormat": "mp3"})
     ext = ".mp3" if mode == "audio" else ".mp4"
-    apis = _cobalt_ranked_apis()
+    ranked = _cobalt_ranked_apis()
+    healthy = [a for a in ranked if not _cobalt_in_cooldown(a)]
+    if ranked and not healthy:
+        # همه‌ی میزبان‌ها اخیراً خطا داده‌اند: بدون معطلی به لایه‌ی بعدی (Invidious / yt-dlp) می‌رویم
+        logger.info("Cobalt: all %d instance(s) are in cooldown; skipping Cobalt for %s.", len(ranked), url)
+        raise RuntimeError("cobalt bridge skipped: all instances in cooldown")
+    if len(healthy) < len(ranked):
+        skipped = [_cobalt_host(a) for a in ranked if a not in healthy]
+        logger.info("Cobalt: skipping instance(s) in cooldown %s for %s.", ", ".join(skipped), url)
     errors: list = []
-    rate_limited: set = set()  # نمونه‌هایی که در همین درخواست 429 داده‌اند؛ دوباره صدا زده نمی‌شوند
-    max_rounds = _COBALT_ROUNDS if rounds is None else max(1, int(rounds))
-    for rnd in range(max_rounds):
-        # نمونه‌ای که 429 داده در دورهای بعدی همین درخواست کنار گذاشته می‌شود تا پنجره‌ی محدودیتش تمدید نشود
-        apis = [a for a in apis if a not in rate_limited]
+    attempts: dict = {}
+    dropped: set = set()   # میزبان‌هایی که در همین درخواست کنار گذاشته شده‌اند
+    max_passes = _COBALT_MAX_ATTEMPTS_PER_HOST if rounds is None else max(1, min(int(rounds), _COBALT_MAX_ATTEMPTS_PER_HOST))
+    if rounds is not None and int(rounds) < _COBALT_MAX_ATTEMPTS_PER_HOST:
+        max_passes = max(1, int(rounds))
+    for rnd in range(max_passes):
+        apis = [a for a in healthy if a not in dropped and attempts.get(a, 0) < _COBALT_MAX_ATTEMPTS_PER_HOST]
         if not apis:
-            logger.info("Cobalt: all instances rate-limited (HTTP 429) for %s; not retrying them in this request.", url)
-            _note_cobalt_rate_limit()
             break
-        # در هر دور، گروه بعدی نمونه‌ها (چرخشی) به مسابقه می‌روند
-        if len(apis) > _COBALT_RACE_WIDTH:
-            start = (rnd * _COBALT_RACE_WIDTH) % len(apis)
-            group = (apis + apis)[start:start + _COBALT_RACE_WIDTH]
-        else:
-            group = apis
+        group = apis[:max(_COBALT_RACE_WIDTH, 1)] if len(apis) <= _COBALT_RACE_WIDTH else apis[:_COBALT_RACE_WIDTH]
+        # اگر میزبان‌های بیشتری از عرض مسابقه هست، بقیه در همین دور پشت سر هم؟ نه: همه را موازی امتحان می‌کنیم (سقف ۶)
+        group = apis[:6]
+        for a in group:
+            attempts[a] = attempts.get(a, 0) + 1
         token = f"{int(time.time() * 1000) % 100000000}_{rnd}_{threading.get_ident() % 10000}"
         pool = ThreadPoolExecutor(max_workers=max(1, len(group)))
         futures = {}
@@ -1481,18 +1517,20 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
         try:
             for fut in as_completed(futures):
                 api = futures[fut]
-                host = urllib.parse.urlsplit(api).hostname
+                host = _cobalt_host(api)
                 try:
                     title = fut.result()
                     winner = (dests[api], title, host)
                     break
                 except Exception as exc:
                     errors.append(f"{host}: {str(exc)[:100]}")
-                    logger.info("Cobalt %s round %d failed for %s: %s", host, rnd + 1, url, str(exc)[:150])
+                    logger.info("Cobalt %s attempt %d failed for %s: %s", host, attempts.get(api, 0), url, str(exc)[:150])
+                    dropped.add(api)  # خطای سخت یا فایل خالی: در همین درخواست دوباره روی همین میزبان نمی‌رویم
                     if getattr(exc, "code", None) == 429 or "429" in str(exc):
-                        rate_limited.add(api)
                         _note_cobalt_rate_limit()
                         logger.info("Cobalt %s returned HTTP 429; skipping it for the rest of this request for %s.", host, url)
+                    else:
+                        logger.info("Cobalt %s failed; rotating to the next instance (cooldown %ds) for %s.", host, int(_COBALT_HOST_COOLDOWN), url)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
         if winner:
@@ -1501,11 +1539,21 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
             if final.exists() and final != dest:
                 final.unlink(missing_ok=True)
             dest.replace(final)
-            logger.info("YouTube bridge succeeded via Cobalt %s (%s, round %d, raced %d) for %s.", host, mode, rnd + 1, len(group), url)
+            logger.info("YouTube bridge succeeded via Cobalt %s (%s, pass %d, raced %d) for %s.", host, mode, rnd + 1, len(group), url)
             return final, title
-        if rnd < max_rounds - 1:
-            time.sleep(_COBALT_BACKOFF[min(rnd, len(_COBALT_BACKOFF) - 1)])
-    raise RuntimeError("cobalt bridge failed: " + "; ".join(errors[-3:]))
+        # تلاش دوم فقط برای میزبان‌هایی که خطای گذرا داده‌اند — ولی بالا همه drop شدند.
+        # برای فایل خالی گذرا یک بار دیگر امتحان می‌کنیم اگر هیچ میزبان دیگری نبود و خطا 429 نبود.
+        transient = [a for a in group if a in dropped and attempts.get(a, 0) < _COBALT_MAX_ATTEMPTS_PER_HOST
+                     and not any("429" in e for e in errors[-len(group):])]
+        if rnd == 0 and transient and len(healthy) == 1 and max_passes > 1:
+            for a in transient:
+                dropped.discard(a)
+            time.sleep(_COBALT_BACKOFF[0])
+            continue
+        break
+    if ranked and all(a in dropped for a in healthy) and any("429" in e for e in errors):
+        pass
+    raise RuntimeError("cobalt bridge failed: " + "; ".join(errors[-3:]) if errors else "cobalt bridge failed: no instance available")
 
 
 _COBALT_QUALITY_LADDER = ("max", "1080", "720", "480", "360")
@@ -1576,6 +1624,239 @@ def _cobalt_only_audio(url: str, output_dir: Path, as_voice: bool) -> Optional[t
     return None
 
 
+# ---------------------------------------------------------------------------
+# لایه‌ی مستقل رایگان یوتیوب: Invidious (استریم‌های adaptive از طریق پراکسی local=true خود نمونه)
+# تست زنده ۲۷ دسامبر ۲۰۲۶ روی https://youtu.be/zlwdwQhfTPk: ویدیوی 720p/1080p H.264 و صدای AAC کامل دانلود شد.
+# ---------------------------------------------------------------------------
+_INVIDIOUS_DEFAULTS = ("https://yt.chocolatemoo53.com",)
+_INVIDIOUS_API_TIMEOUT = float(os.getenv("INVIDIOUS_API_TIMEOUT", "15"))
+_INVIDIOUS_COOLDOWN = float(os.getenv("INVIDIOUS_COOLDOWN", "180"))
+_invidious_bad_until: dict = {}
+_YT_LAST_RESORT_TIMEOUT = float(os.getenv("YT_LAST_RESORT_TIMEOUT", "75"))
+
+
+def _invidious_apis() -> list:
+    raw = [u.strip().rstrip("/") for u in (os.getenv("INVIDIOUS_API_URLS") or "").split(",") if u.strip()]
+    out = []
+    for u in list(_INVIDIOUS_DEFAULTS) + raw:
+        if u.startswith("http") and u not in out:
+            out.append(u)
+    return out
+
+
+def youtube_video_id(url: str) -> Optional[str]:
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    vid = None
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        vid = parts.path.strip("/").split("/")[0]
+    else:
+        qs = urllib.parse.parse_qs(parts.query)
+        if qs.get("v"):
+            vid = qs["v"][0]
+        else:
+            m = re.search(r"/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})", parts.path)
+            if m:
+                vid = m.group(1)
+    if vid and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+        return vid
+    return None
+
+
+def _invidious_get_json(api: str, vid: str) -> dict:
+    req = urllib.request.Request(
+        f"{api}/api/v1/videos/{vid}?local=true",
+        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+    )
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=_INVIDIOUS_API_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _inv_height(fmt: dict) -> int:
+    label = str(fmt.get("qualityLabel") or fmt.get("resolution") or "")
+    m = re.match(r"(\d+)p", label)
+    return int(m.group(1)) if m else 0
+
+
+def _inv_video_candidates(data: dict, quality: str) -> list:
+    """استریم‌های ویدیویی H.264 (mp4) به ترتیب ترجیح: اول کیفیت‌های <= سقف انتخابی از بالا به پایین،
+    بعد کیفیت‌های بالاتر از سقف (اگر پایین‌تری نبود)."""
+    vids = [f for f in data.get("adaptiveFormats") or []
+            if str(f.get("type") or "").startswith("video/mp4") and "avc1" in str(f.get("type") or "") and f.get("url")]
+    if not vids:
+        vids = [f for f in data.get("adaptiveFormats") or []
+                if str(f.get("type") or "").startswith("video/") and f.get("url")]
+    cap = int(quality) if quality in {"360", "480", "720", "1080"} else 1080
+    # مثل Cobalt فقط تا 360p پایین می‌رویم (240p/144p کیفیت قابل قبولی ندارند)
+    under = sorted([f for f in vids if 360 <= _inv_height(f) <= cap], key=_inv_height, reverse=True)
+    if not under:
+        under = sorted([f for f in vids if _inv_height(f) <= cap], key=_inv_height, reverse=True)
+    over = sorted([f for f in vids if _inv_height(f) > cap], key=_inv_height)
+    # کیفیت‌های تکراری (مثلاً چند کدک با یک ارتفاع) را یکی نگه می‌داریم
+    out, seen = [], set()
+    # فقط کیفیت‌های زیر سقف انتخابی؛ کیفیت بالاتر فقط وقتی هیچ گزینه‌ی پایین‌تری نیست
+    for f in (under if under else over):
+        h = _inv_height(f)
+        if h in seen:
+            continue
+        seen.add(h)
+        out.append(f)
+    return out
+
+
+def _inv_audio_candidates(data: dict) -> list:
+    auds = [f for f in data.get("adaptiveFormats") or [] if str(f.get("type") or "").startswith("audio/") and f.get("url")]
+    def score(f):
+        mp4 = 1 if str(f.get("type") or "").startswith("audio/mp4") else 0
+        try:
+            br = int(f.get("bitrate") or 0)
+        except (TypeError, ValueError):
+            br = 0
+        return (mp4, br)
+    return sorted(auds, key=score, reverse=True)
+
+
+def _inv_download(media_url: str, dest: Path) -> Path:
+    return _download_bridge_file(media_url, dest, timeout=_COBALT_FILE_TIMEOUT)
+
+
+def _invidious_video(url: str, output_dir: Path, quality: str) -> Optional[DownloadResult]:
+    vid = youtube_video_id(url)
+    if not vid:
+        return None
+    for api in _invidious_apis():
+        host = urllib.parse.urlsplit(api).hostname or api
+        if time.time() < _invidious_bad_until.get(host, 0):
+            logger.info("Invidious %s is in cooldown; skipping for %s.", host, url)
+            continue
+        try:
+            data = _invidious_get_json(api, vid)
+            title = (data.get("title") or "").strip()
+            vcands = _inv_video_candidates(data, quality)
+            acands = _inv_audio_candidates(data)
+            progressive = [f for f in data.get("formatStreams") or [] if f.get("url")]
+            if not vcands and not progressive:
+                raise RuntimeError("no video streams")
+            _clear_dir_files(output_dir)
+            audio_path = None
+            if vcands and acands:
+                audio_path = output_dir / "invidious_audio.m4a"
+                _inv_download(acands[0]["url"], audio_path)
+            limit = effective_max_bytes()
+            chosen = None
+            first_ok = None  # بالاترین کیفیت درخواستی؛ اگر هیچ پله‌ای زیر سقف نبود همین برگردانده می‌شود
+            ladder = vcands if audio_path else []
+            for idx, vf in enumerate(ladder[:4]):
+                vpath = output_dir / f"invidious_v{idx}.mp4"
+                try:
+                    _inv_download(vf["url"], vpath)
+                except Exception as dl_exc:
+                    vpath.unlink(missing_ok=True)
+                    if first_ok is not None:
+                        logger.info("Invidious %s step %sp failed (%s); keeping the requested quality for %s.", host, _inv_height(vf), str(dl_exc)[:100], url)
+                        break
+                    raise
+                out = output_dir / f"invidious_{_inv_height(vf)}p.mp4"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(vpath), "-i", str(audio_path),
+                     "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", str(out)],
+                    capture_output=True, text=True, check=True, timeout=600,
+                )
+                vpath.unlink(missing_ok=True)
+                if not _media_ok(out, need_video=True):
+                    out.unlink(missing_ok=True)
+                    continue
+                size = out.stat().st_size
+                if first_ok is None:
+                    first_ok = out
+                elif size <= limit:
+                    first_ok.unlink(missing_ok=True)
+                else:
+                    out.unlink(missing_ok=True)
+                if size <= limit:
+                    chosen = out
+                    break
+                logger.info("Invidious %s gave %.1f MB at %sp (>%.0f MB) for %s; stepping down.", host, size / 1048576, _inv_height(vf), limit / 1048576, url)
+            if chosen is None and progressive:
+                # فرمت ترکیبی قدیمی (معمولاً 360p) اگر استریم جدا نبود
+                pf = progressive[0]
+                out = output_dir / "invidious_prog.mp4"
+                _inv_download(pf["url"], out)
+                if _media_ok(out, need_video=True):
+                    chosen = out
+            if chosen is None and first_ok is not None:
+                chosen = first_ok  # کیفیت درخواستی حفظ می‌شود؛ هندلر در صورت نیاز فشرده می‌کند
+            if chosen is None:
+                raise RuntimeError("no playable video produced")
+            for p in output_dir.iterdir():
+                if p.is_file() and p != chosen:
+                    p.unlink(missing_ok=True)
+            final = output_dir / "invidious_video.mp4"
+            if chosen != final:
+                chosen.replace(final)
+            logger.info("YouTube fallback succeeded via Invidious %s (video, %.1f MB) for %s.", host, final.stat().st_size / 1048576, url)
+            return _single(final, title)
+        except Exception as exc:
+            _invidious_bad_until[host] = time.time() + _INVIDIOUS_COOLDOWN
+            logger.info("Invidious %s video fallback failed for %s: %s", host, url, str(exc)[:160])
+            _clear_dir_files(output_dir)
+    return None
+
+
+def _invidious_audio(url: str, output_dir: Path, as_voice: bool) -> Optional[tuple[Path, str]]:
+    vid = youtube_video_id(url)
+    if not vid:
+        return None
+    for api in _invidious_apis():
+        host = urllib.parse.urlsplit(api).hostname or api
+        if time.time() < _invidious_bad_until.get(host, 0):
+            logger.info("Invidious %s is in cooldown; skipping (audio) for %s.", host, url)
+            continue
+        try:
+            data = _invidious_get_json(api, vid)
+            title = (data.get("title") or "").strip()
+            acands = _inv_audio_candidates(data)
+            if not acands:
+                acands = [f for f in data.get("formatStreams") or [] if f.get("url")]
+            if not acands:
+                raise RuntimeError("no audio streams")
+            _clear_dir_files(output_dir)
+            src = output_dir / "invidious_audio_src.bin"
+            _inv_download(acands[0]["url"], src)
+            if not _media_ok(src, need_video=False):
+                raise RuntimeError("audio stream is not playable")
+            out = _convert_audio(src, output_dir, as_voice)
+            src.unlink(missing_ok=True)
+            logger.info("YouTube fallback succeeded via Invidious %s (audio%s) for %s.", host, ", voice" if as_voice else ", mp3", url)
+            return out, title
+        except Exception as exc:
+            _invidious_bad_until[host] = time.time() + _INVIDIOUS_COOLDOWN
+            logger.info("Invidious %s audio fallback failed for %s: %s", host, url, str(exc)[:160])
+            _clear_dir_files(output_dir)
+    return None
+
+
+def _run_with_deadline(fn, deadline_s: float):
+    """اجرای fn در یک ترد جدا با سقف زمانی؛ اگر طول کشید None برمی‌گرداند (ترد در پس‌زمینه تمام می‌شود)."""
+    box: dict = {}
+    def runner():
+        try:
+            box["r"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            box["e"] = exc
+    t = threading.Thread(target=runner, daemon=True)
+    t.start()
+    t.join(deadline_s)
+    if t.is_alive():
+        raise TimeoutError(f"direct yt-dlp last resort exceeded {int(deadline_s)}s")
+    if "e" in box:
+        raise box["e"]
+    return box.get("r")
+
+
 def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dict, attempt) -> Optional[DownloadResult]:
     if _yt_skip_direct():
         # مسیر مستقیم بلاک است: اول Cobalt (سریع)، بعد پروکسی‌ها
@@ -1595,6 +1876,9 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
         cobalt = _cobalt_only_video(url, output_dir, quality)
         if cobalt:
             return cobalt
+    inv = _invidious_video(url, output_dir, quality)
+    if inv:
+        return inv
     tries = 0
     stage_deadline = time.time() + _FREE_PROXY_STAGE_BUDGET
     for proxy in _candidate_free_proxies():
@@ -1642,6 +1926,9 @@ def _youtube_offip_audio(url: str, output_dir: Path, as_voice: bool, base_opts: 
         cobalt = _cobalt_only_audio(url, output_dir, as_voice)
         if cobalt:
             return cobalt
+    inv = _invidious_audio(url, output_dir, as_voice)
+    if inv:
+        return inv
     tries = 0
     stage_deadline = time.time() + _FREE_PROXY_STAGE_BUDGET
     for proxy in _candidate_free_proxies():
@@ -1863,6 +2150,55 @@ def _twitter_fallback(url: str, output_dir: Path) -> Optional[DownloadResult]:
     return None
 
 
+
+def _youtube_direct_last_resort_video(url: str, output_dir: Path, attempt, ydl_opts: dict) -> Optional[DownloadResult]:
+    """آخرین شانس: وقتی مسیر مستقیم اول رد شده بود (Render/Cobalt-first) و Cobalt + Invidious + پروکسی‌ها
+    همه شکست خوردند، یک تلاش مستقیم سریع yt-dlp (با کوکی سراسری و PO Token اگر موجود باشد)."""
+    _clear_dir_files(output_dir)
+    opts = dict(ydl_opts)
+    opts["socket_timeout"] = min(float(opts.get("socket_timeout") or 30), 20)
+    opts["retries"] = 1
+    for label, o in (("default", opts), ("mweb", _yt_fast_second_attempt_opts(opts))):
+        try:
+            result = _run_with_deadline(lambda o=o: attempt(o), _YT_LAST_RESORT_TIMEOUT)
+            if result:
+                logger.info("YouTube direct yt-dlp last resort succeeded (%s) for %s.", label, url)
+                return result
+        except Exception as exc:
+            logger.info("YouTube direct yt-dlp last resort (%s) failed for %s: %s", label, url, str(exc)[:180])
+            _clear_dir_files(output_dir)
+            if isinstance(exc, TimeoutError):
+                break
+    return None
+
+
+def _youtube_direct_last_resort_audio(url: str, output_dir: Path, ydl_opts: dict, target_ext: str) -> Optional[tuple[Path, str]]:
+    def run(opts):
+        with yt_dlp.YoutubeDL(_with_pot_logger(opts)) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+            if "entries" in info and info["entries"]:
+                info = next((e for e in info["entries"] if e), info["entries"][0])
+            return _find_downloaded_file(info, ydl, output_dir, preferred_ext=target_ext), (info.get("title") or "").strip()
+    _clear_dir_files(output_dir)
+    opts = dict(ydl_opts)
+    opts["socket_timeout"] = min(float(opts.get("socket_timeout") or 30), 20)
+    opts["retries"] = 1
+    for label, o in (("default", opts), ("mweb", _yt_fast_second_attempt_opts(opts))):
+        try:
+            result = _run_with_deadline(lambda o=o: run(o), _YT_LAST_RESORT_TIMEOUT)
+            if result:
+                logger.info("YouTube direct yt-dlp last resort succeeded (audio, %s) for %s.", label, url)
+                return result
+        except Exception as exc:
+            logger.info("YouTube direct yt-dlp last resort (audio, %s) failed for %s: %s", label, url, str(exc)[:180])
+            _clear_dir_files(output_dir)
+            if isinstance(exc, TimeoutError):
+                break
+    return None
+
+
 def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
     url = normalize_twitter_url(url)
@@ -1919,8 +2255,11 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
         offip = _youtube_offip_video(url, output_dir, quality, ydl_opts, _attempt)
         if offip:
             return offip
+        direct = _youtube_direct_last_resort_video(url, output_dir, _attempt, ydl_opts)
+        if direct:
+            return direct
         _clear_dir_files(output_dir)
-        raise RuntimeError("YouTube download failed via Cobalt and proxy fallbacks.")
+        raise RuntimeError("YouTube download failed via Cobalt, Invidious, proxy fallbacks and direct yt-dlp.")
 
     try:
         return _attempt(ydl_opts)
@@ -2069,8 +2408,10 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
             logger.info("YouTube direct attempts skipped (Render/Cobalt-first or circuit breaker); going straight to Cobalt (audio) for %s.", url)
             offip = _youtube_offip_audio(url, output_dir, as_voice, ydl_opts, target_ext)
             if not offip:
+                offip = _youtube_direct_last_resort_audio(url, output_dir, ydl_opts, target_ext)
+            if not offip:
                 _clear_dir_files(output_dir)
-                raise RuntimeError("YouTube audio download failed via Cobalt and proxy fallbacks.")
+                raise RuntimeError("YouTube audio download failed via Cobalt, Invidious, proxy fallbacks and direct yt-dlp.")
             file_path, title = offip
         elif is_youtube_url(url) and _is_yt_bot_check(exc):
             logger.warning("YouTube bot-check on direct yt-dlp (audio) for %s (%s); one fast mweb retry, then Cobalt.", url, str(exc)[:160])

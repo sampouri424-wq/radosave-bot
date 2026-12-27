@@ -304,6 +304,7 @@ def fake_request_empty_then_ok(api, payload):
 
 
 downloader._cobalt_request = fake_request_empty_then_ok
+downloader._cobalt_host_cooldown_until.clear()  # the previous 429 test put the host in cooldown
 orig_backoff = downloader._COBALT_BACKOFF
 downloader._COBALT_BACKOFF = (0, 0)
 try:
@@ -311,7 +312,9 @@ try:
         downloader._cobalt_fetch("https://youtu.be/pHiAhsvKjCE", Path(tempfile.mkdtemp()), "video", "480")
     except Exception:
         pass
-    check("cobalt non-429 errors still retried across rounds", len(calls) == downloader._COBALT_ROUNDS)
+    check("cobalt non-429 errors: a single dead host is tried at most twice (fast failover, no 5 slow rounds)",
+          len(calls) == downloader._COBALT_MAX_ATTEMPTS_PER_HOST)
+    downloader._cobalt_host_cooldown_until.clear()
 finally:
     downloader._cobalt_request = orig_req
     downloader._COBALT_BACKOFF = orig_backoff
