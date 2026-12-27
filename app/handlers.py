@@ -18,6 +18,7 @@ import yt_dlp
 from telegram import InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
+from app.progress import ProgressReporter
 from telegram.ext import ContextTypes
 
 from app.config import (
@@ -1829,10 +1830,23 @@ async def _process_download(
             # فقط در کانال خصوصی آرشیو: خط دانلودکننده (هرگز برای کاربران نمایش داده نمی‌شود)
             archive_post_caption = archive_caption_with_downloader(clean_caption, getattr(query, "from_user", None))
 
+            progress = ProgressReporter(query, lang, tmp_dir)
+            progress.start()
+            try:
+                if media_type == "video":
+                    result = await asyncio.to_thread(
+                        download_video, url, tmp_dir, quality, query.from_user.id if query.from_user else None
+                    )
+                else:
+                    file_path, title = await asyncio.to_thread(
+                        download_audio, url, tmp_dir, media_type == "voice",
+                        query.from_user.id if query.from_user else None,
+                    )
+            finally:
+                # قبل از هر پیام بعدی (آپلود/خطا) به‌روزرسانی پیشرفت متوقف و منتظر ویرایش در جریان می‌ماند
+                await progress.close()
+
             if media_type == "video":
-                result = await asyncio.to_thread(
-                    download_video, url, tmp_dir, quality, query.from_user.id if query.from_user else None
-                )
                 items = result.items
 
                 # پست عکس / آلبوم (اینستاگرام یا اسلایدشوی تیک‌تاک)
@@ -1854,11 +1868,6 @@ async def _process_download(
                     return
 
                 file_path, title = items[0].path, result.title
-            else:
-                file_path, title = await asyncio.to_thread(
-                    download_audio, url, tmp_dir, media_type == "voice",
-                    query.from_user.id if query.from_user else None,
-                )
 
             file_size = file_path.stat().st_size
             request_monitor.safe(monitor, "set_size", file_size)

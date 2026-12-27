@@ -16,6 +16,10 @@ from typing import Optional
 
 import yt_dlp
 
+from app.progress import bridge_progress, install_ydl_hook
+
+install_ydl_hook()
+
 from app.config import (COMPRESS_TARGET_MB, MAX_SOURCE_BYTES, PROXY_URL, cookies_dir, global_cookies_file,
                         effective_max_bytes, effective_source_max_bytes)
 
@@ -1433,6 +1437,13 @@ def _download_bridge_file(url: str, dest: Path, timeout: Optional[float] = None)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp, dest.open("wb") as f:
         total = 0
+        expected = None
+        try:
+            cl = resp.headers.get("Content-Length")
+            if cl and not resp.headers.get("Content-Encoding"):
+                expected = int(cl)
+        except Exception:
+            expected = None
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
@@ -1441,6 +1452,7 @@ def _download_bridge_file(url: str, dest: Path, timeout: Optional[float] = None)
             if total > effective_source_max_bytes():
                 raise RuntimeError("bridge file exceeds max source size")
             f.write(chunk)
+            bridge_progress(dest, total, expected)
     if not dest.is_file() or dest.stat().st_size < 1024:
         raise RuntimeError("bridge returned an empty file")
     return dest
