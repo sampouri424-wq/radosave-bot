@@ -261,7 +261,7 @@ class LastResortTests(unittest.TestCase):
 
         with patch.object(downloader, "_yt_skip_direct", return_value=skip_direct), \
                 patch.object(downloader, "_youtube_offip_video", return_value=None), \
-                patch.object(downloader.yt_dlp, "YoutubeDL", FakeYDL), \
+                patch.object(downloader.yt_dlp, "YoutubeDL", FakeYDL),                 patch.object(downloader, "_cobalt_fetch", side_effect=RuntimeError("cobalt unavailable")), \
                 patch.object(downloader, "_youtube_direct_last_resort_video", wraps=downloader._youtube_direct_last_resort_video) as lr:
             with self.assertRaises(Exception):
                 downloader._download_video_impl(YT, out, "720")

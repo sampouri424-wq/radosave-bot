@@ -311,6 +311,11 @@ async def run_webhook(base_url: str) -> None:
             allowed_updates=Update.ALL_TYPES,
         )
         logger.info("Bot started in webhook mode at %s", webhook_url)
+        try:
+            from app.downloader import start_youtube_quality_check
+            start_youtube_quality_check()
+        except Exception as exc:
+            logger.warning("YouTube startup quality check failed to start: %s", type(exc).__name__)
 
         await stop_event.wait()
         logger.info("Shutdown signal received; stopping (webhook stays registered).")

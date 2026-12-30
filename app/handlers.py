@@ -1460,6 +1460,9 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         reply_markup=media_type_keyboard(token, lang, show_subtitle=can_use_subtitles(user_id)),
         reply_to_message_id=message.message_id,
     ))
+    if is_youtube_url(url):
+        from app.downloader import preload_youtube_qualities
+        preload_youtube_qualities(url)
     _schedule_prefetch(user_id, url, context)
 
 
@@ -1517,6 +1520,11 @@ async def _gate_or_download(
 
 
 
+def _default_youtube_heights() -> list:
+    from app.downloader import YT_DEFAULT_HEIGHTS
+    return list(YT_DEFAULT_HEIGHTS)
+
+
 async def _quality_markup(token: str, lang: str, url: str):
     """منوی کیفیت: برای یوتیوب کیفیت‌های واقعی همان ویدیو، برای بقیه فقط کیفیت اصلی و ۳۶۰."""
     if not is_youtube_url(url):
@@ -1528,10 +1536,10 @@ async def _quality_markup(token: str, lang: str, url: str):
         limit = effective_max_bytes()
         kept = [h for h in heights if not (sizes.get(h) and sizes.get(h) > limit)]
         if not kept:
-            kept = heights or [360]
+            kept = heights or list(_default_youtube_heights())
     except Exception as exc:
         logger.info("YouTube quality menu lookup failed (%s); showing default", type(exc).__name__)
-        kept = [360]
+        kept = list(_default_youtube_heights())
     return youtube_quality_keyboard(token, lang, kept)
 
 

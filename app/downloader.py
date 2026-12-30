@@ -1666,10 +1666,15 @@ def _cobalt_request(api: str, payload: dict) -> dict:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def _download_bridge_file(url: str, dest: Path, timeout: Optional[float] = None) -> Path:
+def _download_bridge_file(url: str, dest: Path, timeout: Optional[float] = None, proxy: Optional[str] = None) -> Path:
     timeout = _COBALT_FILE_TIMEOUT if timeout is None else timeout
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp, dest.open("wb") as f:
+    if proxy:
+        _check_lookup_url(url, allowed=None)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}), _LookupRedirect())
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp, dest.open("wb") as f:
         total = 0
         expected = None
         exact_length = False
@@ -1746,6 +1751,14 @@ def _raise_if_job_aborted(path, exc=None) -> None:
         raise jobstate.DownloadAborted("download aborted: stalled with no progress")
 
 
+_cobalt_alt_codec = True
+
+
+def _cobalt_error_detail(exc) -> str:
+    detail = getattr(exc, "cobalt_detail", "")
+    return f" ({detail})" if detail else ""
+
+
 def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow_picker: bool) -> str:
     """یک تلاش کامل روی یک نمونه: درخواست API + دانلود فایل. عنوان را برمی‌گرداند یا خطا می‌دهد."""
     host = urllib.parse.urlsplit(api).hostname or api
@@ -1753,6 +1766,24 @@ def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow
     try:
         data = _cobalt_request(api, payload)
     except Exception as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                body = json.loads(exc.read(4096).decode("utf-8", "replace"))
+                codes = []
+                def collect(x):
+                    if isinstance(x, dict):
+                        for k, v in x.items():
+                            if k in ("code", "error") and isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", v):
+                                codes.append(v)
+                            else:
+                                collect(v)
+                    elif isinstance(x, list):
+                        for v in x[:10]:
+                            collect(v)
+                collect(body)
+                exc.cobalt_detail = ", ".join(dict.fromkeys(codes))[:200]
+            except Exception:
+                pass
         _raise_if_job_aborted(dest, exc)
         _cobalt_mark_failed(api, str(exc))
         raise
@@ -1831,11 +1862,13 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
     if len(healthy) < len(ranked):
         skipped = [_cobalt_host(a) for a in ranked if a not in healthy]
         logger.info("Cobalt: skipping instance(s) in cooldown %s for %s.", ", ".join(skipped), url)
+    cobalt_started = time.monotonic()
     errors: list = []
     attempts: dict = {}
     dropped: set = set()   # میزبان‌هایی که در همین درخواست کنار گذاشته شده‌اند
     quick_failure: dict = {}   # آخرین شکست هر میزبان سریع بود (زیر ۳۰ ثانیه)؟
     started_at: dict = {}
+    empty_file = False
     max_passes = _COBALT_MAX_ATTEMPTS_PER_HOST if rounds is None else max(1, min(int(rounds), _COBALT_MAX_ATTEMPTS_PER_HOST))
     if rounds is not None and int(rounds) < _COBALT_MAX_ATTEMPTS_PER_HOST:
         max_passes = max(1, int(rounds))
@@ -1846,6 +1879,14 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
         group = apis[:max(_COBALT_RACE_WIDTH, 1)] if len(apis) <= _COBALT_RACE_WIDTH else apis[:_COBALT_RACE_WIDTH]
         # اگر میزبان‌های بیشتری از عرض مسابقه هست، بقیه در همین دور پشت سر هم؟ نه: همه را موازی امتحان می‌کنیم (سقف ۶)
         group = apis[:6]
+        attempt_payload = payload
+        if mode == "video" and empty_file and rnd >= 1 and is_youtube_url(payload.get("url") or "") and _cobalt_alt_codec:
+            attempt_payload = dict(payload)
+            if payload.get("youtubeVideoCodec") == "h264":
+                attempt_payload["youtubeVideoCodec"] = "vp9" if rnd % 2 else "h264"
+            else:
+                attempt_payload["youtubeVideoCodec"] = "av1" if rnd % 2 else payload.get("youtubeVideoCodec")
+            logger.info("Cobalt retry after empty file using %s at quality %s for %s.", attempt_payload["youtubeVideoCodec"], q, url)
         for a in group:
             attempts[a] = attempts.get(a, 0) + 1
         token = f"{int(time.time() * 1000) % 100000000}_{rnd}_{threading.get_ident() % 10000}"
@@ -1856,7 +1897,7 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
             dest = output_dir / f"cobalt_{mode}_{q if mode == 'video' else 'audio'}_{token}_{idx}{ext}"
             dests[api] = dest
             started_at[api] = time.monotonic()
-            futures[pool.submit(_cobalt_try_one, api, payload, dest, mode == "video", mode == "video")] = api
+            futures[pool.submit(_cobalt_try_one, api, attempt_payload, dest, mode == "video", mode == "video")] = api
         winner = None
         try:
             for fut in as_completed(futures):
@@ -1868,8 +1909,11 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
                     break
                 except Exception as exc:
                     _raise_if_job_aborted(output_dir, exc)
+                    detail = _cobalt_error_detail(exc)
+                    if "bridge returned an empty file" in str(exc):
+                        empty_file = True
                     errors.append(f"{host}: {str(exc)[:100]}")
-                    logger.info("Cobalt %s attempt %d failed for %s: %s", host, attempts.get(api, 0), url, str(exc)[:150])
+                    logger.info("Cobalt %s attempt %d failed for %s: %s%s", host, attempts.get(api, 0), url, str(exc)[:150], detail)
                     dropped.add(api)  # خطای سخت یا فایل خالی: در همین درخواست دوباره روی همین میزبان نمی‌رویم
                     quick_failure[api] = (time.monotonic() - started_at.get(api, time.monotonic())) < _COBALT_QUICK_FAILURE_SECONDS
                     if getattr(exc, "code", None) == 429 or "429" in str(exc):
@@ -1897,6 +1941,9 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
         # تایم‌اوت طولانی یا انتقال ناقص بزرگ چهار بار تکرار نمی‌شود.
         if rnd >= 1:
             transient = [a for a in transient if quick_failure.get(a, False)]
+        if rnd >= 1 and is_youtube_url(url) and time.monotonic() - cobalt_started >= 25:
+            logger.info("Cobalt has failed repeatedly for %s; moving to the next download source.", url)
+            transient = []
         if transient and len(healthy) == 1 and max_passes > 1:
             for a in transient:
                 dropped.discard(a)
@@ -1983,7 +2030,7 @@ def _cobalt_only_audio(url: str, output_dir: Path, as_voice: bool) -> Optional[t
 # لایه‌ی مستقل رایگان یوتیوب: Invidious (استریم‌های adaptive از طریق پراکسی local=true خود نمونه)
 # تست زنده ۲۷ دسامبر ۲۰۲۶ روی https://youtu.be/zlwdwQhfTPk: ویدیوی 720p/1080p H.264 و صدای AAC کامل دانلود شد.
 # ---------------------------------------------------------------------------
-_INVIDIOUS_DEFAULTS = ("https://yt.chocolatemoo53.com",)
+_INVIDIOUS_DEFAULTS = ("https://yt.chocolatemoo53.com", "https://yt.omada.cafe")
 _INVIDIOUS_API_TIMEOUT = float(os.getenv("INVIDIOUS_API_TIMEOUT", "15"))
 _INVIDIOUS_COOLDOWN = float(os.getenv("INVIDIOUS_COOLDOWN", "180"))
 _invidious_bad_until: dict = {}
@@ -1997,6 +2044,11 @@ def _invidious_apis() -> list:
         if u.startswith("http") and u not in out:
             out.append(u)
     return out
+
+
+def _qualities_invidious_proxy_data(api: str, vid: str, proxy: str) -> dict:
+    host = (urllib.parse.urlsplit(api).hostname or "").lower()
+    return _lookup_json(f"{api}/api/v1/videos/{vid}?local=true", _INVIDIOUS_API_TIMEOUT, {host}, proxy=proxy)
 
 
 def youtube_video_id(url: str) -> Optional[str]:
@@ -2021,7 +2073,13 @@ def youtube_video_id(url: str) -> Optional[str]:
     return None
 
 
+_inv_proxy_tls = threading.local()
+
+
 def _invidious_get_json(api: str, vid: str) -> dict:
+    proxy = getattr(_inv_proxy_tls, "proxy", None)
+    if proxy:
+        return _qualities_invidious_proxy_data(api, vid, proxy)
     req = urllib.request.Request(
         f"{api}/api/v1/videos/{vid}?local=true",
         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
@@ -2045,7 +2103,8 @@ def _requested_height_cap(quality: str) -> Optional[int]:
 _YT_QUALITY_CACHE: dict = {}
 _YT_QUALITY_CACHE_TTL = 1800.0
 _YT_QUALITY_TIMEOUT = float(os.getenv("YT_QUALITY_TIMEOUT", "4"))
-YT_DEFAULT_HEIGHTS = [360]
+YT_DEFAULT_HEIGHTS = [144, 240, 360, 480, 720, 1080]
+_YT_LOOKUP_PIPED = ("https://api.piped.private.coffee", "https://pipedapi.kavin.rocks")
 
 
 def _heights_from_invidious(data: dict) -> tuple[list, dict]:
@@ -2099,51 +2158,322 @@ def _qualities_from_watch_page(vid: str, timeout: float) -> list:
     return sorted(heights)
 
 
-def youtube_available_qualities(url: str, timeout: Optional[float] = None) -> dict:
-    """کیفیت‌های واقعی یک ویدیوی یوتیوب از Invidious (سریع و رایگان).
+class _LookupRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_lookup_url(newurl, allowed=None)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-    خروجی: {"heights": [...], "sizes": {height: bytes}, "source": "invidious"|"cache"|"default"}.
-    اگر در مهلت مقرر جواب نگیرد، فهرست پیش‌فرض [360] برمی‌گردد تا منو هیچ‌وقت معطل نماند.
+
+def _check_lookup_url(url: str, allowed=()) -> None:
+    from app.security import is_public_http_url
+    parts = urllib.parse.urlsplit(url or "")
+    if parts.scheme != "https" or not is_public_http_url(url):
+        raise ValueError("unsafe quality lookup URL")
+    if allowed is not None:
+        host = (parts.hostname or "").lower()
+        if host not in allowed:
+            raise ValueError("quality lookup host is not allowed")
+
+
+def _lookup_json(url: str, timeout: float, allowed, body: Optional[dict] = None, headers: Optional[dict] = None, proxy: Optional[str] = None) -> dict:
+    _check_lookup_url(url, allowed)
+    h = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    if headers:
+        h.update(headers)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        h["Content-Type"] = "application/json"
+    proxies = {}
+    if proxy:
+        if not proxy.startswith("http://") and not proxy.startswith("https://"):
+            raise ValueError("unsupported quality lookup proxy")
+        p = urllib.parse.urlsplit(proxy)
+        if not p.hostname:
+            raise ValueError("invalid quality lookup proxy")
+        proxies = {"http": proxy, "https": proxy}
+    req = urllib.request.Request(url, data=data, headers=h)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _LookupRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        result = json.loads(resp.read(8 * 1024 * 1024).decode("utf-8", "replace"))
+    if not isinstance(result, dict):
+        raise RuntimeError("unexpected quality metadata")
+    return result
+
+
+def _qualities_from_innertube(vid: str, client: str, host: str = "www.youtube.com", timeout: float = 8, proxy: Optional[str] = None) -> tuple[list, dict]:
+    """YouTube player metadata only (no media is downloaded)."""
+    from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
+    cfg = INNERTUBE_CLIENTS[client]
+    context = json.loads(json.dumps(cfg["INNERTUBE_CONTEXT"]))
+    cl = context.get("client") or {}
+    headers = {"User-Agent": cl.get("userAgent") or "Mozilla/5.0"}
+    if cfg.get("INNERTUBE_CONTEXT_CLIENT_NAME") is not None:
+        headers["X-YouTube-Client-Name"] = str(cfg["INNERTUBE_CONTEXT_CLIENT_NAME"])
+    if cl.get("clientVersion"):
+        headers["X-YouTube-Client-Version"] = str(cl["clientVersion"])
+    data = _lookup_json(
+        f"https://{host}/youtubei/v1/player?prettyPrint=false", timeout,
+        {"www.youtube.com", "youtubei.googleapis.com"},
+        body={"context": context, "videoId": vid, "contentCheckOk": True, "racyCheckOk": True},
+        headers=headers, proxy=proxy,
+    )
+    sd = data.get("streamingData") or {}
+    formats = []
+    for f in list(sd.get("adaptiveFormats") or []) + list(sd.get("formats") or []):
+        if isinstance(f, dict) and not f.get("drmFamilies") and not f.get("drmTrackType"):
+            formats.append({**f, "type": f.get("mimeType") or ""})
+    details = data.get("videoDetails") or {}
+    heights, sizes = _heights_from_invidious({"adaptiveFormats": formats, "lengthSeconds": details.get("lengthSeconds")})
+    if not heights:
+        status = (data.get("playabilityStatus") or {}).get("status") or "unknown"
+        raise RuntimeError(f"no video formats (playability {status})")
+    return heights, sizes
+
+
+def _qualities_from_invidious(api: str, vid: str, timeout: float = 12, proxy: Optional[str] = None) -> tuple[list, dict]:
+    host = (urllib.parse.urlsplit(api).hostname or "").lower()
+    known = {(urllib.parse.urlsplit(a).hostname or "").lower() for a in _invidious_apis()}
+    data = _lookup_json(f"{api}/api/v1/videos/{vid}?local=true", timeout, known & {host}, proxy=proxy)
+    return _heights_from_invidious(data)
+
+
+def _qualities_from_piped(api: str, vid: str, timeout: float = 8) -> tuple[list, dict]:
+    host = (urllib.parse.urlsplit(api).hostname or "").lower()
+    known = {(urllib.parse.urlsplit(a).hostname or "").lower() for a in _YT_LOOKUP_PIPED}
+    data = _lookup_json(f"{api}/streams/{vid}", timeout, known & {host})
+    heights = set()
+    for f in data.get("videoStreams") or []:
+        if not isinstance(f, dict):
+            continue
+        m = re.match(r"(\d+)p", str(f.get("quality") or ""))
+        if m and int(m.group(1)) > 0:
+            heights.add(int(m.group(1)))
+    return sorted(heights), {}
+
+
+def _qualities_from_ytdlp(vid: str, client: str = "default") -> tuple[list, dict]:
+    """Metadata through the bot's existing yt-dlp, global cookies and PO Token provider."""
+    import shutil
+    import tempfile
+    opts = {
+        "quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+        "socket_timeout": 5, "retries": 0, "extractor_retries": 0,
+        "ignore_no_formats_error": True,
+    }
+    with tempfile.TemporaryDirectory(prefix="ytq_") as tmp:
+        _apply_common_opts(opts, None)
+        # Use a private copy so a metadata lookup cannot rewrite the shared cookie file.
+        if opts.get("cookiefile"):
+            src = opts["cookiefile"]
+            dst = os.path.join(tmp, "cookies.txt")
+            shutil.copyfile(src, dst)
+            opts["cookiefile"] = dst
+        if client != "default":
+            opts = _yt_cookie_client_opts(opts, client)
+        opts = _with_pot_logger(opts)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False, process=False)
+    heights = set()
+    for f in (info or {}).get("formats") or []:
+        if not isinstance(f, dict) or f.get("has_drm") or f.get("vcodec") in (None, "none"):
+            continue
+        m = re.match(r"(\d+)p", str(f.get("format_note") or ""))
+        h = int(m.group(1)) if m else _fmt_short_side(f)
+        if h and h > 0:
+            heights.add(int(h))
+    return sorted(heights), {}
+
+
+def _qualities_via_proxy(vid: str) -> tuple[list, dict]:
+    """Last lookup resort: existing configured or free proxies, never with cookies."""
+    proxies = list(_configured_proxies())
+    if not proxies:
+        proxies = _candidate_free_proxies()
+    proxies = [p for p in proxies if p.startswith(("http://", "https://"))][:6]
+    for proxy in proxies:
+        for fn in (
+            lambda: _qualities_from_innertube(vid, "android", "www.youtube.com", timeout=3, proxy=proxy),
+            lambda: _qualities_from_invidious(_INVIDIOUS_DEFAULTS[0], vid, timeout=3, proxy=proxy),
+        ):
+            try:
+                heights, sizes = fn()
+                if heights:
+                    return heights, sizes
+            except Exception:
+                continue
+    return [], {}
+
+
+def _youtube_lookup_tiers(vid: str) -> list:
+    inv = [
+        (f"invidious", f"Invidious {urllib.parse.urlsplit(api).hostname or api}",
+         (lambda api=api: _qualities_from_invidious(api, vid)))
+        for api in _invidious_apis()
+    ]
+    first = [
+        ("innertube", "YouTube player android", lambda: _qualities_from_innertube(vid, "android")),
+        ("innertube", "YouTube player ios", lambda: _qualities_from_innertube(vid, "ios")),
+    ] + inv
+    second = [
+        ("ytdlp", "yt-dlp default (cookies/PO Token)", lambda: _qualities_from_ytdlp(vid)),
+        ("innertube", "YouTube player android api", lambda: _qualities_from_innertube(vid, "android", "youtubei.googleapis.com")),
+        ("innertube", "YouTube player ios api", lambda: _qualities_from_innertube(vid, "ios", "youtubei.googleapis.com")),
+        ("watch", "watch page", lambda: (_qualities_from_watch_page(vid, 4), {})),
+    ]
+    for api in _YT_LOOKUP_PIPED:
+        second.append(("piped", f"Piped {urllib.parse.urlsplit(api).hostname}", (lambda api=api: _qualities_from_piped(api, vid))))
+    third = [
+        ("ytdlp", "yt-dlp mweb (cookies/PO Token)", lambda: _qualities_from_ytdlp(vid, "mweb")),
+        ("proxy", "proxy", lambda: _qualities_via_proxy(vid)),
+    ]
+    return [first, second, third]
+
+
+_YT_LOOKUP_LOCK = threading.Lock()
+_YT_LOOKUP_RUNNING: dict = {}
+
+
+def _start_youtube_lookup(vid: str):
+    """Start (or join) one lookup; successful late results are cached for the next menu."""
+    with _YT_LOOKUP_LOCK:
+        state = _YT_LOOKUP_RUNNING.get(vid)
+        if state is not None:
+            return state
+        state = {"done": threading.Event(), "result": None}
+        if len(_YT_LOOKUP_RUNNING) >= 12:
+            return None
+        _YT_LOOKUP_RUNNING[vid] = state
+
+    def coordinate():
+        import queue
+        results = queue.Queue()
+        started = time.monotonic()
+        active = 0
+        tier = 0
+        tiers = []
+        next_tier_at = [0.0, 0.6, 2.0]
+
+        def run(source, label, fn):
+            try:
+                heights, sizes = fn()
+                results.put((source, label, heights, sizes, None))
+            except Exception as exc:
+                results.put((source, label, [], {}, exc))
+
+        try:
+            tiers = _youtube_lookup_tiers(vid)
+            while time.monotonic() - started < 15.0:
+                elapsed = time.monotonic() - started
+                while tier < len(tiers) and (elapsed >= next_tier_at[tier] or active == 0):
+                    for source, label, fn in tiers[tier]:
+                        active += 1
+                        threading.Thread(target=run, args=(source, label, fn), daemon=True).start()
+                    tier += 1
+                if active == 0 and tier >= len(tiers):
+                    break
+                wait = 0.5
+                if tier < len(tiers):
+                    wait = max(0.01, min(wait, next_tier_at[tier] - (time.monotonic() - started)))
+                try:
+                    source, label, heights, sizes, exc = results.get(timeout=wait)
+                except queue.Empty:
+                    continue
+                active -= 1
+                if exc is not None:
+                    from app.security import scrub_text
+                    logger.info("YouTube quality lookup via %s failed for %s: %s", label, vid, scrub_text(str(exc))[:120])
+                elif heights:
+                    heights = sorted({int(h) for h in heights if int(h) > 0})
+                    if heights:
+                        with _YT_LOOKUP_LOCK:
+                            now = time.time()
+                            if len(_YT_QUALITY_CACHE) >= 500:
+                                for k in [k for k, v in _YT_QUALITY_CACHE.items() if now - v[0] >= _YT_QUALITY_CACHE_TTL]:
+                                    _YT_QUALITY_CACHE.pop(k, None)
+                                if len(_YT_QUALITY_CACHE) >= 500:
+                                    _YT_QUALITY_CACHE.pop(next(iter(_YT_QUALITY_CACHE)), None)
+                            _YT_QUALITY_CACHE[vid] = (now, list(heights), dict(sizes))
+                        state["result"] = {"heights": list(heights), "sizes": dict(sizes), "source": source}
+                        logger.info("YouTube qualities for %s via %s: %s", vid, label, heights)
+                        break
+        except Exception as exc:
+            logger.info("YouTube quality lookup error for %s: %s", vid, type(exc).__name__)
+        finally:
+            with _YT_LOOKUP_LOCK:
+                _YT_LOOKUP_RUNNING.pop(vid, None)
+            state["done"].set()
+
+    threading.Thread(target=coordinate, daemon=True).start()
+    return state
+
+
+def preload_youtube_qualities(url: str) -> None:
+    """Begin looking up qualities while the user is choosing video or audio."""
+    try:
+        if not is_youtube_url(url) or not is_supported_platform_url(url):
+            return
+        vid = youtube_video_id(url)
+        if not vid:
+            return
+        cached = _YT_QUALITY_CACHE.get(vid)
+        if cached and time.time() - cached[0] < _YT_QUALITY_CACHE_TTL:
+            return
+        _start_youtube_lookup(vid)
+    except Exception as exc:
+        logger.info("YouTube quality preload failed: %s", type(exc).__name__)
+
+
+def youtube_available_qualities(url: str, timeout: Optional[float] = None) -> dict:
+    """Actual YouTube resolutions from several free metadata sources.
+
+    Returns the standard list (144 through 1080) if no source responds in time.
+    1440 and 2160 are returned only when a source confirmed them.
     """
     timeout = _YT_QUALITY_TIMEOUT if timeout is None else timeout
     vid = youtube_video_id(url)
     if not vid:
         return {"heights": list(YT_DEFAULT_HEIGHTS), "sizes": {}, "source": "default"}
-    cached = _YT_QUALITY_CACHE.get(vid)
+    with _YT_LOOKUP_LOCK:
+        cached = _YT_QUALITY_CACHE.get(vid)
     if cached and time.time() - cached[0] < _YT_QUALITY_CACHE_TTL:
         return {"heights": list(cached[1]), "sizes": dict(cached[2]), "source": "cache"}
-    deadline = time.monotonic() + max(0.5, timeout)
-    for api in _invidious_apis():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.3:
-            break
-        host = urllib.parse.urlsplit(api).hostname or api
-        try:
-            req = urllib.request.Request(
-                f"{api}/api/v1/videos/{vid}?local=true",
-                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-            )
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=remaining) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
-            heights, sizes = _heights_from_invidious(data)
-            if heights:
-                _YT_QUALITY_CACHE[vid] = (time.time(), heights, sizes)
-                logger.info("YouTube qualities for %s via Invidious %s: %s", vid, host, heights)
-                return {"heights": heights, "sizes": sizes, "source": "invidious"}
-        except Exception as exc:
-            logger.info("YouTube quality lookup via Invidious %s failed for %s: %s", host, vid, str(exc)[:120])
-    remaining = deadline - time.monotonic()
-    if remaining > 0.5:
-        try:
-            heights = _qualities_from_watch_page(vid, remaining)
-            if heights:
-                _YT_QUALITY_CACHE[vid] = (time.time(), heights, {})
-                logger.info("YouTube qualities for %s via watch page: %s", vid, heights)
-                return {"heights": heights, "sizes": {}, "source": "watch"}
-        except Exception as exc:
-            logger.info("YouTube quality lookup via watch page failed for %s: %s", vid, str(exc)[:120])
+    state = _start_youtube_lookup(vid)
+    if state is not None:
+        state["done"].wait(max(0.5, timeout))
+        if state["result"]:
+            res = state["result"]
+            return {"heights": list(res["heights"]), "sizes": dict(res["sizes"]), "source": res["source"]}
     logger.info("YouTube quality lookup unavailable for %s; using default menu.", vid)
     return {"heights": list(YT_DEFAULT_HEIGHTS), "sizes": {}, "source": "default"}
+
+
+def start_youtube_quality_check() -> None:
+    """One read-only startup check on Render: record which lookup sources work from the server."""
+    if not os.getenv("RENDER"):
+        return
+    vid = "VEQAq3W89dE"
+
+    def check(label, fn):
+        t0 = time.monotonic()
+        try:
+            heights, _ = fn()
+            logger.info("YouTube startup quality check %s: %s %s (%.2fs)", label, "OK" if heights else "empty", heights, time.monotonic() - t0)
+        except Exception as exc:
+            from app.security import scrub_text
+            logger.info("YouTube startup quality check %s: failed: %s", label, scrub_text(str(exc))[:120])
+
+    def run():
+        try:
+            info = youtube_available_qualities(f"https://youtu.be/{vid}")
+            logger.info("YouTube startup quality menu for %s: source=%s heights=%s", vid, info["source"], info["heights"])
+            for tier in _youtube_lookup_tiers(vid)[:2]:
+                for source, label, fn in tier:
+                    threading.Thread(target=check, args=(label, fn), daemon=True).start()
+        except Exception as exc:
+            logger.info("YouTube startup quality check failed: %s", type(exc).__name__)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def is_supported_platform_url(url: str) -> bool:
@@ -2177,10 +2507,18 @@ def _inv_video_candidates(data: dict, quality: str) -> list:
     بعد کیفیت‌های بالاتر از سقف (اگر پایین‌تری نبود)."""
     vids = [f for f in data.get("adaptiveFormats") or []
             if str(f.get("type") or "").startswith("video/mp4") and "avc1" in str(f.get("type") or "") and f.get("url")]
-    if not vids:
-        vids = [f for f in data.get("adaptiveFormats") or []
+    all_vids = [f for f in data.get("adaptiveFormats") or []
                 if str(f.get("type") or "").startswith("video/") and f.get("url")]
+    if not vids:
+        vids = all_vids
     cap = _requested_height_cap(quality) or 1080
+    if _yt_quality_tls_active():
+        best_h264 = max([_inv_height(f) for f in vids if 0 < _inv_height(f) <= cap] or [0])
+        best_any = max([_inv_height(f) for f in all_vids if 0 < _inv_height(f) <= cap] or [0])
+        if best_any > best_h264:
+            # Higher available resolution exists only as VP9/AV1; prefer it over a lower H.264 one.
+            vids = sorted([f for f in all_vids if _inv_height(f) == best_any],
+                          key=lambda f: 0 if "vp9" in str(f.get("type") or "") or "vp09" in str(f.get("type") or "") else 1) + vids
     # مثل Cobalt فقط تا 360p پایین می‌رویم (240p/144p کیفیت قابل قبولی ندارند)
     under = sorted([f for f in vids if 360 <= _inv_height(f) <= cap], key=_inv_height, reverse=True)
     if not under:
@@ -2211,6 +2549,9 @@ def _inv_audio_candidates(data: dict) -> list:
 
 
 def _inv_download(media_url: str, dest: Path) -> Path:
+    proxy = getattr(_inv_proxy_tls, "proxy", None)
+    if proxy:
+        return _download_bridge_file(media_url, dest, timeout=30, proxy=proxy)
     return _download_bridge_file(media_url, dest, timeout=_COBALT_FILE_TIMEOUT)
 
 
@@ -2220,7 +2561,7 @@ def _invidious_video(url: str, output_dir: Path, quality: str) -> Optional[Downl
         return None
     for api in _invidious_apis():
         host = urllib.parse.urlsplit(api).hostname or api
-        if time.time() < _invidious_bad_until.get(host, 0):
+        if not getattr(_inv_proxy_tls, "proxy", None) and time.time() < _invidious_bad_until.get(host, 0):
             logger.info("Invidious %s is in cooldown; skipping for %s.", host, url)
             continue
         try:
@@ -2250,6 +2591,9 @@ def _invidious_video(url: str, output_dir: Path, quality: str) -> Optional[Downl
                     if first_ok is not None:
                         logger.info("Invidious %s step %sp failed (%s); keeping the requested quality for %s.", host, _inv_height(vf), str(dl_exc)[:100], url)
                         break
+                    if idx + 1 < len(ladder[:4]) and not isinstance(dl_exc, TimeoutError):
+                        logger.info("Invidious %s step %sp failed (%s); trying a lower quality for %s.", host, _inv_height(vf), str(dl_exc)[:100], url)
+                        continue
                     raise
                 out = output_dir / f"invidious_{_inv_height(vf)}p.mp4"
                 subprocess.run(
@@ -2275,6 +2619,11 @@ def _invidious_video(url: str, output_dir: Path, quality: str) -> Optional[Downl
             if chosen is None and progressive:
                 # فرمت ترکیبی قدیمی (معمولاً 360p) اگر استریم جدا نبود
                 pf = progressive[0]
+                cap = _requested_height_cap(quality)
+                if cap and _yt_quality_tls_active():
+                    lower = [f for f in progressive if 0 < _inv_height(f) <= cap]
+                    if lower:
+                        pf = max(lower, key=_inv_height)
                 out = output_dir / "invidious_prog.mp4"
                 _inv_download(pf["url"], out)
                 if _media_ok(out, need_video=True):
@@ -2305,7 +2654,7 @@ def _invidious_audio(url: str, output_dir: Path, as_voice: bool) -> Optional[tup
         return None
     for api in _invidious_apis():
         host = urllib.parse.urlsplit(api).hostname or api
-        if time.time() < _invidious_bad_until.get(host, 0):
+        if not getattr(_inv_proxy_tls, "proxy", None) and time.time() < _invidious_bad_until.get(host, 0):
             logger.info("Invidious %s is in cooldown; skipping (audio) for %s.", host, url)
             continue
         try:
@@ -2351,6 +2700,52 @@ def _run_with_deadline(fn, deadline_s: float):
     return box.get("r")
 
 
+def _invidious_video_via_proxies(url: str, output_dir: Path, quality: str, proxies: list) -> Optional[DownloadResult]:
+    """Try Invidious through a cookie-free proxy when direct access from the server is refused."""
+    vid = youtube_video_id(url)
+    if not vid:
+        return None
+    attempts = 0
+    deadline = time.monotonic() + 12
+    for proxy in proxies:
+        if attempts >= 3 or time.monotonic() > deadline:
+            break
+        if not proxy.startswith(("http://", "https://")):
+            continue
+        attempts += 1
+        reachable = None
+        for api in _invidious_apis()[:2]:
+            try:
+                _qualities_invidious_proxy_probe(api, vid, proxy)
+                reachable = api
+                break
+            except Exception as exc:
+                logger.info("Invidious %s via proxy %s unavailable for %s: %s", urllib.parse.urlsplit(api).hostname, _proxy_label(proxy), url, type(exc).__name__)
+            if time.monotonic() > deadline:
+                break
+        if not reachable:
+            continue
+        _inv_proxy_tls.proxy = proxy
+        try:
+            _clear_dir_files(output_dir)
+            result = _invidious_video(url, output_dir, quality)
+            if result:
+                _remember_proxy(proxy, True)
+                logger.info("YouTube fallback succeeded via Invidious through proxy %s for %s.", _proxy_label(proxy), url)
+                return result
+        finally:
+            _inv_proxy_tls.proxy = None
+        # Avoid downloading the same large file repeatedly through different bad proxies.
+        break
+    return None
+
+
+def _qualities_invidious_proxy_probe(api: str, vid: str, proxy: str) -> None:
+    heights, _ = _qualities_from_invidious(api, vid, timeout=4, proxy=proxy)
+    if not heights:
+        raise RuntimeError("no video formats")
+
+
 def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dict, attempt) -> Optional[DownloadResult]:
     if _yt_skip_direct():
         # مسیر مستقیم بلاک است: اول Cobalt (سریع)، بعد پروکسی‌ها
@@ -2376,7 +2771,8 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
         return inv
     tries = 0
     stage_deadline = time.time() + _FREE_PROXY_STAGE_BUDGET
-    for proxy in _candidate_free_proxies():
+    free_proxies = _candidate_free_proxies()
+    for proxy in free_proxies:
         if tries >= _PROXY_YTDLP_TRIES or time.time() > stage_deadline:
             break
         tries += 1
@@ -2390,6 +2786,10 @@ def _youtube_offip_video(url: str, output_dir: Path, quality: str, ydl_opts: dic
             _raise_if_job_aborted(output_dir, exc)
             _remember_proxy(proxy, False)
             logger.info("Free proxy %s failed for %s: %s", _proxy_label(proxy), url, str(exc)[:150])
+    if free_proxies:
+        proxied = _invidious_video_via_proxies(url, output_dir, quality, free_proxies)
+        if proxied:
+            return proxied
     _clear_dir_files(output_dir)
     return None
 
@@ -2699,6 +3099,9 @@ def _youtube_direct_last_resort_audio(url: str, output_dir: Path, ydl_opts: dict
     return None
 
 
+_yt_last_resort_cobalt_retry = True
+
+
 def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
     """دانلود ویدیو (یا عکس/آلبوم) با کیفیت انتخاب‌شده توسط کاربر."""
     url = normalize_twitter_url(url)
@@ -2766,6 +3169,16 @@ def _download_video_impl(url: str, output_dir: Path, quality: str, user_id: Opti
         direct = _youtube_direct_last_resort_video(url, output_dir, _attempt, ydl_opts)
         if direct:
             return direct
+        if _yt_last_resort_cobalt_retry:
+            _raise_if_job_aborted(output_dir)
+            _clear_dir_files(output_dir)
+            try:
+                path, title = _cobalt_fetch(url, output_dir, "video", quality, rounds=1)
+                logger.info("YouTube final Cobalt retry succeeded for %s.", url)
+                return _single(path, title)
+            except Exception as exc:
+                _raise_if_job_aborted(output_dir, exc)
+                logger.info("YouTube final Cobalt retry failed for %s: %s", url, str(exc)[:180])
         _clear_dir_files(output_dir)
         raise RuntimeError("YouTube download failed via Cobalt, Invidious, proxy fallbacks and direct yt-dlp.")
 
