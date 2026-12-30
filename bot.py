@@ -132,6 +132,10 @@ def start_health_server_if_needed() -> None:
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """هندلر سراسری خطا: خطاهای پردازش‌نشده را تمیز لاگ می‌کند (بدون پیام «No error handlers are registered»)."""
     err = context.error
+    if isinstance(err, BadRequest) and "administrator rights" in str(err).lower():
+        # ربات اجازه‌ی ارسال در یک کانال را ندارد (مثلاً @RadoClub). چیزی برای کاربر خراب نشده؛ فقط ثبت کوتاه.
+        logger.warning("Skipped a channel action without posting rights: %s", err)
+        return
     logger.error("Unhandled error while processing update: %s: %s", type(err).__name__, err, exc_info=err)
 
 
@@ -161,22 +165,23 @@ def build_application() -> Application:
     )
     # شمارنده اعضا: قبل از همه هندلرها، فقط در حافظه ثبت می‌کند
     app.add_handler(TypeHandler(Update, members.track_update), group=-1)
-    app.add_handler(CommandHandler("stats", members.stats_command))
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler(["lang", "language"], lang_command))
-    app.add_handler(CommandHandler("cookies", cookies_command))
-    app.add_handler(CommandHandler("setcookies", setcookies_command))
-    app.add_handler(CommandHandler("clearcookies", clearcookies_command))
-    app.add_handler(CommandHandler("support", support_command))
-    app.add_handler(CommandHandler("precache", precache_command))
+    app.add_handler(CommandHandler("stats", members.stats_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    app.add_handler(CommandHandler("start", start_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    app.add_handler(CommandHandler("help", help_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    app.add_handler(CommandHandler(["lang", "language"], lang_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    app.add_handler(CommandHandler("cookies", cookies_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    app.add_handler(CommandHandler("setcookies", setcookies_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    app.add_handler(CommandHandler("clearcookies", clearcookies_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    app.add_handler(CommandHandler("support", support_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    app.add_handler(CommandHandler("precache", precache_command, filters=~filters.UpdateType.CHANNEL_POSTS))
     # روترها ابتدا پاسخ ادمین به تیکت و پیام کاربر در حالت پشتیبانی را بررسی می‌کنند
-    app.add_handler(MessageHandler(filters.Document.ALL, route_document_message))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, route_text_message))
+    app.add_handler(MessageHandler(filters.Document.ALL & ~filters.UpdateType.CHANNEL_POSTS, route_document_message))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.UpdateType.CHANNEL_POSTS, route_text_message))
     app.add_handler(MessageHandler(
         (filters.PHOTO | filters.VIDEO | filters.VOICE | filters.AUDIO | filters.ANIMATION
          | filters.Sticker.ALL | filters.VIDEO_NOTE | filters.LOCATION | filters.CONTACT)
-        & ~filters.COMMAND,
+        & ~filters.COMMAND
+        & ~filters.UpdateType.CHANNEL_POSTS,
         route_media_message,
     ))
     # پست‌های کانال: فقط دستور /setarchive برای اتصال کانال خصوصی آرشیو

@@ -133,12 +133,15 @@ def probe_media(file_path: Path) -> dict:
     return info
 
 
-def normalize_video_quality(quality: str) -> str:
+def normalize_video_quality(quality: str, youtube: bool = False) -> str:
     """منوی کیفیت فقط «کیفیت اصلی» و «۳۶۰p» دارد. دکمه‌های قدیمی پیام‌های قبلی:
-    480 -> 360 (هر دو کیفیت پایین بودند)، 720/1080 -> کیفیت اصلی."""
+    480 -> 360 (هر دو کیفیت پایین بودند)، 720/1080 -> کیفیت اصلی.
+    برای یوتیوب (youtube=True) هر ارتفاع عددی همان کیفیت واقعی انتخاب‌شده است و دست نمی‌خورد."""
     q = (quality or "").strip().lower()
     if q.endswith("p") and q[:-1].isdigit():
         q = q[:-1]
+    if youtube and q.isdigit():
+        return q
     if q in {"360", "480"}:
         return "360"
     if q in {"720", "1080"}:
@@ -229,7 +232,77 @@ def select_360_formats(ctx):
     yield merged
 
 
+_yt_quality_ctx = threading.local()
+
+
+def _yt_quality_tls_active() -> bool:
+    return bool(getattr(_yt_quality_ctx, "youtube", False))
+
+
+def _plain_quality(quality: str) -> str:
+    q = (quality or "").strip().lower()
+    if q.endswith("p") and q[:-1].isdigit():
+        q = q[:-1]
+    return q
+
+
+def _height_quality(quality: str) -> Optional[int]:
+    """ارتفاع درخواستی اگر کیفیت یک عدد باشد (کیفیت‌های واقعی یوتیوب)، وگرنه None."""
+    q = (quality or "").strip().lower()
+    if q.endswith("p") and q[:-1].isdigit():
+        q = q[:-1]
+    return int(q) if q.isdigit() and q not in {"360", "480"} else None
+
+
+def select_height_formats(target: int):
+    """انتخاب‌گر فرمت yt-dlp برای یک ارتفاع مشخص یوتیوب (بر اساس ضلع کوتاه).
+
+    بهترین فرمت با ضلع کوتاه <= target؛ اگر نبود، کوچک‌ترین فرمت موجود. ترجیح H.264/mp4.
+    """
+    def selector(ctx):
+        formats = list(ctx.get("formats") or [])
+        videos = [f for f in formats if f.get("vcodec") != "none" and not f.get("has_drm")]
+        known = [f for f in videos if _fmt_short_side(f)]
+        if not videos:
+            return
+        fitting = [f for f in known if _fmt_short_side(f) <= target]
+        chosen = max(fitting, key=_fmt_rank) if fitting else (min(known, key=_fmt_smallest_rank) if known else videos[-1])
+        if chosen.get("acodec") != "none":
+            yield chosen
+            return
+        audios = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none" and not f.get("has_drm")]
+        if not audios:
+            yield chosen
+            return
+        audio = max(audios, key=lambda a: (
+            1 if a.get("ext") in {"m4a", "mp4"} else 0,
+            float(a.get("abr") or a.get("tbr") or 0),
+        ))
+        from yt_dlp.utils import determine_protocol
+        merged = dict(chosen)
+        merged.update({
+            "requested_formats": [chosen, audio],
+            "format_id": f"{chosen.get('format_id')}+{audio.get('format_id')}",
+            "format": "+".join(str(x.get("format") or x.get("format_id")) for x in (chosen, audio)),
+            "ext": "mp4" if chosen.get("ext") == "mp4" and audio.get("ext") in {"m4a", "mp4"} else chosen.get("ext"),
+            "protocol": f"{determine_protocol(chosen)}+{determine_protocol(audio)}",
+            "acodec": audio.get("acodec"),
+            "abr": audio.get("abr"),
+            "asr": audio.get("asr"),
+            "audio_ext": audio.get("audio_ext") or audio.get("ext"),
+            "vcodec": chosen.get("vcodec"),
+            "video_ext": chosen.get("video_ext") or chosen.get("ext"),
+        })
+        yield merged
+    return selector
+
+
 def _build_video_format(quality: str):
+    target = _height_quality(quality) if _yt_quality_tls_active() else None
+    if target is None and _yt_quality_tls_active() and _plain_quality(quality) == "480":
+        target = 480
+    if target:
+        return select_height_formats(target)
     if normalize_video_quality(quality) == "360":
         return select_360_formats
     # کیفیت اصلی (بهترین کیفیت موجود)
@@ -1241,7 +1314,7 @@ def _abr(stream) -> int:
 
 
 def _pytubefix_video(url: str, output_dir: Path, quality: str) -> DownloadResult:
-    max_h = 360 if normalize_video_quality(quality) == "360" else 10_000
+    max_h = _requested_height_cap(quality) or 10_000
     errors = []
     for yt, streams, client in _pytubefix_objects(url):
         vid = yt.video_id
@@ -1697,14 +1770,38 @@ def _cobalt_try_one(api: str, payload: dict, dest: Path, need_video: bool, allow
     return (data.get("filename") or "").rsplit(".", 1)[0]
 
 
+def _remux_webm_to_mp4(path: Path) -> Path:
+    """اگر فایل Cobalt در واقع WebM باشد (VP9 برای 1440p/2160p) بدون تبدیل به MP4 ریموکس می‌شود."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(4)
+        if not head.startswith(bytes([0x1A, 0x45, 0xDF, 0xA3])):
+            return path
+        out = path.with_name(path.stem + "_mp4.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-c", "copy", "-movflags", "+faststart", str(out)],
+            capture_output=True, text=True, check=True, timeout=300,
+        )
+        path.unlink(missing_ok=True)
+        final = path.with_suffix(".mp4")
+        out.replace(final)
+        logger.info("Remuxed WebM bridge file to MP4: %s", final.name)
+        return final
+    except Exception as exc:
+        logger.info("WebM remux skipped (%s): %s", type(exc).__name__, str(exc)[:120])
+        return path
+
+
 def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: Optional[int] = None) -> tuple[Path, str]:
     """mode: video | audio. خروجی: فایل خام دانلودشده از Cobalt و عنوان.
     چرخش سریع بین میزبان‌ها: در هر دور میزبان‌های سالم (خارج از cooldown) همزمان امتحان می‌شوند و
     اولین فایل معتبر برنده است. هر میزبان حداکثر ۲ بار در یک درخواست امتحان می‌شود؛ میزبانی که
     502/503/504/429/403/401/خطای احراز هویت/تایم‌اوت/فایل خالی بدهد بلافاصله کنار گذاشته می‌شود و
     برای چند دقیقه (cooldown) در درخواست‌های بعدی رد می‌شود تا روی یک میزبان مرده معطل نشویم."""
-    q = quality if quality in {"360", "480", "720", "1080"} else "max"
-    payload = {"url": url, "videoQuality": q, "youtubeVideoCodec": "h264", "filenameStyle": "basic"}
+    q = quality if quality in {"144", "240", "360", "480", "720", "1080", "1440", "2160"} else "max"
+    # H.264 یوتیوب فقط تا 1080p هست؛ برای 1440p/2160p از VP9 استفاده می‌شود (بعداً بدون تبدیل به mp4 ریموکس می‌شود)
+    codec = "vp9" if q in {"1440", "2160"} else "h264"
+    payload = {"url": url, "videoQuality": q, "youtubeVideoCodec": codec, "filenameStyle": "basic"}
     if mode == "audio":
         payload.update({"downloadMode": "audio", "audioFormat": "mp3"})
     ext = ".mp3" if mode == "audio" else ".mp4"
@@ -1774,6 +1871,8 @@ def _cobalt_fetch(url: str, output_dir: Path, mode: str, quality: str, rounds: O
                 final.unlink(missing_ok=True)
             dest.replace(final)
             logger.info("YouTube bridge succeeded via Cobalt %s (%s, pass %d, raced %d) for %s.", host, mode, rnd + 1, len(group), url)
+            if mode == "video":
+                final = _remux_webm_to_mp4(final)
             return final, title
         # تلاش دوم فقط برای میزبان‌هایی که خطای گذرا داده‌اند — ولی بالا همه drop شدند.
         # برای فایل خالی گذرا یک بار دیگر امتحان می‌کنیم اگر هیچ میزبان دیگری نبود و خطا 429 نبود.
@@ -1916,6 +2015,108 @@ def _invidious_get_json(api: str, vid: str) -> dict:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
+def _requested_height_cap(quality: str) -> Optional[int]:
+    """سقف ارتفاع برای کیفیت انتخابی؛ None یعنی کیفیت اصلی. 480 قدیمی -> 360، مگر برای یوتیوب."""
+    q = _plain_quality(quality)
+    if q == "360":
+        return 360
+    if q == "480":
+        return 480
+    if q.isdigit():
+        return int(q)
+    return None
+
+
+_YT_QUALITY_CACHE: dict = {}
+_YT_QUALITY_CACHE_TTL = 1800.0
+_YT_QUALITY_TIMEOUT = float(os.getenv("YT_QUALITY_TIMEOUT", "4"))
+YT_DEFAULT_HEIGHTS = [360]
+
+
+def _heights_from_invidious(data: dict) -> tuple[list, dict]:
+    heights = set()
+    sizes: dict = {}
+    duration = 0
+    try:
+        duration = int(data.get("lengthSeconds") or 0)
+    except (TypeError, ValueError):
+        duration = 0
+    streams = list(data.get("adaptiveFormats") or []) + list(data.get("formatStreams") or [])
+    audio_br = 0
+    for f in streams:
+        if str(f.get("type") or "").startswith("audio/"):
+            try:
+                audio_br = max(audio_br, int(f.get("bitrate") or 0))
+            except (TypeError, ValueError):
+                pass
+    for f in streams:
+        h = _inv_height(f)
+        if h <= 0:
+            continue
+        if not (str(f.get("type") or "").startswith("video/") or f.get("qualityLabel")):
+            continue
+        heights.add(h)
+        try:
+            br = int(f.get("bitrate") or 0)
+        except (TypeError, ValueError):
+            br = 0
+        if br and duration:
+            est = (br + audio_br) * duration / 8
+            sizes[h] = min(sizes.get(h, est), est)
+    return sorted(heights), sizes
+
+
+def youtube_available_qualities(url: str, timeout: Optional[float] = None) -> dict:
+    """کیفیت‌های واقعی یک ویدیوی یوتیوب از Invidious (سریع و رایگان).
+
+    خروجی: {"heights": [...], "sizes": {height: bytes}, "source": "invidious"|"cache"|"default"}.
+    اگر در مهلت مقرر جواب نگیرد، فهرست پیش‌فرض [360] برمی‌گردد تا منو هیچ‌وقت معطل نماند.
+    """
+    timeout = _YT_QUALITY_TIMEOUT if timeout is None else timeout
+    vid = youtube_video_id(url)
+    if not vid:
+        return {"heights": list(YT_DEFAULT_HEIGHTS), "sizes": {}, "source": "default"}
+    cached = _YT_QUALITY_CACHE.get(vid)
+    if cached and time.time() - cached[0] < _YT_QUALITY_CACHE_TTL:
+        return {"heights": list(cached[1]), "sizes": dict(cached[2]), "source": "cache"}
+    deadline = time.monotonic() + max(0.5, timeout)
+    for api in _invidious_apis():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.3:
+            break
+        host = urllib.parse.urlsplit(api).hostname or api
+        try:
+            req = urllib.request.Request(
+                f"{api}/api/v1/videos/{vid}?local=true",
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            )
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=remaining) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            heights, sizes = _heights_from_invidious(data)
+            if heights:
+                _YT_QUALITY_CACHE[vid] = (time.time(), heights, sizes)
+                logger.info("YouTube qualities for %s via Invidious %s: %s", vid, host, heights)
+                return {"heights": heights, "sizes": sizes, "source": "invidious"}
+        except Exception as exc:
+            logger.info("YouTube quality lookup via Invidious %s failed for %s: %s", host, vid, str(exc)[:120])
+    logger.info("YouTube quality lookup unavailable for %s; using default menu.", vid)
+    return {"heights": list(YT_DEFAULT_HEIGHTS), "sizes": {}, "source": "default"}
+
+
+def is_supported_platform_url(url: str) -> bool:
+    """فقط پلتفرم‌های پشتیبانی‌شده: اینستاگرام، تیک‌تاک، یوتیوب، تردز، ایکس، ساندکلود، اسپاتیفای، فیسبوک، پینترست."""
+    from app.fb_pinterest import is_facebook_url, is_pinterest_url
+    checks = (is_instagram_url, is_tiktok_url, is_youtube_url, is_threads_url, is_twitter_url,
+              is_soundcloud_url, is_spotify_url, is_facebook_url, is_pinterest_url)
+    for fn in checks:
+        try:
+            if fn(url):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _inv_height(fmt: dict) -> int:
     label = str(fmt.get("qualityLabel") or fmt.get("resolution") or "")
     m = re.match(r"(\d+)p", label)
@@ -1930,7 +2131,7 @@ def _inv_video_candidates(data: dict, quality: str) -> list:
     if not vids:
         vids = [f for f in data.get("adaptiveFormats") or []
                 if str(f.get("type") or "").startswith("video/") and f.get("url")]
-    cap = int(quality) if quality in {"360", "480", "720", "1080"} else 1080
+    cap = _requested_height_cap(quality) or 1080
     # مثل Cobalt فقط تا 360p پایین می‌رویم (240p/144p کیفیت قابل قبولی ندارند)
     under = sorted([f for f in vids if 360 <= _inv_height(f) <= cap], key=_inv_height, reverse=True)
     if not under:
@@ -2889,7 +3090,8 @@ def _download_audio_impl(url: str, output_dir: Path, as_voice: bool, user_id: Op
             raise
         else:
                 logger.warning("yt-dlp failed for %s (%s); trying cookie-free fallback.", url, str(exc)[:200])
-                result = _platform_fallback(url, output_dir, quality)
+                # این تابع کیفیت ویدیو ندارد (صداست)؛ قبلاً «quality» تعریف‌نشده NameError می‌داد
+                result = _platform_fallback(url, output_dir, "best")
                 if not result:
                     raise
                 title = result.title
@@ -3033,7 +3235,8 @@ def _capture_finish(output_dir: Path, url: str, title: str = "") -> None:
 
 
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
-    quality = normalize_video_quality(quality)
+    _yt_quality_ctx.youtube = is_youtube_url(url)
+    quality = normalize_video_quality(quality, youtube=_yt_quality_ctx.youtube)
     _cobalt_tls.rate_limited = False
     _capture_begin()
     try:

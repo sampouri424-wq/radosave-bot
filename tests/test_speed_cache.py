@@ -264,7 +264,7 @@ check("/precache: admin got Persian confirmation", m.replies and "پیش‌ذخ�
 # user request for precached link is served instantly
 n_dl = len(downloads)
 q4 = FakeQuery(4004)
-asyncio.run(handlers._process_download(q4, ctx, "https://www.youtube.com/watch?v=bbbbbbbbbbb", "video", "720", "fa"))
+asyncio.run(handlers._process_download(q4, ctx, "https://www.youtube.com/watch?v=bbbbbbbbbbb", "video", "best", "fa"))
 check("/precache: later user request served from cache without download", len(downloads) == n_dl and bot.copies[-1][0] == 4004)
 
 m = run_precache(ADMIN_CHAT_ID, ["https://youtu.be/bbbbbbbbbbb", "720p"])

@@ -53,6 +53,8 @@ from app.downloader import (
     download_audio,
     download_video,
     normalize_video_quality,
+    is_supported_platform_url,
+    youtube_available_qualities,
     normalize_twitter_url,
     is_soundcloud_url,
     is_spotify_url,
@@ -85,6 +87,7 @@ from app.keyboards import (
     media_type_keyboard,
     platform_keyboard,
     video_quality_keyboard,
+    youtube_quality_keyboard,
 )
 from app.storage import LinkStore, PendingDownload, UserFlowStore, UserLangStore
 
@@ -817,6 +820,16 @@ async def _bot_is_channel_admin(context, chat_id: int) -> bool:
     return getattr(member, "status", None) in {"administrator", "creator"}
 
 
+def _is_required_channel_chat(chat) -> bool:
+    if not required_channel or chat is None:
+        return False
+    rc = str(required_channel).strip()
+    uname = (getattr(chat, "username", None) or "").lower()
+    if rc.startswith("@"):
+        return bool(uname) and uname == rc[1:].lower()
+    return str(getattr(chat, "id", "")) == rc
+
+
 def _archive_bound_text(title: str, chat_id: int) -> str:
     name = title or "بدون نام"
     return (
@@ -850,6 +863,10 @@ async def handle_archive_channel_post(update: Update, context: ContextTypes.DEFA
         return
     chat = message.chat
     if not chat or getattr(chat, "type", None) != "channel":
+        return
+    if _is_required_channel_chat(chat):
+        # کانال جوین اجباری (@RadoClub) هرگز آرشیو نمی‌شود و ربات در آن چیزی نمی‌فرستد/حذف نمی‌کند
+        logger.info("Ignoring /setarchive in the required channel %s", chat.id)
         return
     if not await _bot_is_channel_admin(context, chat.id):
         logger.info("ARCHIVE_CHANNEL_REJECTED: bot is not admin of chat_id=%s title=%s", chat.id, chat.title or "")
@@ -1322,6 +1339,10 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not message or not message.text:
         return
 
+    # پست‌های کانال (مثل @RadoClub): ربات هرگز در کانال چیزی نمی‌فرستد؛ فقط بررسی عضویت.
+    if getattr(update, "channel_post", None) is not None or getattr(update, "edited_channel_post", None) is not None or getattr(getattr(message, "chat", None), "type", None) == "channel":
+        return
+
     user_id = update.effective_user.id if update.effective_user else None
     lang = get_user_lang(user_id)
     if not is_authorized(user_id):
@@ -1347,6 +1368,11 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     url = extract_url(message.text)
     if not url:
         await tg_retry(lambda: message.reply_text(t(lang, "invalid_url")))
+        return
+
+    if not is_supported_platform_url(url):
+        logger.info("Unsupported site link from user %s: %s", user_id, url[:120])
+        await tg_retry(lambda: message.reply_text(t(lang, "unsupported_site")))
         return
 
     if is_spotify_url(url):
@@ -1468,6 +1494,25 @@ async def _gate_or_download(
         quality=quality,
         lang=lang,
     )
+
+
+
+async def _quality_markup(token: str, lang: str, url: str):
+    """منوی کیفیت: برای یوتیوب کیفیت‌های واقعی همان ویدیو، برای بقیه فقط کیفیت اصلی و ۳۶۰."""
+    if not is_youtube_url(url):
+        return video_quality_keyboard(token, lang)
+    try:
+        info = await asyncio.wait_for(asyncio.to_thread(youtube_available_qualities, url), timeout=5.0)
+        heights = list(info.get("heights") or [])
+        sizes = info.get("sizes") or {}
+        limit = effective_max_bytes()
+        kept = [h for h in heights if not (sizes.get(h) and sizes.get(h) > limit)]
+        if not kept:
+            kept = heights or [360]
+    except Exception as exc:
+        logger.info("YouTube quality menu lookup failed (%s); showing default", type(exc).__name__)
+        kept = [360]
+    return youtube_quality_keyboard(token, lang, kept)
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1594,7 +1639,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             elif pending.media_type == "video":
                 # صفحه قبلی: انتخاب کیفیت ویدیو
                 await safe_edit_message_text(
-                    query, t(lang, "choose_quality"), reply_markup=video_quality_keyboard(token, lang)
+                    query, t(lang, "choose_quality"), reply_markup=await _quality_markup(token, lang, pending.url)
                 )
             else:
                 # صفحه قبلی: انتخاب نوع فایل
@@ -1661,7 +1706,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _safe_answer_query(query)
             await safe_edit_message_text(query,
                 t(lang, "choose_quality"),
-                reply_markup=video_quality_keyboard(token, lang),
+                reply_markup=await _quality_markup(token, lang, item.url),
             )
             return
 
@@ -1673,8 +1718,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if action == "dl" and len(parts) == 4:
         _, media_type, quality, token = parts
-        if media_type == "video":
-            quality = normalize_video_quality(quality)
         item = link_store.pop(token)
         if not item:
             await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
@@ -1685,6 +1728,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
             return
 
+        if media_type == "video":
+            quality = normalize_video_quality(quality, youtube=is_youtube_url(item.url))
         await _safe_answer_query(query, t(lang, "starting_download"))
         if media_type == "video" and is_audio_only_url(item.url):
             media_type, quality = "audio", "audio"
@@ -1786,9 +1831,18 @@ def _mtproto_kind(media_type: str, file_path: Path) -> str:
     return "document"
 
 
+
+def _quality_label(lang: str, quality: str, url: str = "") -> str:
+    """برچسب کیفیت برای پیام «در حال دانلود». کیفیت‌های واقعی یوتیوب با عدد خودشان نمایش داده می‌شوند."""
+    q = (quality or "").strip().lower()
+    if url and is_youtube_url(url) and q.isdigit() and q not in {"360"}:
+        return f"{q}p"
+    return t(lang, f"q_label_{quality}")
+
+
 def _downloading_status_text(lang: str, media_type: str, quality: str, url: str = "") -> str:
     if media_type == "video":
-        return t(lang, "downloading_video", quality=t(lang, f"q_label_{quality}"))
+        return t(lang, "downloading_video", quality=_quality_label(lang, quality, url))
     if media_type == "voice":
         return t(lang, "downloading_voice")
     if url and is_soundcloud_url(url):
@@ -1926,6 +1980,19 @@ def _schedule_prefetch(user_id: Optional[int], url: str, context: ContextTypes.D
         logger.debug("Prefetch schedule skipped (%s): %s", type(exc).__name__, str(exc)[:120])
 
 
+def _prefetch_too_large_for(quality: str, short) -> bool:
+    """پیش‌دانلود کیفیت اصلی است؛ اگر کیفیت پایین‌تری خواسته شده و فایل اصلی از آن بزرگ‌تر است استفاده نشود."""
+    q = (quality or "").strip().lower()
+    if q.endswith("p") and q[:-1].isdigit():
+        q = q[:-1]
+    if q == "best" or not q.isdigit():
+        return normalize_video_quality(quality) == "360" and (short is None or short > 360)
+    cap = int(q)
+    if q == "480" and normalize_video_quality(quality) == "360":
+        cap = 360
+    return short is None or short > cap
+
+
 def _short_side(meta: dict):
     """ضلع کوتاه ویدیو (min(width, height)) یا None اگر ابعاد معلوم نباشد."""
     w, h = meta.get("width"), meta.get("height")
@@ -1939,13 +2006,12 @@ async def _materialize_prefetch_output(entry, tmp_dir: Path, media_type: str, qu
         if media_type == "video":
             if entry.audio_only or entry.result is None or not entry.result.items:
                 return None
-            if normalize_video_quality(quality) == "360":
+            if quality != "best":
                 items = entry.result.items
                 if len(items) == 1 and items[0].kind == "video":
                     meta = await asyncio.to_thread(probe_media, items[0].path)
                     short = _short_side(meta)
-                    # پیش‌دانلود همیشه کیفیت اصلی است؛ فقط اگر خودش ۳۶۰ یا کوچک‌تر باشد استفاده می‌شود
-                    if short is None or short > 360:
+                    if _prefetch_too_large_for(quality, short):
                         return None
             return {"result": entry.result}
 
@@ -2119,12 +2185,12 @@ async def _try_use_prefetch(
             shutil.rmtree(adopted_dir, ignore_errors=True)
             await prefetch_manager.cancel_unadopted_others(exclude_user_id=user_id)
             return None
-        if normalize_video_quality(quality) == "360":
+        if quality != "best":
             items = entry.result.items
             if len(items) == 1 and items[0].kind == "video":
                 meta = await asyncio.to_thread(probe_media, items[0].path)
                 short = _short_side(meta)
-                if short is None or short > 360:
+                if _prefetch_too_large_for(quality, short):
                     logger.info(
                         "Prefetch resolution (short side %s) exceeds requested 360p for %s; downloading requested quality",
                         short, url,
@@ -2187,7 +2253,8 @@ async def _process_download(
 ) -> None:
     if media_type == "video":
         # دکمه‌های قدیمی 480/720/1080 از پیام‌های قبلی به ۳۶۰p یا کیفیت اصلی نگاشت می‌شوند
-        quality = normalize_video_quality(quality)
+        # (برای یوتیوب ارتفاع عددی همان کیفیت واقعی است)
+        quality = normalize_video_quality(quality, youtube=is_youtube_url(url))
     # محدودیت هر کاربر: فقط یک دانلود در صف یا در حال انجام. اسلات همین‌جا گرفته می‌شود
     # (بدون await بین بررسی و ثبت) و در finally همیشه آزاد می‌شود.
     inflight_token = None
@@ -2224,7 +2291,7 @@ async def _process_download_inner(
 ) -> None:
     chat_id = query.message.chat_id
     req_user_id = getattr(getattr(query, "from_user", None), "id", None)
-    quality_label = t(lang, f"q_label_{quality}")
+    quality_label = _quality_label(lang, quality, url)
 
     if media_type == "video":
         await safe_edit_message_text(query, t(lang, "downloading_video", quality=quality_label))

@@ -40,6 +40,14 @@ UI_CUSTOM_EMOJI = {
     "q720": "5873114962620065045",
     "q1080": "5873148184192097704",
     "qorig": "5873032885795038570",
+    # آیکون‌های کیفیت واقعی یوتیوب، هم‌سبک آیکون نارنجی ۳۶۰ (پک radosave_ui_by_RadoSave_bot)
+    "q144": "5883953063483419864",
+    "q240": "5884406023619357311",
+    "q480y": "5884218243354206556",
+    "q720y": "5886738452854087606",
+    "q1080y": "5886240228057818594",
+    "q1440": "5884292499043788650",
+    "q2160": "5886427686200418367",
     "channel": "5872895073179410655",
     "check": "5873208318029210958",
     "cancel": "5873141887770043052",
@@ -156,6 +164,39 @@ def media_type_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
             [_back_button(lang, f"nav:menu:{token}")],
         ]
     )
+
+
+YT_QUALITY_ICONS = {
+    144: "q144",
+    240: "q240",
+    360: "q360",
+    480: "q480y",
+    720: "q720y",
+    1080: "q1080y",
+    1440: "q1440",
+    2160: "q2160",
+}
+
+
+def youtube_quality_keyboard(token: str, lang: str, heights) -> InlineKeyboardMarkup:
+    """منوی کیفیت یوتیوب: «کیفیت اصلی» + دقیقاً کیفیت‌های موجود همان ویدیو (عدد ساده روی دکمه).
+
+    هر کیفیت آیکون اختصاصی خودش را دارد. سه دکمه در هر ردیف.
+    """
+    buttons = [_ui_button(lang, "btn_q_best", "qorig", callback_data=f"dl:video:best:{token}")]
+    for h in sorted({int(x) for x in heights if int(x) > 0}):
+        icon = YT_QUALITY_ICONS.get(h)
+        if icon:
+            buttons.append(InlineKeyboardButton(str(h), callback_data=f"dl:video:{h}:{token}",
+                                                icon_custom_emoji_id=UI_CUSTOM_EMOJI[icon]))
+        else:
+            buttons.append(InlineKeyboardButton(str(h), callback_data=f"dl:video:{h}:{token}"))
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    rows.append([
+        _back_button(lang, f"back:{token}"),
+        _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
 def video_quality_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
