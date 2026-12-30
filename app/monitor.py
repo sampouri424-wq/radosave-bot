@@ -87,7 +87,7 @@ _PLATFORM_FA = {
     "pinterest": "پینترست",
 }
 
-_MEDIA_FA = {"video": "ویدیو", "audio": "صدا (MP3)", "voice": "ویس", "subtitle": "زیرنویس فارسی"}
+_MEDIA_FA = {"video": "ویدیو", "audio": "صدا (MP3)", "voice": "ویس", "subtitle": "زیرنویس فارسی", "cover": "کاور ویدیو", "cover_ai": "بهبود کاور با هوش مصنوعی", "cover_design": "ساخت تامنیل"}
 _QUALITY_FA = {"360": "۳۶۰p", "480": "۴۸۰p", "720": "۷۲۰p", "1080": "۱۰۸۰p", "best": "بهترین کیفیت", "audio": "صدا"}
 _STAGE_FA = {"download": "دانلود", "compress": "فشرده‌سازی", "upload": "آپلود به تلگرام", "extract_audio": "استخراج صدا", "transcribe": "تبدیل گفتار به متن", "translate": "ترجمه به فارسی", "burn_subtitles": "چسباندن زیرنویس فارسی"}
 
@@ -384,6 +384,8 @@ class RequestMonitor:
 
     def budget(self) -> float:
         base_b = budget_seconds(self.size, self.cfg)
+        if self.media_type in {"cover_ai", "cover_design"}:
+            return max(420.0, base_b)
         if self.media_type == "subtitle":
             dur_extra = 6.0 * (self.duration or 60.0)
             return max(300.0, base_b + dur_extra)

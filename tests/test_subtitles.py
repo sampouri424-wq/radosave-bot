@@ -47,9 +47,10 @@ class TestSubtitleConfigAndKeyboard(unittest.TestCase):
                     cbs = [b.callback_data for row in platform_keyboard(lang, uid).inline_keyboard for b in row]
                     self.assertNotIn("submode:open", cbs)
                 rows = platform_keyboard(lang, config.ADMIN_CHAT_ID).inline_keyboard
-                row = next(r for r in rows if any(b.callback_data == "plat:pinterest" for b in r))
-                self.assertEqual([b.callback_data for b in row], ["plat:pinterest", "submode:open"])
-                self.assertEqual(row[1].icon_custom_emoji_id, "5886371069941523029")
+                row = next(r for r in rows if any(b.callback_data == "submode:open" for b in r))
+                self.assertEqual(row[0].callback_data, "submode:open")
+                self.assertEqual(row[0].icon_custom_emoji_id, "5886371069941523029")
+                self.assertIn("cover:open", [b.callback_data for b in row])
                 back = [b.callback_data for r in subtitle_mode_keyboard(lang).inline_keyboard for b in r]
                 self.assertIn("submode:back", back)
         with patch.dict(os.environ, {"SUBTITLES_ADMIN_ONLY": "false"}):

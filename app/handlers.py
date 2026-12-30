@@ -1355,6 +1355,8 @@ def in_subtitle_mode(user_id: Optional[int]) -> bool:
 def clear_subtitle_mode(user_id: Optional[int]) -> None:
     if user_id is not None:
         _subtitle_mode_users.discard(user_id)
+        from app import cover_handlers
+        cover_handlers.clear_mode(user_id)
 
 
 async def _subtitle_mode_reply(message, user_id: int, lang: str, prefix: str = "") -> None:
@@ -1442,6 +1444,11 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     url = extract_url(message.text)
+    if user_id:
+        from app import cover_handlers
+        if await cover_handlers.handle_message(update, context, user_id, url, lang):
+            return
+
     if user_id and in_subtitle_mode(user_id):
         if not can_use_subtitles(user_id):
             clear_subtitle_mode(user_id)
@@ -1632,6 +1639,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     parts = query.data.split(":")
     action = parts[0]
 
+    if action == "cover":
+        from app import cover_handlers
+        await cover_handlers.handle_callback(update, context, user_id, lang)
+        return
+
     if action == "submode":
         sub_act = parts[1] if len(parts) == 2 else ""
         if sub_act == "open":
@@ -1640,6 +1652,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await _safe_answer_query(query, t(lang, "err_subtitle_admin_only"), show_alert=True)
                 return
             _awaiting_cookies.discard(user_id)
+            clear_subtitle_mode(user_id)
             from app.support import clear_support_state
             clear_support_state(context)
             prefetch_manager.cancel_user(user_id)
@@ -1762,6 +1775,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _safe_answer_query(query)
             pending = flow_store.pop_pending(user_id) if user_id else None
             if pending is None or (pending.user_id and pending.user_id != user_id):
+                await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
+                return
+            if pending.media_type in {"cover", "cover_ai", "cover_design"}:
+                clear_subtitle_mode(user_id)
                 await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
                 return
             if pending.media_type == "subtitle":
@@ -1989,6 +2006,9 @@ def _quality_label(lang: str, quality: str, url: str = "") -> str:
 
 
 def _downloading_status_text(lang: str, media_type: str, quality: str, url: str = "") -> str:
+    if media_type in {"cover", "cover_ai", "cover_design"}:
+        from app import cover_handlers
+        return cover_handlers._status(media_type)
     if media_type == "subtitle":
         return t(lang, "downloading_subtitle")
     if media_type == "video":
@@ -2407,6 +2427,14 @@ async def _process_download(
             clear_subtitle_mode(sub_user)
             await safe_edit_message_text(query, t(lang, "err_subtitle_admin_only"))
             return
+    if media_type in {"cover", "cover_ai", "cover_design"}:
+        from app.config import can_use_covers
+        from app import cover_handlers
+        cover_user = getattr(getattr(query, "from_user", None), "id", None)
+        if not is_authorized(cover_user) or not can_use_covers(cover_user):
+            cover_handlers.clear_mode(cover_user)
+            await safe_edit_message_text(query, cover_handlers.ADMIN_ONLY)
+            return
     if media_type == "video":
         # دکمه‌های قدیمی 480/720/1080 از پیام‌های قبلی به ۳۶۰p یا کیفیت اصلی نگاشت می‌شوند
         # (برای یوتیوب ارتفاع عددی همان کیفیت واقعی است)
@@ -2445,6 +2473,10 @@ async def _process_download_inner(
     quality: str,
     lang: str,
 ) -> None:
+    if media_type in {"cover", "cover_ai", "cover_design"}:
+        from app import cover_handlers
+        await cover_handlers.process(query, context, url, media_type, quality, lang)
+        return
     chat_id = query.message.chat_id
     req_user_id = getattr(getattr(query, "from_user", None), "id", None)
     quality_label = _quality_label(lang, quality, url)

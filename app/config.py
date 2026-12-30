@@ -39,6 +39,20 @@ def can_use_subtitles(user_id) -> bool:
     except (TypeError, ValueError):
         return False
 
+def is_cover_admin_only() -> bool:
+    raw = os.getenv("COVER_ADMIN_ONLY", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def can_use_covers(user_id) -> bool:
+    if not is_cover_admin_only():
+        return True
+    try:
+        return user_id is not None and int(user_id) == ADMIN_CHAT_ID
+    except (TypeError, ValueError):
+        return False
+
+
 # کانال خصوصی آرشیو (اختیاری): فایل‌های بزرگ‌تر از ۴۹ مگابایت یک بار آنجا ذخیره می‌شوند
 # و برای درخواست‌های بعدی با copyMessage از همان کانال برای کاربر کپی می‌شوند.
 def _archive_channel_id():

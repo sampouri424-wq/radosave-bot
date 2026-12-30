@@ -51,6 +51,7 @@ UI_CUSTOM_EMOJI = {
     "channel": "5872895073179410655",
     "check": "5873208318029210958",
     "subtitle": "5886371069941523029",
+    "cover": "5883982922096058231",
     "cancel": "5873141887770043052",
 }
 
@@ -124,13 +125,20 @@ def platform_keyboard(lang: str, user_id: Optional[int] = None) -> InlineKeyboar
             ]
         )
         if "pinterest" in PLATFORM_ORDER[i:i + 2]:
-            from app.config import can_use_subtitles
+            from app.config import can_use_subtitles, can_use_covers
+            tools = []
             if user_id is not None and can_use_subtitles(user_id):
-                sub = _ui_button(lang, "btn_subtitle", "subtitle", callback_data="submode:open")
+                tools.append(_ui_button(lang, "btn_subtitle", "subtitle", callback_data="submode:open"))
+            if user_id is not None and can_use_covers(user_id):
+                tools.append(_ui_button(lang, "btn_cover", "cover", callback_data="cover:open"))
+            if len(tools) == 2:
+                # دو ابزار مستقل در یک ردیف زیر پلتفرم‌ها
+                rows.append(tools)
+            elif tools:
                 if len(rows[-1]) < 2:
-                    rows[-1].append(sub)
+                    rows[-1].append(tools[0])
                 else:
-                    rows.append([sub])
+                    rows.append([tools[0]])
     rows.append([
         InlineKeyboardButton(t(lang, "btn_support"), callback_data="support:open"),
         _ui_button(lang, "btn_change_lang", "lang", callback_data="menu:lang"),
@@ -181,6 +189,15 @@ def subtitle_mode_keyboard(lang: str) -> InlineKeyboardMarkup:
         [[
             _ui_button(lang, "btn_cancel", "cancel", callback_data="submode:cancel"),
             _back_button(lang, "submode:back"),
+        ]]
+    )
+
+
+def cover_mode_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            _ui_button(lang, "btn_cancel", "cancel", callback_data="cover:cancel"),
+            _back_button(lang, "cover:back"),
         ]]
     )
 
