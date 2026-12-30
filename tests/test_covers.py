@@ -64,11 +64,14 @@ class TestCoverAccess(unittest.TestCase):
             self.assertIn("cover:open", cbs)
 
     def test_texts(self):
-        texts = [ch.PROMPT, ch.ADMIN_ONLY, ch.AI_UNAVAILABLE, ch.EXPIRED, ch.TITLE_PROMPT]
+        texts = [ch.ADMIN_ONLY, ch.AI_UNAVAILABLE, ch.EXPIRED]
         for x in texts:
             self.assertNotIn("سلام", x)
             self.assertNotIn("\U0001f1ee\U0001f1f7", x)
             self.assertTrue(any("a" <= c.lower() <= "z" for c in x))
+        for x in [ch.PROMPT, ch.TITLE_PROMPT, ch.UPLOAD_HELP, ch.EDIT_PROMPT]:
+            self.assertNotIn("سلام", x)
+            self.assertNotIn("\U0001f1ee\U0001f1f7", x)
 
 
 class TestCoverExtraction(unittest.TestCase):
@@ -352,7 +355,7 @@ class TestCoverFlow(unittest.TestCase):
 
     def test_full_flow_documents_archive_delete_ai_design(self):
         q = self.cb("cover:open")
-        self.assertIn("Video Cover", q.edit_message_text.call_args.args[0])
+        self.assertIn("لینک ویدیو یا پست رو بفرست، یا خودت یه عکس بفرست.", q.edit_message_text.call_args.args[0])
         self.send(IG)
         self.assertEqual(self.bot.send_document.await_count, 2)
         first = self.bot.send_document.await_args_list[0].kwargs

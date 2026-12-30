@@ -292,6 +292,8 @@ async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await handle_link_message(update, context)
         elif message.document and _is_awaiting(context):
             await handle_support_message(update, context)
+        elif not _is_awaiting(context) and await _cover_image(update, context):
+            return
         elif message.document:
             from app.handlers import handle_cookie_document
             await handle_cookie_document(update, context)
@@ -320,6 +322,15 @@ async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await message.reply_text("❌ ارسال پاسخ به کاربر ناموفق بود. / Could not deliver your reply.")
         return
     await message.reply_text("✅ پاسخ شما برای کاربر ارسال شد.")
+
+
+async def _cover_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    from app.config import can_use_covers
+    uid = getattr(update.effective_user, "id", None)
+    if not uid or not can_use_covers(uid):
+        return False
+    from app import cover_handlers
+    return await cover_handlers.handle_image_message(update, context)
 
 
 # ---------- روتر پیام‌ها ----------
@@ -357,6 +368,8 @@ async def route_document_message(update: Update, context: ContextTypes.DEFAULT_T
     if _is_awaiting(context):
         await handle_support_message(update, context)
         return
+    if message and await _cover_image(update, context):
+        return
     from app.handlers import in_subtitle_mode, handle_direct_video_message
     if message and update.effective_user and in_subtitle_mode(update.effective_user.id):
         doc = getattr(message, "document", None)
@@ -384,6 +397,8 @@ async def route_media_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await handle_support_message(update, context)
         return
     if message:
+        if await _cover_image(update, context):
+            return
         from app.handlers import in_subtitle_mode, handle_direct_video_message
         uid = update.effective_user.id if update.effective_user else None
         if in_subtitle_mode(uid):
