@@ -1605,12 +1605,13 @@ async def _quality_markup(token: str, lang: str, url: str):
         return video_quality_keyboard(token, lang)
     try:
         info = await asyncio.wait_for(asyncio.to_thread(youtube_available_qualities, url), timeout=5.0)
-        heights = list(info.get("heights") or [])
+        available = list(info.get("heights") or [])
+        heights = [h for h in available if h in (240, 360, 480, 720, 1080)]
         sizes = info.get("sizes") or {}
         limit = effective_max_bytes()
         kept = [h for h in heights if not (sizes.get(h) and sizes.get(h) > limit)]
         if not kept:
-            kept = heights or list(_default_youtube_heights())
+            kept = heights if available else list(_default_youtube_heights())
     except Exception as exc:
         logger.info("YouTube quality menu lookup failed (%s); showing default", type(exc).__name__)
         kept = list(_default_youtube_heights())

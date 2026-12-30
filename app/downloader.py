@@ -141,6 +141,11 @@ def normalize_video_quality(quality: str, youtube: bool = False) -> str:
     if q.endswith("p") and q[:-1].isdigit():
         q = q[:-1]
     if youtube and q.isdigit():
+        # Buttons from older YouTube menus.
+        if q == "144":
+            return "240"
+        if q in {"1440", "2160"}:
+            return "best"
         return q
     if q in {"360", "480"}:
         return "360"
@@ -2103,7 +2108,7 @@ def _requested_height_cap(quality: str) -> Optional[int]:
 _YT_QUALITY_CACHE: dict = {}
 _YT_QUALITY_CACHE_TTL = 1800.0
 _YT_QUALITY_TIMEOUT = float(os.getenv("YT_QUALITY_TIMEOUT", "4"))
-YT_DEFAULT_HEIGHTS = [144, 240, 360, 480, 720, 1080]
+YT_DEFAULT_HEIGHTS = [240, 360, 480, 720, 1080]
 _YT_LOOKUP_PIPED = ("https://api.piped.private.coffee", "https://pipedapi.kavin.rocks")
 
 

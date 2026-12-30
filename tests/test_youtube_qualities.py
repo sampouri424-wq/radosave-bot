@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app import downloader, handlers
 
 YT = "https://youtu.be/VEQAq3W89dE"
-DEFAULT = [144, 240, 360, 480, 720, 1080]
+DEFAULT = [240, 360, 480, 720, 1080]
 
 
 def fail():
@@ -174,6 +174,38 @@ class EmptyCobaltTests(unittest.TestCase):
                 downloader._inv_proxy_tls.proxy = None
             self.assertIn("https://yt.chocolatemoo53.com", seen)
         downloader._invidious_bad_until.clear()
+
+
+class CompactMenuTests(unittest.TestCase):
+    def qualities(self, kb):
+        for row in kb.inline_keyboard:
+            self.assertLessEqual(len(row), 3)
+        return [b.callback_data.split(":")[2] for row in kb.inline_keyboard for b in row
+                if (b.callback_data or "").startswith("dl:video:")]
+
+    def menu(self, heights):
+        with patch.object(handlers, "youtube_available_qualities", return_value={"heights": heights, "sizes": {}, "source": "invidious"}):
+            return asyncio.run(handlers._quality_markup("t", "fa", YT))
+
+    def test_full_menu_has_six_buttons_in_two_rows(self):
+        kb = self.menu([144, 240, 360, 480, 720, 1080, 1440, 2160])
+        self.assertEqual(self.qualities(kb), ["best", "240", "360", "480", "720", "1080"])
+        self.assertEqual([len(row) for row in kb.inline_keyboard[:2]], [3, 3])
+
+    def test_menu_shows_only_available_allowed_qualities(self):
+        self.assertEqual(self.qualities(self.menu([144, 240, 720, 2160])), ["best", "240", "720"])
+        self.assertEqual(self.qualities(self.menu([144])), ["best"])
+
+    def test_fallback_menu(self):
+        with patch.object(handlers, "youtube_available_qualities", side_effect=TimeoutError):
+            kb = asyncio.run(handlers._quality_markup("t", "fa", YT))
+        self.assertEqual(self.qualities(kb), ["best", "240", "360", "480", "720", "1080"])
+
+    def test_old_callbacks_are_mapped(self):
+        from app.security import valid_callback_data
+        for old, new in [("144", "240"), ("1440", "best"), ("2160", "best"), ("240", "240"), ("1080", "1080")]:
+            self.assertTrue(valid_callback_data(f"dl:video:{old}:abc"))
+            self.assertEqual(downloader.normalize_video_quality(old, youtube=True), new)
 
 
 if __name__ == "__main__":

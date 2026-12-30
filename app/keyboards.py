@@ -203,7 +203,7 @@ def youtube_quality_keyboard(token: str, lang: str, heights) -> InlineKeyboardMa
     هر کیفیت آیکون اختصاصی خودش را دارد. سه دکمه در هر ردیف.
     """
     buttons = [_ui_button(lang, "btn_q_best", "qorig", callback_data=f"dl:video:best:{token}")]
-    for h in sorted({int(x) for x in heights if int(x) > 0}):
+    for h in sorted({int(x) for x in heights if int(x) in (240, 360, 480, 720, 1080)}):
         icon = YT_QUALITY_ICONS.get(h)
         if icon:
             buttons.append(InlineKeyboardButton(str(h), callback_data=f"dl:video:{h}:{token}",
