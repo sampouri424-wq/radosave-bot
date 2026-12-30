@@ -17,7 +17,7 @@
      Google Translate (translate.googleapis.com) با حفظ دقیق زمان‌بندی سگمنت‌ها.
 
 3. چسباندن زیرنویس:
-   - خروجی ASS با فونت Vazirmatn-Bold و شکل‌دهی صحیح راست‌به‌چپ (libass + HarfBuzz).
+   - خروجی ASS با فونت Vazirmatn Regular و شکل‌دهی صحیح راست‌به‌چپ (libass + HarfBuzz).
    - رمزگذاری سبک با libx264 -preset ultrafast و سقف وضوح 720p (ضلع کوتاه) برای مصرف کم CPU و رم ۵۱۲ مگابایتی.
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ from app.downloader import probe_media
 logger = logging.getLogger("tg-downloader-bot.subtitles")
 
 FONTS_DIR = Path(__file__).resolve().parent / "fonts"
-VAZIR_FONT_PATH = FONTS_DIR / "Vazirmatn-Bold.ttf"
+VAZIR_FONT_PATH = FONTS_DIR / "Vazirmatn-Regular.ttf"
 VAZIR_FONT_NAME = "Vazirmatn"
 
 # سقف ضلع کوتاه هنگام چسباندن زیرنویس برای حفظ سرعت و رم روی سرور رایگان (512 MB / 0.15 CPU)
@@ -58,7 +58,6 @@ KEYLESS_MAX_CHUNK_SEC = 14.0
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_STT_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3")
-GROQ_TRANSLATE_MODELS = ("llama-3.3-70b-versatile", "openai/gpt-oss-120b")
 
 HF_WHISPER_SPACES = (
     ("https://openai-whisper.hf.space", "predict"),
@@ -535,51 +534,484 @@ def transcribe_audio(
 
 # ---------- ترجمه به فارسی با حفظ دقیق زمان‌بندی ----------
 
-def _groq_translate_batch(texts: list[str], api_key: str) -> Optional[list[str]]:
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+# ترتیب اولویت مدل‌های ترجمه (بر اساس فهرست مدل‌های Groq در دسامبر ۲۰۲۶):
+# llama-3.3-70b-versatile، qwen3-32b، kimi-k2 و llama-4 از سطح رایگان حذف شده‌اند.
+# فهرست واقعی در زمان اجرا از /models گرفته می‌شود تا مدل بازنشسته‌شده صدا زده نشود.
+GROQ_TRANSLATE_MODELS = (
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+)
+# مدل‌های استدلالی: استدلال کم برای سرعت و مصرف کمتر توکن
+_GROQ_REASONING_MODELS = ("openai/gpt-oss-", "qwen/")
+GROQ_MODELS_CACHE_SEC = 6 * 3600.0
+GROQ_TRANSLATE_BATCH = 30
+
+_groq_models_cache: dict = {"ids": None, "at": 0.0, "key": ""}
+_groq_dead_models: dict[str, float] = {}
+
+
+def _groq_list_models(api_key: str, *, force: bool = False) -> Optional[set[str]]:
+    """فهرست مدل‌های فعال Groq (کش‌شده). اگر گرفته نشود None برمی‌گرداند."""
+    now = time.monotonic()
+    cached = _groq_models_cache
+    if (
+        not force
+        and cached["ids"] is not None
+        and cached["key"] == api_key[-8:]
+        and now - cached["at"] < GROQ_MODELS_CACHE_SEC
+    ):
+        return cached["ids"]
+    req = urllib.request.Request(
+        GROQ_MODELS_URL,
+        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "RadoSaveBot/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        ids = {str(m.get("id")) for m in (data.get("data") or []) if m.get("id")}
+        if ids:
+            cached.update({"ids": ids, "at": now, "key": api_key[-8:]})
+            return ids
+    except Exception as exc:
+        logger.info("Groq model list unavailable: %s", exc)
+    return cached["ids"] if cached["key"] == api_key[-8:] else None
+
+
+def groq_translation_model_order(api_key: str) -> list[str]:
+    """مدل‌های ترجمه به ترتیب اولویت، فقط آن‌هایی که الان در Groq فعال‌اند."""
+    override = os.getenv("GROQ_TRANSLATE_MODEL", "").strip()
+    preferred = ([override] if override else []) + [m for m in GROQ_TRANSLATE_MODELS if m != override]
+    now = time.monotonic()
+    alive = [m for m in preferred if now - _groq_dead_models.get(m, -1e9) > 1800.0]
+    ids = _groq_list_models(api_key)
+    if ids is not None:
+        present = [m for m in alive if m in ids]
+        if present:
+            return present
+        logger.warning("None of the preferred Groq translation models are listed; trying them anyway")
+    return alive or preferred
+
+
+def warm_groq_models_cache() -> None:
+    """پیش‌بارگذاری فهرست مدل‌ها (در پس‌زمینه هنگام شروع ربات صدا زده می‌شود)."""
+    key = _groq_api_key()
+    if key:
+        ids = _groq_list_models(key)
+        if ids is not None:
+            logger.info(
+                "Groq translation models available: %s",
+                ", ".join(m for m in GROQ_TRANSLATE_MODELS if m in ids) or "none",
+            )
+
+
+_TRANSLATE_SYSTEM_PROMPT = (
+    "You are a senior Persian (Farsi) subtitle editor at a professional newsroom, translating video subtitles into Persian.\n"
+    "Goal: Persian subtitles that read as if they were originally written in Persian by a native subtitler: natural, fluent, "
+    "correct and formal-but-fluent (فارسی معیار روان، مثل زیرنویس خبرگزاری‌ها و شبکه‌های معتبر؛ نه لفظی و نه کوچه‌بازاری).\n"
+    "Rules:\n"
+    "1. Translate the MEANING, not word by word. Reorder words into natural Persian syntax (verb at the end), use natural Persian "
+    "idioms and connectors, and drop English filler (well, you know, like, so) when it adds nothing.\n"
+    "2. Use the FULL TRANSCRIPT to understand context, pronouns, topic and tone, and keep terminology consistent.\n"
+    "3. Names of people, places and organizations: use the standard Persian form used by Persian media "
+    "(e.g. Mahsa Amini = مهسا امینی, Netanyahu = نتانیاهو, Trump = ترامپ). Never transliterate wrongly and never leave names in Latin letters.\n"
+    "4. Write every line fully in Persian script. No English words may remain; no Finglish, no transliteration of English sentences.\n"
+    "5. Use correct Persian orthography: Persian letters ی and ک, half-space (نیم‌فاصله) where required "
+    "(می‌شود، نمی‌دانم، کتاب‌ها، بزرگ‌تر، گفته‌ام), Persian punctuation (، ؛ ؟) and Persian quotation marks «».\n"
+    "6. Keep each line concise and easy to read in its on-screen time: ideally under about 80 characters, no explanations, no notes.\n"
+    "7. Keep EXACT numbering: output exactly one line per input number, [1] to [N], in the same order. "
+    "Never merge, split, drop or add lines. If a sentence spans several input lines, distribute its Persian translation "
+    "across the same numbers so each line is readable on its own and the timing stays aligned.\n"
+    "8. Output ONLY the numbered Persian lines, nothing else."
+)
+
+
+def _parse_numbered_lines(content: str, count: int) -> Optional[list[str]]:
+    content = re.sub(r"<think>.*?</think>", "", content or "", flags=re.S)
+    content = content.replace("\x60\x60\x60", "")
+    parsed: dict[int, str] = {}
+    for line in content.splitlines():
+        m = re.match(r"^\s*(?:\*\*)?\[(\d+)\](?:\*\*)?\s*[:\-]?\s*(.*?)\s*$", line)
+        if m:
+            idx = int(m.group(1))
+            if idx in parsed and parsed[idx]:
+                continue
+            parsed[idx] = m.group(2).strip()
+    if all(parsed.get(i + 1) for i in range(count)):
+        return [parsed[i + 1] for i in range(count)]
+    return None
+
+
+def _groq_chat(model: str, system_prompt: str, user_prompt: str, api_key: str, timeout: float = 90.0) -> str:
+    body: dict = {
+        "model": model,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    if model.startswith(_GROQ_REASONING_MODELS):
+        body["reasoning_effort"] = "low"
+    if model.startswith("qwen/"):
+        body["reasoning_effort"] = "none"
+    req = urllib.request.Request(
+        GROQ_CHAT_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "RadoSaveBot/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return (data["choices"][0]["message"].get("content") or "").strip()
+
+
+def _groq_translate_batch(
+    texts: list[str],
+    api_key: str,
+    *,
+    context: Optional[list[str]] = None,
+    context_offset: int = 0,
+    model_used: Optional[list[str]] = None,
+) -> Optional[list[str]]:
+    """ترجمه یک دسته خط با Groq؛ context کل متن برای درک زمینه است."""
     if not texts:
         return []
     numbered = "\n".join(f"[{i + 1}] {t.replace(chr(10), ' ').strip()}" for i, t in enumerate(texts))
-    system_prompt = (
-        "You are a professional Persian (Farsi) subtitle translator. "
-        "Translate each numbered subtitle line into natural, fluent, conversational Persian suitable for video subtitles. "
-        "Keep translations concise and faithful to the speaker's tone. "
-        "Preserve the exact numbering [1], [2], ... with ONE translated line per number. "
-        "Output ONLY the numbered Persian lines, with no explanations or extra text."
+    parts = []
+    if context:
+        ctx = "\n".join(f"({context_offset + i + 1}) {t.replace(chr(10), ' ').strip()}" for i, t in enumerate(context))
+        parts.append("FULL TRANSCRIPT (context only, do not output it):\n" + ctx)
+    parts.append(
+        f"Translate these {len(texts)} subtitle lines into Persian. Output exactly {len(texts)} numbered lines, "
+        f"[1] to [{len(texts)}]:\n" + numbered
     )
-    for model in GROQ_TRANSLATE_MODELS:
-        payload = json.dumps({
-            "model": model,
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": numbered},
-            ],
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            GROQ_CHAT_URL,
-            data=payload,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-                "User-Agent": "RadoSaveBot/1.0",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            content = (data["choices"][0]["message"]["content"] or "").strip()
-            parsed: dict[int, str] = {}
-            for line in content.splitlines():
-                m = re.match(r"^\s*\[(\d+)\]\s*(.+?)\s*$", line)
-                if m:
-                    parsed[int(m.group(1))] = m.group(2).strip()
-            if len(parsed) == len(texts) and all((i + 1) in parsed for i in range(len(texts))):
-                return [parsed[i + 1] for i in range(len(texts))]
-            logger.warning("Groq translation line count mismatch (%d vs %d) on %s", len(parsed), len(texts), model)
-        except Exception as e:
-            logger.warning("Groq translation failed on %s: %s", model, e)
+    user_prompt = "\n\n".join(parts)
+
+    for model in groq_translation_model_order(api_key):
+        for attempt in range(2):
+            try:
+                content = _groq_chat(model, _TRANSLATE_SYSTEM_PROMPT, user_prompt, api_key)
+                parsed = _parse_numbered_lines(content, len(texts))
+                if parsed is not None:
+                    if model_used is not None:
+                        model_used.append(model)
+                    return [normalize_persian_text(t) for t in parsed]
+                logger.warning("Groq translation line count mismatch on %s (attempt %d)", model, attempt + 1)
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", errors="replace")[:200]
+                except Exception:
+                    pass
+                logger.warning("Groq translation failed on %s: HTTP %s %s", model, e.code, detail)
+                if e.code in (400, 404) and ("model" in detail.lower() or e.code == 404):
+                    _groq_dead_models[model] = time.monotonic()
+                    if e.code == 404:
+                        _groq_list_models(api_key, force=True)
+                if e.code == 429 and attempt == 0:
+                    time.sleep(3.0)
+                    continue
+                break
+            except Exception as e:
+                logger.warning("Groq translation failed on %s: %s", model, e)
+                break
     return None
+
+
+# ---------- ویرایش نگارشی فارسی ----------
+
+_ZWNJ = "\u200c"
+_FA_LETTER = "[\u0621-\u063A\u0641-\u064A\u067E\u0686\u0698\u06A9\u06AF\u06CC\u06C0\u06D5]"
+
+
+def normalize_persian_text(text: str) -> str:
+    """یکدست‌سازی حروف عربی/فارسی، علائم نگارشی فارسی و نیم‌فاصله."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    t = t.replace("\u064a", "\u06cc").replace("\u0649", "\u06cc").replace("\u0643", "\u06a9")
+    t = t.replace("\u200f", "").replace("\u200e", "")
+    t = re.sub(r"\s*,\s*", "، ", t)
+    t = re.sub(r"\s*;\s*", "؛ ", t)
+    t = re.sub(r"\s*\?\s*", "؟ ", t)
+    t = re.sub(r"\s+([،؛؟!:.])", r"\1", t)
+    t = re.sub(r"([،؛])(?=\S)", r"\1 ", t)
+    # نیم‌فاصله: پیشوندهای فعلی می / نمی
+    t = re.sub(rf"(^|[\s«(\"])(ن?می) +(?={_FA_LETTER})", rf"\1\2{_ZWNJ}", t)
+    # نیم‌فاصله: جمع ‌ها / ‌های / ‌هایی و صفت تفضیلی ‌تر / ‌ترین
+    t = re.sub(rf"({_FA_LETTER}) +(ها(?:ی|یی|یمان|یتان|یشان|یم|یت|یش)?)(?![\u0600-\u06FF{_ZWNJ}])", rf"\1{_ZWNJ}\2", t)
+    t = re.sub(rf"({_FA_LETTER}) +(تر(?:ین)?)(?=(?:$|[\s،؛؟!:.«»)\"]|ی|ها))", rf"\1{_ZWNJ}\2", t)
+    t = re.sub(rf"{_ZWNJ}+", _ZWNJ, t)
+    t = re.sub(r"[ \t]+", " ", t).strip()
+    return t
+
+
+def _latin_ratio(text: str) -> float:
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return 0.0
+    latin = sum(1 for c in letters if "a" <= c.lower() <= "z")
+    return latin / len(letters)
+
+
+
+
+# ---------- تشخیص زیرنویس/متن چسبیده روی تصویر (بدون وابستگی اضافه) ----------
+
+DETECT_SAMPLE_WIDTH = 192
+DETECT_MAX_FRAMES = 60
+_TEXT_GRAD_THRESHOLD = 42
+_TEXT_ROW_DENSITY = 0.06
+_TEXT_ROW_MIN_DENSITY = 0.085
+
+
+@dataclass
+class TextBand:
+    """یک نوار افقی از متن چسبیده روی ویدیو (مختصات نسبی ۰..۱)."""
+    y0: float
+    y1: float
+    x0: float
+    x1: float
+    presence: float
+    intervals: list[tuple[float, float]]
+
+    @property
+    def cy(self) -> float:
+        return (self.y0 + self.y1) / 2.0
+
+
+def _display_dims(video_path: Path) -> tuple[int, int]:
+    """ابعاد تصویر پس از اعمال چرخش متادیتا (همان چیزی که ffmpeg رمزگشایی می‌کند)."""
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", str(video_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        st = (json.loads(res.stdout).get("streams") or [{}])[0]
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+        rot = 0
+        for sd in st.get("side_data_list") or []:
+            if "rotation" in sd:
+                rot = int(float(sd["rotation"]))
+        if abs(rot) % 180 == 90:
+            w, h = h, w
+        return w, h
+    except Exception:
+        return 0, 0
+
+
+def _sample_gray_frames(video_path: Path, duration: float) -> tuple[list[bytes], int, int, float]:
+    w_src, h_src = _display_dims(video_path)
+    if not w_src or not h_src:
+        return [], 0, 0, 1.0
+    sw = DETECT_SAMPLE_WIDTH
+    sh = max(2, int(round(h_src * sw / w_src)))
+    sh -= sh % 2
+    fps = 1.0
+    if duration and duration > DETECT_MAX_FRAMES:
+        fps = DETECT_MAX_FRAMES / float(duration)
+    fps = max(0.1, min(2.0, fps))
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(video_path),
+        "-vf", f"fps={fps:.4f},scale={sw}:{sh},format=gray",
+        "-f", "rawvideo", "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, timeout=180)
+    buf = res.stdout or b""
+    n = len(buf) // (sw * sh)
+    frames = [buf[i * sw * sh:(i + 1) * sw * sh] for i in range(n)]
+    return frames, sw, sh, 1.0 / fps
+
+
+def _stroke_masks(frame: bytes, w: int, h: int, k: int = 4) -> list[bytearray]:
+    """پیکسل‌هایی که لبه افقی قوی دارند و در فاصله k پیکسل لبه مخالف هم دارند (خط حروف)."""
+    masks: list[bytearray] = []
+    thr = _TEXT_GRAD_THRESHOLD
+    for y in range(h):
+        base = y * w
+        row = frame[base:base + w]
+        pos: list[int] = []
+        neg: list[int] = []
+        for x in range(w - 1):
+            d = row[x + 1] - row[x]
+            if d > thr:
+                pos.append(x)
+            elif d < -thr:
+                neg.append(x)
+        m = bytearray(w)
+        if pos and neg:
+            neg_set = set(neg)
+            pos_set = set(pos)
+            for x in pos:
+                for o in range(-k, k + 1):
+                    if x + o in neg_set:
+                        m[x] = 1
+                        break
+            for x in neg:
+                for o in range(-k, k + 1):
+                    if x + o in pos_set:
+                        m[x] = 1
+                        break
+        masks.append(m)
+    return masks
+
+
+def _row_active(mask: bytearray, w: int) -> bool:
+    cnt = sum(mask)
+    if cnt < _TEXT_ROW_DENSITY * w:
+        return False
+    xs = [x for x in range(w) if mask[x]]
+    # متن زیرنویس معمولاً در میانه عرض قرار دارد و دست‌کم بخشی از عرض را می‌پوشاند
+    centre = (xs[0] + xs[-1]) / 2.0 / w
+    span = (xs[-1] - xs[0]) / w
+    return 0.2 <= centre <= 0.8 and span >= 0.12
+
+
+def detect_text_bands(video_path: Path, duration: float) -> list[TextBand]:
+    bands = _detect_text_bands(video_path, duration, intermittent=False)
+    if bands:
+        return bands
+    # زیرنویس درشت یا گاه‌به‌گاه: چگالی میانگین روی کل فریم‌ها رقیق است
+    return _detect_text_bands(video_path, duration, intermittent=True)
+
+
+def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = False) -> list[TextBand]:
+    """پیدا کردن نوارهای متن چسبیده (زیرنویس، کپشن) و بازه‌های زمانی حضورشان."""
+    t0 = time.monotonic()
+    try:
+        frames, w, h, step = _sample_gray_frames(video_path, duration)
+    except Exception as exc:
+        logger.info("Text band detection skipped: %s", exc)
+        return []
+    n = len(frames)
+    if n < 3:
+        return []
+    masks = [_stroke_masks(f, w, h) for f in frames]
+    active = [[_row_active(masks[i][y], w) for y in range(h)] for i in range(n)]
+
+    min_presence = max(2.0 / n, 0.08)
+    row_presence = [sum(1 for i in range(n) if active[i][y]) / n for y in range(h)]
+    if intermittent:
+        row_density = []
+        for y in range(h):
+            idx = [i for i in range(n) if active[i][y]]
+            row_density.append((sum(sum(masks[i][y]) for i in idx) / len(idx) / w) if idx else 0.0)
+    else:
+        row_density = [sum(sum(masks[i][y]) for i in range(n)) / n / w for y in range(h)]
+
+    # تغییر الگوی خطوط بین فریم‌های متوالی: زیرنویس عوض می‌شود، بافت ثابت پس‌زمینه نه
+    def row_change(y: int) -> float:
+        vals = []
+        for i in range(1, n):
+            a, b = masks[i - 1][y], masks[i][y]
+            union = sum(1 for x in range(w) if a[x] or b[x])
+            if union >= _TEXT_ROW_DENSITY * w:
+                vals.append(sum(1 for x in range(w) if a[x] != b[x]) / union)
+        return sum(vals) / len(vals) if vals else 0.0
+
+    groups: list[list[int]] = []
+    cur: Optional[list[int]] = None
+    gap = max(2, int(round(h * 0.012)))
+    for y in range(h):
+        need = max(min_presence, 0.15) if intermittent else min_presence
+        if row_presence[y] >= need and row_density[y] >= _TEXT_ROW_MIN_DENSITY:
+            if cur is not None and y - cur[1] <= gap:
+                cur[1] = y
+            else:
+                if cur is not None:
+                    groups.append(cur)
+                cur = [y, y]
+    if cur is not None:
+        groups.append(cur)
+
+    bands: list[TextBand] = []
+    for g0, g1 in groups:
+        bh = (g1 - g0 + 1) / h
+        if bh < 0.004 or bh > 0.24:
+            continue
+        rows = list(range(g0, g1 + 1))
+        presence = max(row_presence[y] for y in rows)
+        strong_rows = [y for y in rows if row_presence[y] >= max(min_presence, 0.5 * presence)]
+        change = sum(row_change(y) for y in strong_rows) / max(1, len(strong_rows))
+        peak_density = max(row_density[y] for y in rows)
+        if peak_density < 0.12:
+            continue  # لبه‌های کم‌تراکم پس‌زمینه، نه حروف
+        if change < 0.35:
+            continue  # بافت ثابت (نرده، پنجره، آرم ثابت) نه زیرنویس
+        # فریم‌هایی که این نوار در آن‌ها متن دارد
+        on = []
+        for i in range(n):
+            hits = sum(1 for y in strong_rows if active[i][y])
+            on.append(hits >= max(1, int(0.3 * len(strong_rows))))
+        # گستره افقی متن
+        col = [0] * w
+        for i in range(n):
+            if not on[i]:
+                continue
+            for y in strong_rows:
+                m = masks[i][y]
+                for x in range(w):
+                    if m[x]:
+                        col[x] += 1
+        # هموارسازی افقی و حذف ستون‌های کم‌تراکم (لبه‌های تصادفی پس‌زمینه)
+        smooth = [sum(col[max(0, x - 2):x + 3]) for x in range(w)]
+        peak = max(smooth) if smooth else 0
+        cols = [x for x in range(w) if peak and smooth[x] >= 0.15 * peak]
+        x_lo, x_hi = (cols[0], cols[-1]) if cols else (w, 0)
+        if x_hi <= x_lo:
+            continue
+        intervals: list[tuple[float, float]] = []
+        i = 0
+        while i < n:
+            if on[i]:
+                j = i
+                while j + 1 < n and (on[j + 1] or (j + 2 < n and on[j + 2])):
+                    j += 1
+                start = max(0.0, i * step - 0.5 * step)
+                end = (j + 1) * step + 0.5 * step
+                if duration:
+                    end = min(end, duration + 1.0)
+                intervals.append((round(start, 2), round(end, 2)))
+                i = j + 1
+            else:
+                i += 1
+        pad_y = 0.030
+        bands.append(TextBand(
+            y0=max(0.0, g0 / h - pad_y),
+            y1=min(1.0, (g1 + 1) / h + pad_y),
+            x0=max(0.0, x_lo / w - 0.03),
+            x1=min(1.0, (x_hi + 1) / w + 0.03),
+            presence=presence,
+            intervals=intervals,
+        ))
+    logger.info(
+        "Subtitle text-band detection: %d frames, %d band(s): %s (%.1fs)",
+        n, len(bands),
+        "; ".join(f"y={b.y0:.2f}-{b.y1:.2f} x={b.x0:.2f}-{b.x1:.2f} p={b.presence:.2f} t={len(b.intervals)}" for b in bands),
+        time.monotonic() - t0,
+    )
+    return bands
+
+
+def choose_subtitle_band(bands: list[TextBand]) -> Optional[TextBand]:
+    """نواری که زیرنویس فارسی باید جای آن بنشیند: پایین‌ترین نوار زیرنویس‌مانند."""
+    if not bands:
+        return None
+    strong = [b for b in bands if b.presence >= 0.3] or bands
+    lower = [b for b in strong if b.cy >= 0.5]
+    pool = lower or strong
+    # پایین‌ترین نوار؛ اگر نواری خیلی کم حضور دارد ولی نوار دیگری غالب است، غالب را بگیر
+    best = max(pool, key=lambda b: b.cy)
+    dominant = max(pool, key=lambda b: b.presence)
+    if best.presence < 0.25 and dominant.presence >= 2 * best.presence:
+        return dominant
+    return best
 
 
 def _google_translate_single(text: str) -> str:
@@ -645,10 +1077,16 @@ def translate_segments_to_persian(
         return segments, False, "native-persian"
 
     groq_key = _groq_api_key()
-    batch_size = 25 if groq_key else 10
+    batch_size = GROQ_TRANSLATE_BATCH if groq_key else 10
     result: list[Segment] = []
     used_provider = "google-translate"
     total = len(segments)
+    all_texts = [s.text for s in segments]
+    # کل متن به‌عنوان زمینه، اگر خیلی بلند نباشد
+    full_context = all_texts if sum(len(t) for t in all_texts) <= 12000 else None
+    models_used: list[str] = []
+    groq_ok = False
+    google_used = False
 
     for start_idx in range(0, total, batch_size):
         _check_abort(work_dir)
@@ -656,21 +1094,94 @@ def translate_segments_to_persian(
         texts = [s.text for s in batch]
         translated: Optional[list[str]] = None
         if groq_key:
-            translated = _groq_translate_batch(texts, groq_key)
+            if full_context is not None:
+                ctx, ctx_off = full_context, 0
+            else:
+                lo = max(0, start_idx - 10)
+                hi = min(total, start_idx + batch_size + 10)
+                ctx, ctx_off = all_texts[lo:hi], lo
+            translated = _groq_translate_batch(
+                texts, groq_key, context=ctx, context_offset=ctx_off, model_used=models_used
+            )
             if translated is not None:
-                used_provider = "groq-llm"
+                groq_ok = True
+                # خطی که بیشترش هنوز انگلیسی مانده، با مترجم پشتیبان دوباره ترجمه می‌شود
+                for j, (src, fa) in enumerate(zip(texts, translated)):
+                    if _latin_ratio(fa) > 0.5 and _latin_ratio(src) > 0.5:
+                        logger.info("Subtitle line %d left in Latin script; retranslating with fallback", start_idx + j + 1)
+                        translated[j] = normalize_persian_text(_google_translate_single(src)) or fa
         if translated is None:
-            translated = _google_translate_batch(texts)
+            translated = [normalize_persian_text(t) for t in _google_translate_batch(texts)]
+            google_used = True
         for seg, fa_text in zip(batch, translated):
             result.append(Segment(start=seg.start, end=seg.end, text=fa_text or seg.text))
         _touch(work_dir)
         if on_progress:
             on_progress("translate", int((min(start_idx + batch_size, total) / total) * 100))
 
+    if groq_ok:
+        model = models_used[0] if models_used else "llm"
+        used_provider = f"groq:{model}" + ("+google-translate" if google_used else "")
     return result, True, used_provider
 
 
 # ---------- ساخت زیرنویس ASS با فونت وزیرمتن و شکل‌دهی RTL ----------
+
+# سبک تأییدشده مالک: وزیرمتن Regular، سفید با خط دور مشکی نازک و سایه بسیار کم، بدون کادر.
+# ۲۸ پیکسل روی قاب ۴۶۴×۸۴۸ (حدود ۳.۳٪ ارتفاع) و خط دور ۱.۸ پیکسل.
+STYLE_REF_HEIGHT = 848.0
+STYLE_FONT_PX = 28.0
+STYLE_OUTLINE_PX = 1.8
+STYLE_SHADOW_PX = 0.6
+# ویدیوی افقی: اندازه متناسب با ضلع کوتاه تا روی گوشی خوانا بماند ولی درشت نشود
+HORIZONTAL_FONT_OF_HEIGHT = 0.033
+
+
+@dataclass
+class SubtitleLayout:
+    width: int
+    height: int
+    font_size: float
+    outline: float
+    shadow: float
+    max_line_chars: int
+    anchor_y: int  # مرکز عمودی بلوک زیرنویس
+    placement: str  # "bottom" یا "existing-band"
+
+
+def compute_subtitle_layout(width: int, height: int, bands: Optional[list[TextBand]] = None) -> SubtitleLayout:
+    w = max(2, int(width or 1280))
+    h = max(2, int(height or 720))
+    vertical = h > w
+    if vertical:
+        font = STYLE_FONT_PX * h / STYLE_REF_HEIGHT
+    elif h == w:
+        font = 0.038 * h
+    else:
+        font = HORIZONTAL_FONT_OF_HEIGHT * h
+    font = max(12.0, font)
+    scale = h / STYLE_REF_HEIGHT if vertical else font / STYLE_FONT_PX
+    outline = max(0.8, STYLE_OUTLINE_PX * scale)
+    shadow = max(0.3, STYLE_SHADOW_PX * scale)
+
+    # عرض خط: عمودی باریک‌تر (حاشیه امن رابط کاربری اینستاگرام/تیک‌تاک در طرفین)
+    usable = w * (0.86 if vertical else 0.84)
+    avg_glyph = 0.50 * font
+    max_line_chars = int(usable / avg_glyph)
+    max_line_chars = max(14, min(48 if not vertical else 30, max_line_chars))
+
+    target = choose_subtitle_band(bands or [])
+    if target is not None:
+        anchor = int(round(target.cy * h))
+        placement = "existing-band"
+    else:
+        # جای معمول پایین: زیر خط در ناحیه امن، بالاتر از رابط کاربری پایین تیک‌تاک/اینستاگرام
+        bottom_margin = h * (0.15 if vertical else 0.07)
+        anchor = int(round(h - bottom_margin - font * 1.25))
+        placement = "bottom"
+    anchor = max(int(font * 1.4), min(h - int(font * 1.4), anchor))
+    return SubtitleLayout(w, h, font, outline, shadow, max_line_chars, anchor, placement)
+
 
 def _split_long_segments(segments: list[Segment], max_chars: int = 84, max_dur: float = 6.5) -> list[Segment]:
     """تقسیم سگمنت‌های طولانی به زیرنویس‌های خوانا و متناسب با زمان."""
@@ -691,7 +1202,6 @@ def _split_long_segments(segments: list[Segment], max_chars: int = 84, max_dur: 
             out.append(Segment(start=seg.start, end=seg.end, text=txt))
             continue
 
-        # تقسیم کلمات با وزن طول کاراکترها
         target_len = len(txt) / n_parts
         chunks: list[str] = []
         cur: list[str] = []
@@ -732,6 +1242,9 @@ def _wrap_persian_lines(text: str, max_line_chars: int = 42) -> str:
     for i in range(1, len(words)):
         acc += len(words[i - 1]) + (1 if i > 1 else 0)
         diff = abs(acc - mid)
+        # ترجیح شکستن بعد از علائم نگارشی
+        if words[i - 1].endswith(("،", "؛", ":", "؟", ".", "!")):
+            diff -= max_line_chars * 0.25
         if diff < best_diff:
             best_diff = diff
             best_idx = i
@@ -758,18 +1271,21 @@ def _escape_ass(text: str) -> str:
     return text.replace("{", "(").replace("}", ")")
 
 
-def write_ass_file(segments: list[Segment], ass_path: Path, width: int, height: int) -> None:
-    """نوشتن فایل زیرنویس ASS با فونت Vazirmatn، کادر خوانا و ترازبندی پایین صفحه."""
-    w = max(320, int(width or 1280))
-    h = max(240, int(height or 720))
-    is_vertical = h > w
-    # اندازه فونت متناسب با ارتفاع تصویر (خوانا روی گوشی و دسکتاپ)
-    font_size = max(16, int(round(h * (0.044 if is_vertical else 0.058))))
-    outline = max(2, int(round(font_size * 0.085)))
-    shadow = max(1, int(round(font_size * 0.04)))
-    margin_v = max(22, int(round(h * (0.08 if is_vertical else 0.06))))
-    margin_lr = max(20, int(round(w * 0.05)))
-    max_line_chars = 30 if is_vertical else 44
+def _ass_num(v: float) -> str:
+    return f"{v:.1f}".rstrip("0").rstrip(".")
+
+
+def write_ass_file(
+    segments: list[Segment],
+    ass_path: Path,
+    width: int,
+    height: int,
+    layout: Optional[SubtitleLayout] = None,
+) -> SubtitleLayout:
+    """نوشتن فایل زیرنویس ASS با وزیرمتن Regular، خط دور نازک، بدون کادر، وسط‌چین افقی."""
+    lay = layout or compute_subtitle_layout(width, height)
+    w, h = lay.width, lay.height
+    margin_lr = max(10, int(round(w * 0.05)))
 
     header = (
         "[Script Info]\n"
@@ -783,23 +1299,25 @@ def write_ass_file(segments: list[Segment], ass_path: Path, width: int, height: 
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{VAZIR_FONT_NAME},{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,{outline},{shadow},2,{margin_lr},{margin_lr},{margin_v},1\n"
+        f"Style: Default,{VAZIR_FONT_NAME},{_ass_num(lay.font_size)},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,"
+        f"0,0,0,0,100,100,0,0,1,{_ass_num(lay.outline)},{_ass_num(lay.shadow)},5,{margin_lr},{margin_lr},10,1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
 
-    cues = _split_long_segments(segments, max_chars=max_line_chars * 2)
+    cues = _split_long_segments(segments, max_chars=lay.max_line_chars * 2)
     lines = [header]
+    pos = f"{{\\an5\\pos({w // 2},{lay.anchor_y})}}"
     for cue in cues:
-        wrapped = _wrap_persian_lines(_escape_ass(cue.text), max_line_chars=max_line_chars)
+        wrapped = _wrap_persian_lines(_escape_ass(cue.text), max_line_chars=lay.max_line_chars)
         if not wrapped:
             continue
         lines.append(
-            f"Dialogue: 0,{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)},Default,,0,0,0,,{wrapped}\n"
+            f"Dialogue: 0,{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)},Default,,0,0,0,,{pos}{wrapped}\n"
         )
     ass_path.write_text("".join(lines), encoding="utf-8")
+    return lay
 
 
 # ---------- چسباندن زیرنویس روی ویدیو با ffmpeg و گزارش درصد پیشرفت ----------
@@ -819,11 +1337,48 @@ def _compute_output_dims(width: int, height: int) -> tuple[int, int, Optional[st
         # تضمین زوج بودن ابعاد برای yuv420p
         ow = width - (width % 2)
         oh = height - (height % 2)
-        return ow, oh, None
+        return ow, oh, f"scale={ow}:{oh}" if (ow != width or oh != height) else None
     scale = MAX_BURN_SHORT_SIDE / float(short)
     ow = max(2, int(round(width * scale)) & ~1)
     oh = max(2, int(round(height * scale)) & ~1)
     return ow, oh, f"scale={ow}:{oh}"
+
+
+def _even(v: float) -> int:
+    return int(round(v)) & ~1
+
+
+def build_hide_filters(bands: list[TextBand], out_w: int, out_h: int) -> list[str]:
+    """حذف موضعی متن چسبیده با delogo و نرم‌کردن افقی، فقط وقتی آن متن روی تصویر است.
+
+    بدون نوار تیره یا کادر. مستطیل delogo نباید به لبهٔ فریم بچسبد.
+    """
+    filters: list[str] = []
+    for b in bands:
+        x0 = max(1, _even(b.x0 * out_w))
+        x1 = min(out_w - 1, _even(b.x1 * out_w) + 2)
+        y0 = max(1, _even(b.y0 * out_h))
+        y1 = min(out_h - 1, _even(b.y1 * out_h) + 2)
+        cw, ch = x1 - x0, y1 - y0
+        if cw < 8 or ch < 8:
+            continue
+        idx = len(filters)
+        enable = ""
+        if b.intervals:
+            enable = ":enable='" + "+".join(f"between(t,{s:.2f},{e:.2f})" for s, e in b.intervals) + "'"
+        cy = (y0 + y1) / 2 / max(1, out_h)
+        # پایین کادر: delogo تنها تمیزتر است. وسط تصویر (متن رنگی روی سوژه) رگه‌های عمودی delogo را با محو افقی نرم می‌کنیم.
+        if cy >= 0.68:
+            filters.append(f"delogo=x={x0}:y={y0}:w={cw}:h={ch}{enable}")
+        else:
+            blur_x = max(8, min(48, int(round(out_w * 0.042))))
+            filters.append(
+                f"delogo=x={x0}:y={y0}:w={cw}:h={ch}{enable},"
+                f"split[hb{idx}a][hb{idx}b];"
+                f"[hb{idx}b]crop={cw}:{ch}:{x0}:{y0},avgblur=sizeX={blur_x}:sizeY=2[hb{idx}c];"
+                f"[hb{idx}a][hb{idx}c]overlay={x0}:{y0}{enable}"
+            )
+    return filters
 
 
 def burn_subtitles(
@@ -834,13 +1389,21 @@ def burn_subtitles(
     work_dir: Path,
     scale_filter: Optional[str] = None,
     on_progress: ProgressCallback = None,
+    hide_bands: Optional[list[TextBand]] = None,
+    out_dims: Optional[tuple[int, int]] = None,
 ) -> Path:
     """چسباندن زیرنویس ASS روی ویدیو با مصرف کم CPU و گزارش درصد پیشرفت."""
     _check_abort(work_dir)
     ass_esc = _escape_ffmpeg_filter_path(ass_path)
     fonts_esc = _escape_ffmpeg_filter_path(FONTS_DIR)
     sub_filter = f"ass='{ass_esc}':fontsdir='{fonts_esc}'"
-    vf = f"{scale_filter},{sub_filter}" if scale_filter else sub_filter
+    hide = build_hide_filters(hide_bands or [], *(out_dims or (0, 0))) if hide_bands and out_dims else []
+
+    if hide:
+        chain = ([scale_filter] if scale_filter else []) + hide + [sub_filter]
+        vf = ",".join(chain)
+    else:
+        vf = f"{scale_filter},{sub_filter}" if scale_filter else sub_filter
 
     def _run(audio_args: list[str]) -> tuple[int, str]:
         cmd = [
@@ -920,9 +1483,11 @@ def process_video_subtitles(
     خروجی dict شامل: path, duration, width, height, stt_provider, translate_provider, translated, segments_count
     """
     _check_abort(work_dir)
-    vmeta = probe_media(video_path)
-    orig_w = int(vmeta.get("width") or 0)
-    orig_h = int(vmeta.get("height") or 0)
+    orig_w, orig_h = _display_dims(video_path)
+    if not orig_w or not orig_h:
+        vmeta = probe_media(video_path)
+        orig_w = int(vmeta.get("width") or 0)
+        orig_h = int(vmeta.get("height") or 0)
     out_w, out_h, scale_filter = _compute_output_dims(orig_w, orig_h)
 
     if on_progress:
@@ -952,8 +1517,19 @@ def process_video_subtitles(
     )
 
     logger.info("Subtitle translation provider: %s", trans_provider)
+    try:
+        bands = detect_text_bands(video_path, duration)
+    except Exception as exc:
+        logger.warning("Text band detection failed: %s", exc)
+        bands = []
+    layout = compute_subtitle_layout(out_w, out_h, bands)
+    logger.info(
+        "Subtitle layout: %dx%d font=%.1f outline=%.1f placement=%s anchor_y=%d max_line_chars=%d hide_bands=%d",
+        out_w, out_h, layout.font_size, layout.outline, layout.placement, layout.anchor_y,
+        layout.max_line_chars, len(bands),
+    )
     ass_path = work_dir / "subtitles.ass"
-    write_ass_file(fa_segments, ass_path, out_w, out_h)
+    write_ass_file(fa_segments, ass_path, out_w, out_h, layout=layout)
 
     if on_progress:
         on_progress("burn", 0)
@@ -966,6 +1542,8 @@ def process_video_subtitles(
         work_dir,
         scale_filter=scale_filter,
         on_progress=on_progress,
+        hide_bands=bands,
+        out_dims=(out_w, out_h),
     )
     ass_path.unlink(missing_ok=True)
 
@@ -979,4 +1557,6 @@ def process_video_subtitles(
         "translate_provider": trans_provider,
         "translated": was_translated,
         "segments_count": len(fa_segments),
+        "placement": layout.placement,
+        "hidden_text_bands": len(bands),
     }

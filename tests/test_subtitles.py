@@ -80,7 +80,7 @@ class TestSubtitleCore(unittest.TestCase):
             with patch.dict(os.environ, {"GROQ_API_KEY": "fake-key"}),                  patch("app.subtitles._groq_translate_batch", return_value=["درود دنیا.", "این یک آزمایش است."]):
                 out, translated, prov = translate_segments_to_persian(segs, "en", Path(td))
                 self.assertTrue(translated)
-                self.assertEqual(prov, "groq-llm")
+                self.assertTrue(prov.startswith("groq:"), prov)
                 self.assertEqual([(s.start, s.end, s.text) for s in out], [
                     (1.0, 3.5, "درود دنیا."),
                     (4.0, 7.2, "این یک آزمایش است."),
@@ -293,6 +293,91 @@ class TestSubtitleMode(unittest.TestCase):
             "https://youtu.be/jNQXAC9IVRw", "subtitle", "fa", "fa"))
         q.edit_text.assert_awaited()
         self.assertIn("ادمین", q.edit_text.call_args.args[0])
+
+
+class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
+    def test_model_order_skips_retired_models(self):
+        import app.subtitles as S
+        S._groq_models_cache.update({"ids": None, "at": 0.0, "key": ""})
+        S._groq_dead_models.clear()
+        listed = {"openai/gpt-oss-120b", "openai/gpt-oss-20b", "whisper-large-v3"}
+        with patch("app.subtitles._groq_list_models", return_value=listed):
+            order = S.groq_translation_model_order("fake-key")
+        self.assertEqual(order[0], "openai/gpt-oss-120b")
+        self.assertNotIn("llama-3.3-70b-versatile", order)
+        self.assertNotIn("qwen/qwen3.8-27b", order)
+        self.assertIn("openai/gpt-oss-20b", order)
+
+    def test_model_fallback_moves_to_next_available_model(self):
+        import app.subtitles as S
+        import urllib.error
+        calls = []
+
+        def fake_chat(model, system_prompt, user_prompt, api_key, timeout=90.0):
+            calls.append(model)
+            if model == "openai/gpt-oss-120b":
+                raise urllib.error.HTTPError("https://api.groq.com", 404, "model not found", {}, None)
+            return "[1] درود دنیا."
+
+        S._groq_dead_models.clear()
+        with patch("app.subtitles.groq_translation_model_order", return_value=["openai/gpt-oss-120b", "openai/gpt-oss-20b"]), \
+             patch("app.subtitles._groq_chat", side_effect=fake_chat), \
+             patch("app.subtitles._groq_list_models", return_value=None):
+            used = []
+            out = S._groq_translate_batch(["Hello world."], "fake-key", model_used=used)
+        self.assertEqual(out, ["درود دنیا."])
+        self.assertEqual(used, ["openai/gpt-oss-20b"])
+        self.assertEqual(calls[0], "openai/gpt-oss-120b")
+
+    def test_approved_regular_style_and_placement(self):
+        import app.subtitles as S
+        self.assertTrue(str(S.VAZIR_FONT_PATH).endswith("Vazirmatn-Regular.ttf"))
+        lay = S.compute_subtitle_layout(464, 848, [])
+        self.assertAlmostEqual(lay.font_size, 28.0, places=1)
+        self.assertAlmostEqual(lay.outline, 1.8, places=1)
+        self.assertEqual(lay.placement, "bottom")
+        self.assertGreater(lay.anchor_y, 848 * 0.7)
+
+        band = S.TextBand(y0=0.80, y1=0.90, x0=0.1, x1=0.9, presence=1.0, intervals=[(0.0, 5.0)])
+        placed = S.compute_subtitle_layout(720, 1280, [band])
+        self.assertEqual(placed.placement, "existing-band")
+        self.assertAlmostEqual(placed.anchor_y, int(round(0.85 * 1280)), delta=2)
+        self.assertAlmostEqual(placed.font_size, 28.0 * 1280 / 848, places=1)
+
+        horiz = S.compute_subtitle_layout(1280, 720, [])
+        self.assertAlmostEqual(horiz.font_size / 720, 0.033, places=3)
+
+        with tempfile.TemporaryDirectory() as td:
+            ass = Path(td) / "s.ass"
+            S.write_ass_file([Segment(0, 2, "این یک آزمایش است")], ass, 720, 1280, layout=placed)
+            text = ass.read_text(encoding="utf-8")
+        style = [ln for ln in text.splitlines() if ln.startswith("Style:")][0]
+        fields = style.split(",")
+        self.assertEqual(fields[1], "Vazirmatn")
+        self.assertEqual(fields[7], "0")  # Bold off
+        self.assertEqual(fields[15], "1")  # outline, not a box
+        self.assertEqual(fields[18], "5")  # centered
+        self.assertIn(r"\an5\pos(360,", text)
+        self.assertNotIn("BorderStyle: 3", text)
+
+    def test_hide_filters_use_delogo_only_while_text_is_visible(self):
+        import app.subtitles as S
+        band = S.TextBand(y0=0.80, y1=0.90, x0=0.08, x1=0.86, presence=1.0, intervals=[(1.0, 4.0), (6.0, 8.0)])
+        filters = S.build_hide_filters([band], 720, 1280)
+        joined = ",".join(filters)
+        self.assertIn("delogo=", joined)
+        self.assertIn("between(t,1.00,4.00)", joined)
+        self.assertIn("between(t,6.00,8.00)", joined)
+        self.assertNotIn("drawbox", joined)
+        self.assertNotIn("boxblur", joined)
+
+    def test_choose_lowest_strong_band(self):
+        import app.subtitles as S
+        mid = S.TextBand(0.40, 0.50, 0.1, 0.9, 0.7, [(0, 10)])
+        low = S.TextBand(0.81, 0.89, 0.1, 0.9, 1.0, [(0, 10)])
+        weak = S.TextBand(0.92, 0.96, 0.1, 0.9, 0.09, [(0, 1)])
+        chosen = S.choose_subtitle_band([mid, low, weak])
+        self.assertIs(chosen, low)
 
 
 if __name__ == "__main__":
