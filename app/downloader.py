@@ -2066,6 +2066,24 @@ def _heights_from_invidious(data: dict) -> tuple[list, dict]:
     return sorted(heights), sizes
 
 
+def _qualities_from_watch_page(vid: str, timeout: float) -> list:
+    """Available heights from the public YouTube watch page (used when Invidious returns 403 from the server)."""
+    req = urllib.request.Request(
+        f"https://www.youtube.com/watch?v={vid}&hl=en",
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Cookie": "CONSENT=YES+1",
+        },
+    )
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
+        page = resp.read().decode("utf-8", "replace")
+    heights = set()
+    for label in re.findall(r'"qualityLabel"\s*:\s*"(\d+)p', page):
+        heights.add(int(label))
+    return sorted(heights)
+
+
 def youtube_available_qualities(url: str, timeout: Optional[float] = None) -> dict:
     """کیفیت‌های واقعی یک ویدیوی یوتیوب از Invidious (سریع و رایگان).
 
@@ -2099,6 +2117,16 @@ def youtube_available_qualities(url: str, timeout: Optional[float] = None) -> di
                 return {"heights": heights, "sizes": sizes, "source": "invidious"}
         except Exception as exc:
             logger.info("YouTube quality lookup via Invidious %s failed for %s: %s", host, vid, str(exc)[:120])
+    remaining = deadline - time.monotonic()
+    if remaining > 0.5:
+        try:
+            heights = _qualities_from_watch_page(vid, remaining)
+            if heights:
+                _YT_QUALITY_CACHE[vid] = (time.time(), heights, {})
+                logger.info("YouTube qualities for %s via watch page: %s", vid, heights)
+                return {"heights": heights, "sizes": {}, "source": "watch"}
+        except Exception as exc:
+            logger.info("YouTube quality lookup via watch page failed for %s: %s", vid, str(exc)[:120])
     logger.info("YouTube quality lookup unavailable for %s; using default menu.", vid)
     return {"heights": list(YT_DEFAULT_HEIGHTS), "sizes": {}, "source": "default"}
 
