@@ -372,3 +372,7 @@ async def route_media_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if _is_awaiting(context):
         await handle_support_message(update, context)
         return
+    if message and message.video:
+        from app.handlers import handle_direct_video_message
+        await handle_direct_video_message(update, context)
+        return

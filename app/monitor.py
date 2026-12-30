@@ -87,9 +87,9 @@ _PLATFORM_FA = {
     "pinterest": "پینترست",
 }
 
-_MEDIA_FA = {"video": "ویدیو", "audio": "صدا (MP3)", "voice": "ویس"}
+_MEDIA_FA = {"video": "ویدیو", "audio": "صدا (MP3)", "voice": "ویس", "subtitle": "زیرنویس فارسی"}
 _QUALITY_FA = {"360": "۳۶۰p", "480": "۴۸۰p", "720": "۷۲۰p", "1080": "۱۰۸۰p", "best": "بهترین کیفیت", "audio": "صدا"}
-_STAGE_FA = {"download": "دانلود", "compress": "فشرده‌سازی", "upload": "آپلود به تلگرام"}
+_STAGE_FA = {"download": "دانلود", "compress": "فشرده‌سازی", "upload": "آپلود به تلگرام", "extract_audio": "استخراج صدا", "transcribe": "تبدیل گفتار به متن", "translate": "ترجمه به فارسی", "burn_subtitles": "چسباندن زیرنویس فارسی"}
 
 
 def platform_label(url: str) -> str:
@@ -203,6 +203,11 @@ def classify_failure(exc: Optional[BaseException], reason_key: str = "") -> tupl
     name = type(exc).__name__
     if name == "DrmProtectedError" or "drm protected" in str(exc).lower():
         return "user", "drm_protected"
+    if name == "SubtitleError":
+        reason = getattr(exc, "reason", "subtitle_failed")
+        if reason in {"no_audio", "no_speech"}:
+            return "user", f"subtitle_{reason}"
+        return "error", f"subtitle_{reason}"
     if name == "StoryUnavailableError":
         reason = getattr(exc, "reason", "failed")
         if reason in _STORY_USER_REASONS:
@@ -330,6 +335,7 @@ class RequestMonitor:
         self.queue_wait = 0.0
         self.started: Optional[float] = None
         self.size: Optional[int] = None
+        self.duration: Optional[float] = None
         self.stage = "download"
         self.slow_reported = False
         self.failure_reported = False
@@ -367,8 +373,21 @@ class RequestMonitor:
             return 0.0
         return time.monotonic() - self.started
 
+    def set_duration(self, duration_seconds: Optional[float]) -> None:
+        try:
+            if duration_seconds and float(duration_seconds) > 0:
+                self.duration = float(duration_seconds)
+                if self._changed is not None:
+                    self._changed.set()
+        except Exception:
+            pass
+
     def budget(self) -> float:
-        return budget_seconds(self.size, self.cfg)
+        base_b = budget_seconds(self.size, self.cfg)
+        if self.media_type == "subtitle":
+            dur_extra = 6.0 * (self.duration or 60.0)
+            return max(300.0, base_b + dur_extra)
+        return base_b
 
     def _info(self, reason: str = "") -> dict:
         return {

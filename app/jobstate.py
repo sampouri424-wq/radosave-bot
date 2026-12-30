@@ -26,6 +26,7 @@ STALL_LIMITS = {
     "queued": 30 * 60,
     "downloading": 5 * 60,   # socket read timeout is 120 s, so 5 min means truly stuck
     "processing": 15 * 60,   # ffmpeg merge/compress of a big file can be slow on free CPU
+    "subtitling": 20 * 60,   # STT chunks + Persian translation + subtitle burn (touched per chunk/progress)
     "uploading": 10 * 60,
 }
 CHECK_INTERVAL = 15.0

@@ -20,6 +20,25 @@ def _admin_chat_id() -> int:
 
 ADMIN_CHAT_ID = _admin_chat_id()
 
+
+def is_subtitles_admin_only() -> bool:
+    '''آیا ابزار زیرنویس فارسی فعلاً فقط برای ادمین فعال است؟ (پیش‌فرض: True)'''
+    raw = os.getenv("SUBTITLES_ADMIN_ONLY", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+SUBTITLES_ADMIN_ONLY = is_subtitles_admin_only()
+
+
+def can_use_subtitles(user_id) -> bool:
+    '''بررسی دسترسی کاربر به گزینه «زیرنویس فارسی».'''
+    if not is_subtitles_admin_only():
+        return True
+    try:
+        return user_id is not None and int(user_id) == ADMIN_CHAT_ID
+    except (TypeError, ValueError):
+        return False
+
 # کانال خصوصی آرشیو (اختیاری): فایل‌های بزرگ‌تر از ۴۹ مگابایت یک بار آنجا ذخیره می‌شوند
 # و برای درخواست‌های بعدی با copyMessage از همان کانال برای کاربر کپی می‌شوند.
 def _archive_channel_id():

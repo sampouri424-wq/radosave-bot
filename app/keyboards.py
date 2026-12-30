@@ -50,6 +50,7 @@ UI_CUSTOM_EMOJI = {
     "q2160": "5886427686200418367",
     "channel": "5872895073179410655",
     "check": "5873208318029210958",
+    "subtitle": "5886371069941523029",
     "cancel": "5873141887770043052",
 }
 
@@ -149,19 +150,40 @@ def link_prompt_keyboard(lang: str) -> InlineKeyboardMarkup:
     )
 
 
-def media_type_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
-    """دکمه‌های انتخاب نوع فایل: ویدیو، ویس یا فایل صوتی + بازگشت به منوی پلتفرم‌ها."""
+def media_type_keyboard(token: str, lang: str, *, show_subtitle: bool = False) -> InlineKeyboardMarkup:
+    """دکمه‌های انتخاب نوع فایل: ویدیو، ویس، فایل صوتی (+ زیرنویس فارسی برای کاربران مجاز) + بازگشت."""
+    rows = [
+        [
+            _ui_button(lang, "btn_video", "video", callback_data=f"type:video:{token}"),
+            _ui_button(lang, "btn_voice", "voice", callback_data=f"type:voice:{token}"),
+        ],
+    ]
+    if show_subtitle:
+        rows.append([
+            _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
+            _ui_button(lang, "btn_subtitle", "subtitle", callback_data=f"type:subtitle:{token}"),
+        ])
+        rows.append([
+            _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
+            _back_button(lang, f"nav:menu:{token}"),
+        ])
+    else:
+        rows.append([
+            _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
+            _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
+        ])
+        rows.append([_back_button(lang, f"nav:menu:{token}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def direct_subtitle_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
+    """دکمه‌های تأیید زیرنویس فارسی برای ویدیوی ارسالی مستقیم توسط کاربر."""
     return InlineKeyboardMarkup(
         [
             [
-                _ui_button(lang, "btn_video", "video", callback_data=f"type:video:{token}"),
-                _ui_button(lang, "btn_voice", "voice", callback_data=f"type:voice:{token}"),
+                _ui_button(lang, "btn_subtitle", "subtitle", callback_data=f"sub:direct:{token}"),
+                _ui_button(lang, "btn_cancel", "cancel", callback_data=f"sub:cancel:{token}"),
             ],
-            [
-                _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
-                _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
-            ],
-            [_back_button(lang, f"nav:menu:{token}")],
         ]
     )
 

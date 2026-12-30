@@ -32,6 +32,7 @@ from app.config import (
     BOT_API_MAX_BYTES,
     MAX_CONCURRENT_DOWNLOADS,
     TELEGRAM_MAX_BYTES,
+    can_use_subtitles,
     effective_max_bytes,
     is_mtproto_enabled,
     required_channel,
@@ -69,6 +70,7 @@ from app.downloader import (
     _media_ok,
 )
 from app.ig_story import StoryUnavailableError
+from app.subtitles import SubtitleError, process_video_subtitles
 from app.spotify import SPOTIFY_URI_SEARCH_RE, load_spotify_meta
 from app.source_caption import audio_tags
 from app.i18n import DEFAULT_LANG, SUPPORTED_LANGS, archive_caption, busy_message, t, user_delivery_caption
@@ -84,6 +86,7 @@ from app.keyboards import (
     back_to_menu_keyboard,
     language_keyboard,
     link_prompt_keyboard,
+    direct_subtitle_keyboard,
     media_type_keyboard,
     platform_keyboard,
     video_quality_keyboard,
@@ -1333,6 +1336,23 @@ async def _prepare_spotify_link(message, url: str, lang: str) -> Optional[str]:
     return None
 
 
+async def handle_direct_video_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """پذیرش مستقیم فایل ویدیو برای ساخت زیرنویس فارسی (فقط برای کاربران مجاز)."""
+    message = update.effective_message
+    if not message or not message.video:
+        return
+    user_id = update.effective_user.id if update.effective_user else None
+    if not is_authorized(user_id) or not can_use_subtitles(user_id):
+        return
+    lang = get_user_lang(user_id)
+    token = link_store.put(url=f"tgvideo:{message.video.file_id}", user_id=user_id or 0)
+    await tg_retry(lambda: message.reply_text(
+        t(lang, "sub_direct_prompt"),
+        reply_markup=direct_subtitle_keyboard(token, lang),
+        reply_to_message_id=message.message_id,
+    ))
+
+
 async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """گام ۳: دریافت لینک (حتی بدون انتخاب پلتفرم) و نمایش منوی نوع/کیفیت — بدون جوین اجباری."""
     message = update.effective_message
@@ -1437,7 +1457,7 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     await tg_retry(lambda: message.reply_text(
         t(lang, "choose_type"),
-        reply_markup=media_type_keyboard(token, lang),
+        reply_markup=media_type_keyboard(token, lang, show_subtitle=can_use_subtitles(user_id)),
         reply_to_message_id=message.message_id,
     ))
     _schedule_prefetch(user_id, url, context)
@@ -1644,7 +1664,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             else:
                 # صفحه قبلی: انتخاب نوع فایل
                 await safe_edit_message_text(
-                    query, t(lang, "choose_type"), reply_markup=media_type_keyboard(token, lang)
+                    query, t(lang, "choose_type"), reply_markup=media_type_keyboard(token, lang, show_subtitle=can_use_subtitles(user_id))
                 )
             return
 
@@ -1679,13 +1699,41 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         await safe_edit_message_text(query,
             t(lang, "choose_type"),
-            reply_markup=media_type_keyboard(token, lang),
+            reply_markup=media_type_keyboard(token, lang, show_subtitle=can_use_subtitles(user_id)),
         )
         return
 
+    if action == "sub" and len(parts) == 3:
+        sub_act, token = parts[1], parts[2]
+        if sub_act == "cancel":
+            item = link_store.get(token)
+            if item and item.user_id != user_id:
+                await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
+                return
+            link_store.pop(token)
+            await _safe_answer_query(query, t(lang, "cancelled_alert"))
+            await safe_edit_message_text(query, t(lang, "cancelled_msg"))
+            return
+        if sub_act == "direct":
+            if not can_use_subtitles(user_id):
+                await _safe_answer_query(query, t(lang, "err_subtitle_admin_only"), show_alert=True)
+                return
+            item = link_store.pop(token)
+            if not item:
+                await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
+                await safe_edit_message_text(query, t(lang, "expired_msg"))
+                return
+            if item.user_id != user_id:
+                link_store._items[token] = item
+                await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
+                return
+            await _safe_answer_query(query, t(lang, "starting_subtitle"))
+            await _gate_or_download(query, context, user_id, lang, item.url, "subtitle", "fa")
+            return
+
     if action == "type" and len(parts) == 3:
         media_type, token = parts[1], parts[2]
-        if media_type not in {"video", "audio", "voice"}:
+        if media_type not in {"video", "audio", "voice", "subtitle"}:
             await _safe_answer_query(query, t(lang, "invalid_option"))
             return
         item = link_store.get(token)
@@ -1711,6 +1759,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 t(lang, "choose_quality"),
                 reply_markup=await _quality_markup(token, lang, item.url),
             )
+            return
+
+        if media_type == "subtitle":
+            if not can_use_subtitles(user_id):
+                await _safe_answer_query(query, t(lang, "err_subtitle_admin_only"), show_alert=True)
+                return
+            link_store.pop(token)
+            prefetch_manager.cancel_user(user_id)
+            await _safe_answer_query(query, t(lang, "starting_subtitle"))
+            await _gate_or_download(query, context, user_id, lang, item.url, "subtitle", "fa")
             return
 
         if media_type in {"voice", "audio"}:
@@ -1827,7 +1885,7 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str, se
 def _mtproto_kind(media_type: str, file_path: Path) -> str:
     """نوع ارسال MTProto، هم‌راستا با شاخه‌های ارسال Bot API."""
     suffix = file_path.suffix.lower()
-    if media_type == "video" and suffix in VIDEO_EXTS:
+    if media_type in {"video", "subtitle"} and suffix in VIDEO_EXTS:
         return "video"
     if media_type == "voice":
         return "voice"
@@ -1848,6 +1906,8 @@ def _quality_label(lang: str, quality: str, url: str = "") -> str:
 
 
 def _downloading_status_text(lang: str, media_type: str, quality: str, url: str = "") -> str:
+    if media_type == "subtitle":
+        return t(lang, "downloading_subtitle")
     if media_type == "video":
         return t(lang, "downloading_video", quality=_quality_label(lang, quality, url))
     if media_type == "voice":
@@ -2341,7 +2401,7 @@ async def _process_download_inner(
     job = None
     queue_wait_started = time.monotonic()
     try:
-        pf_hit = await _try_use_prefetch(
+        pf_hit = None if media_type == "subtitle" else await _try_use_prefetch(
             query=query,
             context=context,
             user_id=req_user_id,
@@ -2399,6 +2459,22 @@ async def _process_download_inner(
                         result = await asyncio.to_thread(
                             download_video, url, tmp_dir, quality, req_user_id
                         )
+                    elif media_type == "subtitle":
+                        if url.startswith("tgvideo:"):
+                            tg_file_id = url.split(":", 1)[1]
+                            try:
+                                tg_file = await context.bot.get_file(tg_file_id)
+                            except BadRequest as exc:
+                                if "too big" in str(exc).lower():
+                                    raise SubtitleError("Direct video exceeds Bot API 20 MB limit", reason="too_big_direct") from exc
+                                raise SubtitleError(f"Could not fetch direct video: {exc}", reason="extract_failed") from exc
+                            raw_video = tmp_dir / "direct_input.mp4"
+                            await tg_file.download_to_drive(custom_path=str(raw_video))
+                            file_path, title = raw_video, "video"
+                        else:
+                            result = await asyncio.to_thread(
+                                download_video, url, tmp_dir, "best", req_user_id
+                            )
                     else:
                         file_path, title = await asyncio.to_thread(
                             download_audio, url, tmp_dir, media_type == "voice",
@@ -2438,6 +2514,55 @@ async def _process_download_inner(
                     return
 
                 file_path, title = items[0].path, result.title
+
+            if media_type == "subtitle":
+                if not url.startswith("tgvideo:"):
+                    items = result.items
+                    if not items or items[0].kind == "photo":
+                        raise SubtitleError("Post contains only photos, no video to subtitle", reason="no_audio")
+                    file_path, title = items[0].path, result.title
+                src_meta = await asyncio.to_thread(probe_media, file_path)
+                request_monitor.safe(monitor, "set_duration", src_meta.get("duration"))
+                request_monitor.safe(monitor, "set_size", file_path.stat().st_size)
+                jobstate.stage(locals().get("job"), "subtitling")
+
+                loop = asyncio.get_running_loop()
+                stage_keys = {
+                    "extract": ("sub_stage_extract", "extract_audio"),
+                    "transcribe": ("sub_stage_transcribe", "transcribe"),
+                    "translate": ("sub_stage_translate", "translate"),
+                    "burn": ("sub_stage_burn", "burn_subtitles"),
+                }
+                last_ui = {"text": "", "at": 0.0}
+                pending_edits: list = []
+
+                def _on_sub_progress(stage_name: str, pct: int) -> None:
+                    i18n_key, mon_stage = stage_keys.get(stage_name, ("sub_stage_burn", "burn_subtitles"))
+                    request_monitor.safe(monitor, "set_stage", mon_stage)
+                    text = t(lang, i18n_key, pct=pct)
+                    now = time.monotonic()
+                    if text == last_ui["text"]:
+                        return
+                    if pct not in (0, 100) and (now - last_ui["at"]) < 2.5:
+                        return
+                    last_ui["text"] = text
+                    last_ui["at"] = now
+                    def _schedule() -> None:
+                        task = loop.create_task(safe_edit_message_text(query, text))
+                        pending_edits.append(task)
+                    try:
+                        loop.call_soon_threadsafe(_schedule)
+                    except RuntimeError:
+                        pass
+
+                try:
+                    sub_res = await asyncio.to_thread(
+                        process_video_subtitles, file_path, tmp_dir, _on_sub_progress
+                    )
+                finally:
+                    if pending_edits:
+                        await asyncio.gather(*pending_edits, return_exceptions=True)
+                file_path = sub_res["path"]
 
             file_size = file_path.stat().st_size
             request_monitor.safe(monitor, "set_size", file_size)
@@ -2500,7 +2625,7 @@ async def _process_download_inner(
             if file_size > BOT_API_MAX_BYTES:
                 request_monitor.safe(monitor, "set_stage", "compress")
                 jobstate.stage(locals().get("job"), "processing")
-                if media_type == "video" and ext in VIDEO_EXTS:
+                if media_type in {"video", "subtitle"} and ext in VIDEO_EXTS:
                     await safe_edit_message_text(query, t(lang, "compressing_video"))
                     max_h = 360 if normalize_video_quality(quality) == "360" else None
                     file_path = await asyncio.to_thread(
@@ -2526,7 +2651,7 @@ async def _process_download_inner(
             await safe_edit_message_text(query, t(lang, "uploading"))
             meta = await asyncio.to_thread(probe_media, file_path)
 
-            if media_type == "video" and file_path.suffix.lower() in VIDEO_EXTS:
+            if media_type in {"video", "subtitle"} and file_path.suffix.lower() in VIDEO_EXTS:
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
                 with file_path.open("rb") as f:
                     sent_msg = await context.bot.send_video(
@@ -2658,6 +2783,16 @@ async def _process_download_inner(
             "highlight": "err_story_highlight",
         }.get(exc.reason, "err_story_unavailable")
         await safe_edit_message_text(query, t(lang, key))
+    except SubtitleError as exc:
+        if not queue_ok:
+            request_monitor.safe(monitor, "report_failure", exc)
+        logger.warning("SubtitleError (%s) for %s: %s", exc.reason, url, str(exc)[:200])
+        err_key = {
+            "no_audio": "err_subtitle_no_audio",
+            "no_speech": "err_subtitle_no_speech",
+            "too_big_direct": "err_subtitle_too_big_direct",
+        }.get(exc.reason, "err_subtitle_failed")
+        await safe_edit_message_text(query, t(lang, err_key))
     except DrmProtectedError as exc:
         if not queue_ok:
             request_monitor.safe(monitor, "report_failure", exc)
