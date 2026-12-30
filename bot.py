@@ -10,6 +10,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.request import HTTPXRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -45,6 +46,9 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
+from app.security import install_log_scrubber, install_network_guard
+install_log_scrubber()
+install_network_guard()
 logger = logging.getLogger("tg-downloader-bot")
 
 
@@ -108,7 +112,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"OK - RadoSave_bot is running")
+        self.wfile.write(b"OK")
 
     def do_HEAD(self) -> None:
         self.send_response(200)
@@ -164,6 +168,11 @@ def build_application() -> Application:
         .build()
     )
     # شمارنده اعضا: قبل از همه هندلرها، فقط در حافظه ثبت می‌کند
+    # امنیت: فقط چت خصوصی با کاربر؛ گروه‌ها/کانال‌ها بی‌صدا نادیده گرفته می‌شوند
+    from app.security import abuse_gate, private_only_gate
+    app.add_handler(TypeHandler(Update, private_only_gate), group=-3)
+    # امنیت: سقف طول پیام، اعتبارسنجی callback_data و محدودیت نرخ/مسدودسازی موقت اسپم
+    app.add_handler(TypeHandler(Update, abuse_gate), group=-2)
     app.add_handler(TypeHandler(Update, members.track_update), group=-1)
     app.add_handler(CommandHandler("stats", members.stats_command, filters=~filters.UpdateType.CHANNEL_POSTS))
     app.add_handler(CommandHandler("start", start_command, filters=~filters.UpdateType.CHANNEL_POSTS))
@@ -196,11 +205,36 @@ def webhook_base_url() -> str:
     return (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 
 
+def _derived_webhook_secret() -> str:
+    return hashlib.sha256(f"radosave-wh:{BOT_TOKEN}".encode()).hexdigest()[:48]
+
+
 def webhook_secret_token() -> str:
+    """رمزی که در setWebhook ثبت می‌شود: WEBHOOK_SECRET تصادفی اگر تنظیم شده باشد."""
     explicit = os.getenv("WEBHOOK_SECRET", "").strip()
     if explicit:
         return explicit
-    return hashlib.sha256(f"radosave-wh:{BOT_TOKEN}".encode()).hexdigest()[:48]
+    return _derived_webhook_secret()
+
+
+def accepted_webhook_secrets() -> list[str]:
+    """در حالت گذار (WEBHOOK_SECRET_TRANSITION=1) هم رمز جدید و هم رمز قبلی پذیرفته می‌شود تا قطعی پیش نیاید."""
+    current = webhook_secret_token()
+    secrets_ok = [current]
+    if os.getenv("WEBHOOK_SECRET_TRANSITION", "").strip() == "1":
+        derived = _derived_webhook_secret()
+        if derived != current:
+            secrets_ok.append(derived)
+    return secrets_ok
+
+
+def webhook_secret_matches(received: str) -> bool:
+    got = (received or "").encode("utf-8")
+    ok = False
+    for candidate in accepted_webhook_secrets():
+        if hmac.compare_digest(got, candidate.encode("utf-8")):
+            ok = True
+    return ok
 
 
 async def run_webhook(base_url: str) -> None:
@@ -210,11 +244,11 @@ async def run_webhook(base_url: str) -> None:
     application = build_application()
 
     async def health(_request: web.Request) -> web.Response:
-        return web.Response(text="OK - RadoSave_bot is running (webhook)", status=200)
+        return web.Response(text="OK", status=200)
 
     async def telegram_webhook(request: web.Request) -> web.Response:
         received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-        if not hmac.compare_digest(received.encode("utf-8"), secret_token.encode("utf-8")):
+        if not webhook_secret_matches(received):
             logger.warning("Webhook request rejected: invalid secret token")
             return web.Response(status=403, text="forbidden")
         try:
@@ -233,6 +267,7 @@ async def run_webhook(base_url: str) -> None:
     web_app.router.add_post("/webhook", telegram_webhook)
 
     runner = web.AppRunner(web_app, access_log=None)
+    # بدون نمایش نسخه سرور
     await runner.setup()
     port = int(os.getenv("PORT", "7860"))
     site = web.TCPSite(runner, "0.0.0.0", port)

@@ -510,7 +510,11 @@ def _gif_to_mp4(path: Path, output_dir: Path) -> Path:
 
 def _hls_to_mp4(url: str, output_dir: Path, pid: str) -> Path:
     out = output_dir / f"pinterest_{pid}.mp4"
-    subprocess.run(["ffmpeg", "-y", "-user_agent", _UA, "-i", url, "-c", "copy", "-bsf:a", "aac_adtstoasc",
+    from app.security import is_public_http_url
+    if not is_public_http_url(url):
+        raise RuntimeError("unsafe HLS URL")
+    pid = re.sub(r"[^A-Za-z0-9_-]", "", str(pid)) or "pin"
+    subprocess.run(["ffmpeg", "-y", "-protocol_whitelist", "http,https,tcp,tls,crypto", "-user_agent", _UA, "-i", url, "-c", "copy", "-bsf:a", "aac_adtstoasc",
                     "-movflags", "+faststart", str(out)], capture_output=True, text=True, check=True, timeout=600)
     return out
 

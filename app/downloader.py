@@ -407,8 +407,23 @@ _MEDIA_USER_AGENT = (
 _CONTEXT_JSON_RE = re.compile(r'"contextJSON"\s*:\s*("(?:[^"\\]|\\.)*")')
 
 
+def _url_host(url: str) -> str:
+    """Host واقعی لینک (نه بخشی از مسیر/کوئری) برای تشخیص پلتفرم."""
+    try:
+        parts = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return ""
+    if parts.scheme and parts.scheme.lower() not in {"http", "https"}:
+        return ""
+    return (parts.hostname or "").lower().rstrip(".")
+
+
+def _host_in(host: str, domains) -> bool:
+    return bool(host) and any(host == d or host.endswith("." + d) for d in domains)
+
+
 def is_instagram_url(url: str) -> bool:
-    return bool(re.search(r"(?:^|//|\.)(?:instagram\.com|instagr\.am)/", url or "", re.IGNORECASE))
+    return _host_in(_url_host(url), ("instagram.com", "instagr.am"))
 
 
 def instagram_shortcode(url: str) -> Optional[str]:
@@ -417,7 +432,7 @@ def instagram_shortcode(url: str) -> Optional[str]:
 
 
 def is_tiktok_url(url: str) -> bool:
-    return bool(re.search(r"(?:^|//|\.)tiktok\.com/", url or "", re.IGNORECASE))
+    return _host_in(_url_host(url), ("tiktok.com",))
 
 
 def _http_opener() -> urllib.request.OpenerDirector:
@@ -2136,9 +2151,15 @@ def is_supported_platform_url(url: str) -> bool:
     from app.fb_pinterest import is_facebook_url, is_pinterest_url
     checks = (is_instagram_url, is_tiktok_url, is_youtube_url, is_threads_url, is_twitter_url,
               is_soundcloud_url, is_spotify_url, is_facebook_url, is_pinterest_url)
+    raw = (url or "").strip()
+    if raw.lower().startswith("spotify:"):
+        return bool(is_spotify_url(raw))
+    from app.security import is_public_http_url
+    if not is_public_http_url(raw):
+        return False
     for fn in checks:
         try:
-            if fn(url):
+            if fn(raw):
                 return True
         except Exception:
             continue
@@ -3262,7 +3283,17 @@ def _capture_finish(output_dir: Path, url: str, title: str = "") -> None:
         pass
 
 
+class UnsupportedURLError(RuntimeError):
+    """لینک خارج از پلتفرم‌های پشتیبانی‌شده یا آدرس ناامن (هرگز دانلود نمی‌شود)."""
+
+
+def _reject_unsafe_url(url: str) -> None:
+    if not is_supported_platform_url(url):
+        raise UnsupportedURLError("unsupported or unsafe URL")
+
+
 def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[int] = None) -> DownloadResult:
+    _reject_unsafe_url(url)
     _yt_quality_ctx.youtube = is_youtube_url(url)
     quality = normalize_video_quality(quality, youtube=_yt_quality_ctx.youtube)
     _cobalt_tls.rate_limited = False
@@ -3286,6 +3317,7 @@ def download_video(url: str, output_dir: Path, quality: str, user_id: Optional[i
 
 
 def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional[int] = None) -> tuple[Path, str]:
+    _reject_unsafe_url(url)
     _cobalt_tls.rate_limited = False
     _capture_begin()
     try:

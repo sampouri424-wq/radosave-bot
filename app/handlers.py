@@ -1685,6 +1685,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if action == "type" and len(parts) == 3:
         media_type, token = parts[1], parts[2]
+        if media_type not in {"video", "audio", "voice"}:
+            await _safe_answer_query(query, t(lang, "invalid_option"))
+            return
         item = link_store.get(token)
         if not item:
             await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
@@ -1718,6 +1721,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if action == "dl" and len(parts) == 4:
         _, media_type, quality, token = parts
+        # داده دکمه قابل دستکاری است: فقط نوع/کیفیت‌های شناخته‌شده پذیرفته می‌شوند
+        if media_type not in {"video", "audio", "voice"} or not re.fullmatch(r"[A-Za-z0-9]{1,8}", quality or ""):
+            await _safe_answer_query(query, t(lang, "invalid_option"))
+            return
         item = link_store.pop(token)
         if not item:
             await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
@@ -2708,10 +2715,12 @@ _PRECACHE_OPTIONS = {"360", "480", "720", "1080", "best", "audio"}
 
 
 def _is_admin(update: Update) -> bool:
+    """فقط با آیدی عددی کاربر و فقط در چت خصوصی."""
     user = update.effective_user
     chat = update.effective_chat
-    ids = {getattr(user, "id", None), getattr(chat, "id", None)}
-    return ADMIN_CHAT_ID in ids
+    if chat is not None and getattr(chat, "type", "private") != "private":
+        return False
+    return getattr(user, "id", None) == ADMIN_CHAT_ID
 
 
 async def _precache_send(context, chat_id: int, file_path: Path, media_type: str, caption: str, sent_ids: Optional[list] = None, archive_post_caption: Optional[str] = None) -> Optional[list]:

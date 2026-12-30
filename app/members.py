@@ -807,7 +807,7 @@ async def stats_command(update, context) -> None:
         chat = getattr(update, "effective_chat", None)
         uid = getattr(user, "id", None)
         cid = getattr(chat, "id", None)
-        if uid != ADMIN_CHAT_ID and cid != ADMIN_CHAT_ID:
+        if uid != ADMIN_CHAT_ID:
             return
         if chat is not None and getattr(chat, "type", "private") != "private":
             return
