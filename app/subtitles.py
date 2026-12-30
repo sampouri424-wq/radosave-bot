@@ -18,12 +18,14 @@
 
 3. چسباندن زیرنویس:
    - خروجی ASS با فونت Vazirmatn Bold و شکل‌دهی صحیح راست‌به‌چپ (libass + HarfBuzz).
-   - رمزگذاری باکیفیت libx264 -preset medium -crf 18 و سقف وضوح 720p (ضلع کوتاه) برای متن واضح.
+   - رمزگذاری باکیفیت libx264 -preset veryfast -crf 20 و سقف وضوح 720p (ضلع کوتاه) برای متن واضح.
 """
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import logging
 import os
 import re
@@ -768,7 +770,8 @@ def _latin_ratio(text: str) -> float:
 # ---------- تشخیص زیرنویس/متن چسبیده روی تصویر (بدون وابستگی اضافه) ----------
 
 DETECT_SAMPLE_WIDTH = 192
-DETECT_MAX_FRAMES = 60
+DETECT_MAX_FRAMES = 24
+HIDE_MIN_Y = 0.45  # فقط ۵۵٪ پایین تصویر؛ نیمه بالایی هرگز پنهان نمی‌شود
 _TEXT_GRAD_THRESHOLD = 42
 _TEXT_ROW_DENSITY = 0.06
 _TEXT_ROW_MIN_DENSITY = 0.085
@@ -816,27 +819,38 @@ def _sample_gray_frames(video_path: Path, duration: float) -> tuple[list[bytes],
     sw = DETECT_SAMPLE_WIDTH
     sh = max(2, int(round(h_src * sw / w_src)))
     sh -= sh % 2
-    fps = 1.0
-    if duration and duration > DETECT_MAX_FRAMES:
-        fps = DETECT_MAX_FRAMES / float(duration)
-    fps = max(0.1, min(2.0, fps))
+    fps = 0.5
+    if duration and duration > 0:
+        # برای ویدیوی کوتاه تا ۱ فریم در ثانیه؛ در مجموع حداکثر ۲۴ نمونه
+        fps = min(1.0, max(0.5, 8.0 / duration))
+        fps = min(fps, DETECT_MAX_FRAMES / float(duration))
+    fps = max(0.01, fps)
+    top = int(math.ceil(sh * HIDE_MIN_Y))
+    lower_h = max(1, sh - top)
     cmd = [
-        "ffmpeg", "-v", "error", "-i", str(video_path),
-        "-vf", f"fps={fps:.4f},scale={sw}:{sh},format=gray",
+        "ffmpeg", "-v", "error",
+        "-skip_loop_filter", "all",
+        "-i", str(video_path),
+        "-an",
+        "-vf", f"fps={fps:.6f},scale={sw}:{sh},format=gray,crop={sw}:{lower_h}:0:{top}:exact=1",
+        "-frames:v", str(DETECT_MAX_FRAMES + 2),
         "-f", "rawvideo", "-",
     ]
     res = subprocess.run(cmd, capture_output=True, timeout=180)
     buf = res.stdout or b""
-    n = len(buf) // (sw * sh)
-    frames = [buf[i * sw * sh:(i + 1) * sw * sh] for i in range(n)]
+    size = sw * lower_h
+    n = len(buf) // size
+    prefix = bytes(sw * top)
+    frames = [prefix + buf[i * size:(i + 1) * size] for i in range(n)]
     return frames, sw, sh, 1.0 / fps
 
 
 def _stroke_masks(frame: bytes, w: int, h: int, k: int = 4) -> list[bytearray]:
     """پیکسل‌هایی که لبه افقی قوی دارند و در فاصله k پیکسل لبه مخالف هم دارند (خط حروف)."""
-    masks: list[bytearray] = []
+    top = int(math.ceil(h * HIDE_MIN_Y))
+    masks: list[bytearray] = [bytearray(w) for _ in range(top)]
     thr = _TEXT_GRAD_THRESHOLD
-    for y in range(h):
+    for y in range(top, h):
         base = y * w
         row = frame[base:base + w]
         pos: list[int] = []
@@ -865,6 +879,106 @@ def _stroke_masks(frame: bytes, w: int, h: int, k: int = 4) -> list[bytearray]:
     return masks
 
 
+def _letter_row(row: bytes) -> list[int]:
+    """حروف روشن و باریک که در هر دو طرف با زمینه تیره‌تر تضاد قوی دارند."""
+    out = []
+    w = len(row)
+    for x in range(3, w - 3):
+        v = row[x]
+        if v < 165:
+            continue
+        lo = min(row[x - 3], row[x - 2], row[x - 1], row[x + 1], row[x + 2], row[x + 3])
+        if v - lo < 80:
+            continue
+        if min(row[max(0, x - 6):x]) <= v - 65 and min(row[x + 1:min(w, x + 7)]) <= v - 65:
+            out.append(x)
+    return out
+
+
+def _caption_evidence(frame: bytes, w: int, h: int, y0: int, y1: int) -> bool:
+    """شواهد یک یا دو خط افقی از حروف؛ بافت گسترده یا نورهای پراکنده رد می‌شوند."""
+    y0 = max(int(math.ceil(h * HIDE_MIN_Y)), y0)
+    y1 = min(h, y1)
+    if y1 <= y0:
+        return False
+    col = [0] * w
+    active_rows = []
+    # نادیده‌گرفتن تغییرات تک‌پیکسلی؛ متن چند نوبت روشن و تیره دارد.
+    transitions = 0
+    for y in range(y0, y1):
+        xs = _letter_row(frame[y * w:(y + 1) * w])
+        runs = 0
+        prev = -10
+        for x in xs:
+            if x > prev + 1:
+                runs += 1
+            prev = x
+            col[x] += 1
+        if len(xs) >= max(4, w * 0.035) and runs >= 4:
+            active_rows.append(y)
+            transitions += runs
+
+    min_rows = 3 if h < 160 else 4
+    if len(active_rows) < min_rows:
+        return False
+
+    clusters: list[list[int]] = []
+    max_gap = max(4, int(round(w * 0.035)))
+    for x, c in enumerate(col):
+        if c < 1:
+            continue
+        if clusters and x - clusters[-1][1] <= max_gap:
+            clusters[-1][1] = x
+            clusters[-1][2] += c
+        else:
+            clusters.append([x, x, c])
+    if not clusters:
+        return False
+    left, right, count = max(clusters, key=lambda c: c[2])
+    total = sum(col)
+    span = right - left + 1
+    centre = (left + right + 1) / 2.0 / w
+    if count < max(24, w * 0.20) or count < total * 0.72:
+        return False
+    if not (0.16 <= span / w <= 0.94 and 0.30 <= centre <= 0.70):
+        return False
+
+    # خط متن باید افقی باشد؛ تراکم بسیار زیاد نشانه بافت یا دیوار پنجره‌هاست.
+    height = active_rows[-1] - active_rows[0] + 1
+    if span < height * 1.7:
+        return False
+    density = count / float(max(1, span * len(active_rows)))
+    if density > 0.48:
+        return False
+    if transitions / float(len(active_rows)) < 5:
+        return False
+
+    # بیشتر ردیف‌های فعال باید پشت سر هم باشند، نه نقاط پراکنده.
+    longest = run = 0
+    prev = -10
+    for y in active_rows:
+        run = run + 1 if y - prev <= 2 else 1
+        longest = max(longest, run)
+        prev = y
+    if longest < min_rows:
+        return False
+
+    # بافت ممتد (نرده، لباس راه‌راه، ساختمان) معمولاً بیرون نوار هم ادامه دارد.
+    # زیرنویس واقعی در بالا یا پایین خود پایان مشخص‌تری دارد.
+    outside = []
+    for yy in (y0 - 3, y0 - 2, y1 + 1, y1 + 2):
+        if 0 <= yy < h and yy >= int(math.ceil(h * HIDE_MIN_Y)):
+            xs = _letter_row(frame[yy * w:(yy + 1) * w])
+            outside.append(sum(1 for x in xs if left <= x <= right) / float(span))
+    if outside and min(outside) > max(0.12, density * 0.85):
+        return False
+    return True
+
+
+def _is_lower_band(b: "TextBand") -> bool:
+    return b.y0 >= HIDE_MIN_Y - 0.0001 and b.cy >= HIDE_MIN_Y
+
+
 def _row_active(mask: bytearray, w: int) -> bool:
     cnt = sum(mask)
     if cnt < _TEXT_ROW_DENSITY * w:
@@ -877,28 +991,54 @@ def _row_active(mask: bytearray, w: int) -> bool:
 
 
 def detect_text_bands(video_path: Path, duration: float) -> list[TextBand]:
-    bands = _detect_text_bands(video_path, duration, intermittent=False)
-    if bands:
-        return bands
-    # زیرنویس درشت یا گاه‌به‌گاه: چگالی میانگین روی کل فریم‌ها رقیق است
-    return _detect_text_bands(video_path, duration, intermittent=True)
-
-
-def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = False) -> list[TextBand]:
-    """پیدا کردن نوارهای متن چسبیده (زیرنویس، کپشن) و بازه‌های زمانی حضورشان."""
+    # یک بار نمونه‌برداری و محاسبه ماسک برای هر دو مرحله تشخیص
     t0 = time.monotonic()
     try:
         frames, w, h, step = _sample_gray_frames(video_path, duration)
     except Exception as exc:
         logger.info("Text band detection skipped: %s", exc)
         return []
+    if len(frames) < 3:
+        return []
+    masks = [_stroke_masks(f, w, h) for f in frames]
+    active = [[_row_active(m[y], w) if y >= int(math.ceil(h * HIDE_MIN_Y)) else False
+               for y in range(h)] for m in masks]
+    cache = (frames, w, h, step, masks, active)
+    bands = _detect_text_bands(video_path, duration, intermittent=False, cache=cache)
+    # زیرنویس‌های کوتاه یا پراکنده فقط وقتی بررسی می‌شوند که نوار اصلی پیدا نشده باشد.
+    extra = [] if bands else _detect_text_bands(video_path, duration, intermittent=True, cache=cache)
+    for candidate in extra:
+        overlap = False
+        for b in bands:
+            inter = min(b.y1, candidate.y1) - max(b.y0, candidate.y0)
+            if inter > 0.5 * min(b.y1 - b.y0, candidate.y1 - candidate.y0):
+                overlap = True
+                break
+        if not overlap:
+            bands.append(candidate)
+    logger.info("Subtitle detection total: %d frames, %d confirmed band(s) (%.1fs)",
+                len(frames), len(bands), time.monotonic() - t0)
+    return bands
+
+
+def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = False, cache=None) -> list[TextBand]:
+    """پیدا کردن نوارهای متن چسبیده (زیرنویس، کپشن) و بازه‌های زمانی حضورشان."""
+    t0 = time.monotonic()
+    if cache is not None:
+        frames, w, h, step, masks, active = cache
+    else:
+        try:
+            frames, w, h, step = _sample_gray_frames(video_path, duration)
+        except Exception as exc:
+            logger.info("Text band detection skipped: %s", exc)
+            return []
+        masks = [_stroke_masks(f, w, h) for f in frames]
+        active = [[_row_active(masks[i][y], w) for y in range(h)] for i in range(len(frames))]
     n = len(frames)
     if n < 3:
         return []
-    masks = [_stroke_masks(f, w, h) for f in frames]
-    active = [[_row_active(masks[i][y], w) for y in range(h)] for i in range(n)]
 
-    min_presence = max(2.0 / n, 0.08)
+    min_presence = max(3.0 / n, 0.08)
     row_presence = [sum(1 for i in range(n) if active[i][y]) / n for y in range(h)]
     if intermittent:
         row_density = []
@@ -921,7 +1061,7 @@ def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = F
     groups: list[list[int]] = []
     cur: Optional[list[int]] = None
     gap = max(2, int(round(h * 0.012)))
-    for y in range(h):
+    for y in range(int(math.ceil(h * HIDE_MIN_Y)), h):
         need = max(min_presence, 0.15) if intermittent else min_presence
         if row_presence[y] >= need and row_density[y] >= _TEXT_ROW_MIN_DENSITY:
             if cur is not None and y - cur[1] <= gap:
@@ -936,7 +1076,7 @@ def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = F
     bands: list[TextBand] = []
     for g0, g1 in groups:
         bh = (g1 - g0 + 1) / h
-        if bh < 0.004 or bh > 0.24:
+        if bh < 0.004 or bh > 0.20 or (g1 - g0 + 1) < 3:
             continue
         rows = list(range(g0, g1 + 1))
         presence = max(row_presence[y] for y in rows)
@@ -947,11 +1087,43 @@ def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = F
             continue  # لبه‌های کم‌تراکم پس‌زمینه، نه حروف
         if change < 0.35:
             continue  # بافت ثابت (نرده، پنجره، آرم ثابت) نه زیرنویس
-        # فریم‌هایی که این نوار در آن‌ها متن دارد
-        on = []
+        # هر فریم باید شواهد مستقل متن داشته باشد؛ فریم‌های منفرد حذف می‌شوند.
+        evidence = []
         for i in range(n):
             hits = sum(1 for y in strong_rows if active[i][y])
-            on.append(hits >= max(1, int(0.3 * len(strong_rows))))
+            candidate = hits >= max(2, int(0.4 * len(strong_rows)))
+            evidence.append(candidate and _caption_evidence(frames[i], w, h, g0, g1 + 1))
+        # یک فریم نامطمئن بین دو فریم تأییدشده را فقط وقتی بپوشان که هنوز نشانه متن داشته باشد.
+        original_evidence = list(evidence)
+        for k in range(1, n - 1):
+            if (not original_evidence[k] and original_evidence[k - 1] and original_evidence[k + 1]
+                    and (k >= 2 and original_evidence[k - 2] or k + 2 < n and original_evidence[k + 2])):
+                hits = sum(1 for y in strong_rows if active[k][y])
+                if hits >= max(2, int(0.4 * len(strong_rows))):
+                    evidence[k] = True
+        on = [False] * n
+        required = 3
+        i = 0
+        while i < n:
+            if not evidence[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < n and evidence[j + 1]:
+                j += 1
+            if j - i + 1 >= required:
+                for k in range(i, j + 1):
+                    on[k] = True
+            i = j + 1
+        confirmed = sum(on)
+        if confirmed < required:
+            continue
+        # شواهد باید دست‌کم در بیشتر فریم‌هایی که این نوار فعال به نظر می‌رسد وجود داشته باشد.
+        preliminary = sum(1 for i in range(n)
+                          if sum(1 for y in strong_rows if active[i][y]) >= max(2, int(0.4 * len(strong_rows))))
+        if confirmed < preliminary * 0.65:
+            continue
+        presence = confirmed / float(n)
         # گستره افقی متن
         col = [0] * w
         for i in range(n):
@@ -969,24 +1141,31 @@ def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = F
         x_lo, x_hi = (cols[0], cols[-1]) if cols else (w, 0)
         if x_hi <= x_lo:
             continue
+        # فقط فاصله زمانی فریم‌های تأییدشده؛ در صورت تردید پنهان نکن.
+        # مطمئن شو نوار افقی و تقریباً وسط تصویر است.
+        if (x_hi - x_lo + 1) < w * 0.16:
+            continue
+        band_centre = (x_lo + x_hi + 1) / (2.0 * w)
+        if not 0.30 <= band_centre <= 0.70:
+            continue
         intervals: list[tuple[float, float]] = []
         i = 0
         while i < n:
             if on[i]:
                 j = i
-                while j + 1 < n and (on[j + 1] or (j + 2 < n and on[j + 2])):
+                while j + 1 < n and on[j + 1]:
                     j += 1
                 start = max(0.0, i * step - 0.5 * step)
                 end = (j + 1) * step + 0.5 * step
                 if duration:
-                    end = min(end, duration + 1.0)
+                    end = min(end, duration)
                 intervals.append((round(start, 2), round(end, 2)))
                 i = j + 1
             else:
                 i += 1
         pad_y = 0.030
         bands.append(TextBand(
-            y0=max(0.0, g0 / h - pad_y),
+            y0=max(HIDE_MIN_Y, g0 / h - pad_y),
             y1=min(1.0, (g1 + 1) / h + pad_y),
             x0=max(0.0, x_lo / w - 0.03),
             x1=min(1.0, (x_hi + 1) / w + 0.03),
@@ -1004,6 +1183,7 @@ def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = F
 
 def choose_subtitle_band(bands: list[TextBand]) -> Optional[TextBand]:
     """نواری که زیرنویس فارسی باید جای آن بنشیند: پایین‌ترین نوار زیرنویس‌مانند."""
+    bands = [b for b in bands if _is_lower_band(b)]
     if not bands:
         return None
     strong = [b for b in bands if b.presence >= 0.3] or bands
@@ -1133,10 +1313,10 @@ def translate_segments_to_persian(
 # سبک مرجع مالک: همان تنظیمات زیرنویس مرجع (۴۰ پیکسل روی قاب ۷۲۰×۱۲۹۰)، وزیرمتن Bold.
 # متن سفید با خط دور مشکی و سایه نرم، بدون کادر، در ناحیه پایین‌ـ‌میانی تصویر.
 REFERENCE_VERTICAL_FONT = 40.0 / 1290.0
-# مالک خواست متن ۱۲٪ از تصویر مرجع بزرگ‌تر باشد.
-VERTICAL_FONT_OF_HEIGHT = REFERENCE_VERTICAL_FONT * 1.12
+# مالک خواست متن بزرگ‌تر شود؛ ۴.۳٪ ارتفاع ویدیوی عمودی.
+VERTICAL_FONT_OF_HEIGHT = 0.043
 SUBTITLE_LINE_WIDTH = 0.87  # حاشیه ۶.۵٪ در هر طرف
-HORIZONTAL_FONT_OF_HEIGHT = 0.058
+HORIZONTAL_FONT_OF_HEIGHT = 0.058 * 1.20
 OUTLINE_OF_FONT = 3.0 / 40.0
 SHADOW_OF_FONT = 1.5 / 40.0
 DEFAULT_SUBTITLE_Y = 1000.0 / 1290.0
@@ -1541,6 +1721,8 @@ def build_hide_filters(
     segments: Optional[list[Segment]] = None,
 ) -> list[str]:
     """پنهان‌کردن موضعی متن چسبیده، فقط وقتی آن متن روی تصویر است، بدون نوار تیره."""
+    # آخرین مانع: هیچ ورودی نمی‌تواند بخش بالایی را برای پنهان‌سازی انتخاب کند.
+    bands = [b for b in bands if _is_lower_band(b)]
     filtered = expand_hide_bands(bands, out_w, out_h)
     if segments and bands and out_w > 0 and out_h > 0:
         target = choose_subtitle_band(bands)
@@ -1563,7 +1745,8 @@ def build_hide_filters(
     for original_i, b in enumerate(filtered):
         x0 = max(1, _even(b.x0 * out_w))
         x1 = min(out_w - 1, _even(b.x1 * out_w) + 2)
-        y0 = max(1, _even(b.y0 * out_h))
+        lower_limit = int(math.ceil(out_h * HIDE_MIN_Y / 2.0)) * 2
+        y0 = max(1, lower_limit, _even(b.y0 * out_h))
         y1 = min(out_h - 1, _even(b.y1 * out_h) + 2)
         cw, ch = x1 - x0, y1 - y0
         if cw < 8 or ch < 8:
@@ -1584,7 +1767,7 @@ def build_hide_filters(
         fx = max(4, _even(short * 0.035))
         fy = max(4, _even(short * 0.022))
         ex0 = max(0, (x0 - fx) // 2 * 2)
-        ey0 = max(0, (y0 - fy) // 2 * 2)
+        ey0 = max(lower_limit, (y0 - fy) // 2 * 2)
         ex1 = min(out_w // 2 * 2, x1 + fx)
         ey1 = min(out_h // 2 * 2, y1 + fy)
         ex1 -= (ex1 - ex0) % 2
@@ -1676,10 +1859,11 @@ def burn_subtitles(
     def _run(audio_args: list[str]) -> tuple[int, str]:
         cmd = [
             "ffmpeg", "-y",
+            "-threads", "2",
             "-i", str(video_path),
             "-vf", vf,
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-x264-params", "rc-lookahead=10:ref=3:sync-lookahead=0",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-x264-params", "rc-lookahead=5:ref=1:sync-lookahead=0",
             "-filter_threads", "2",
             "-pix_fmt", "yuv420p",
             "-threads", "2",
@@ -1753,6 +1937,8 @@ def process_video_subtitles(
     خروجی dict شامل: path, duration, width, height, stt_provider, translate_provider, translated, segments_count
     """
     _check_abort(work_dir)
+    pipeline_start = time.monotonic()
+    timings: dict[str, float] = {}
     orig_w, orig_h = _display_dims(video_path)
     if not orig_w or not orig_h:
         vmeta = probe_media(video_path)
@@ -1763,35 +1949,62 @@ def process_video_subtitles(
     if on_progress:
         on_progress("extract", 0)
     audio_mp3 = work_dir / "sub_audio.mp3"
+    stage_start = time.monotonic()
     duration = extract_audio_mp3(video_path, audio_mp3, work_dir)
+    timings["extract"] = time.monotonic() - stage_start
     if on_progress:
         on_progress("extract", 100)
 
-    if on_progress:
-        on_progress("transcribe", 0)
+    # تشخیص کپشن هم‌زمان با درخواست‌های شبکه‌ای رونویسی و ترجمه انجام می‌شود.
+    def detect() -> list[TextBand]:
+        started = time.monotonic()
+        try:
+            return detect_text_bands(video_path, duration)
+        except jobstate.DownloadAborted:
+            raise
+        except Exception as exc:
+            logger.warning("Text band detection failed: %s", exc)
+            return []
+        finally:
+            timings["detect"] = time.monotonic() - started
+
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="subtitle-detect")
     try:
-        segments, detected_lang, stt_provider = transcribe_audio(
-            audio_mp3, duration, work_dir, on_progress=on_progress
+        detection = worker.submit(detect)
+        if on_progress:
+            on_progress("transcribe", 0)
+        stage_start = time.monotonic()
+        try:
+            segments, detected_lang, stt_provider = transcribe_audio(
+                audio_mp3, duration, work_dir, on_progress=on_progress
+            )
+        finally:
+            audio_mp3.unlink(missing_ok=True)
+
+        timings["transcribe"] = time.monotonic() - stage_start
+        logger.info("Subtitle transcription provider: %s (segments=%d, language=%s)", stt_provider, len(segments), detected_lang)
+        if not segments:
+            raise SubtitleError("No speech detected in video", reason="no_speech")
+
+        if on_progress:
+            on_progress("translate", 0)
+        stage_start = time.monotonic()
+        fa_segments, was_translated, trans_provider = translate_segments_to_persian(
+            segments, detected_lang, work_dir, on_progress=on_progress
         )
+        timings["translate"] = time.monotonic() - stage_start
+
+
+        waited = time.monotonic()
+        bands = detection.result()
+        timings["detect_wait"] = time.monotonic() - waited
     finally:
-        audio_mp3.unlink(missing_ok=True)
+        # پیش از شروع رمزگذاری یا پاک‌سازی فایل‌ها، کارگر باید متوقف شده باشد.
+        worker.shutdown(wait=True)
 
-    logger.info("Subtitle transcription provider: %s (segments=%d, language=%s)", stt_provider, len(segments), detected_lang)
-    if not segments:
-        raise SubtitleError("No speech detected in video", reason="no_speech")
-
-    if on_progress:
-        on_progress("translate", 0)
-    fa_segments, was_translated, trans_provider = translate_segments_to_persian(
-        segments, detected_lang, work_dir, on_progress=on_progress
-    )
 
     logger.info("Subtitle translation provider: %s", trans_provider)
-    try:
-        bands = detect_text_bands(video_path, duration)
-    except Exception as exc:
-        logger.warning("Text band detection failed: %s", exc)
-        bands = []
+    _check_abort(work_dir)
     layout = compute_subtitle_layout(out_w, out_h, bands)
     logger.info(
         "Subtitle layout: %dx%d font=%.1f outline=%.1f placement=%s anchor_y=%d max_line_chars=%d hide_bands=%d",
@@ -1804,6 +2017,7 @@ def process_video_subtitles(
     if on_progress:
         on_progress("burn", 0)
     out_video = work_dir / f"{video_path.stem}_fa_sub.mp4"
+    stage_start = time.monotonic()
     burn_subtitles(
         video_path,
         ass_path,
@@ -1815,9 +2029,12 @@ def process_video_subtitles(
         hide_bands=bands,
         out_dims=(out_w, out_h),
     )
+    timings["burn"] = time.monotonic() - stage_start
     ass_path.unlink(missing_ok=True)
 
     final_meta = probe_media(out_video)
+    timings["total"] = time.monotonic() - pipeline_start
+    logger.info("Subtitle timings: %s", " ".join(f"{k}={v:.2f}s" for k, v in timings.items()))
     return {
         "path": out_video,
         "duration": final_meta.get("duration") or int(round(duration)),

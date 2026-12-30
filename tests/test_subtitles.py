@@ -334,7 +334,7 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         self.assertTrue(str(S.VAZIR_FONT_PATH).endswith("Vazirmatn-Bold.ttf"))
         self.assertTrue(S.VAZIR_FONT_PATH.is_file())
         lay = S.compute_subtitle_layout(720, 1290, [])
-        self.assertAlmostEqual(lay.font_size, 40 * 1.12, places=1)
+        self.assertAlmostEqual(lay.font_size, round(1290 * 0.043, 1), places=1)
         self.assertAlmostEqual(lay.outline / lay.font_size, 3 / 40, places=3)
         self.assertAlmostEqual(lay.shadow / lay.font_size, 1.5 / 40, places=3)
         self.assertEqual(lay.placement, "bottom")
@@ -344,10 +344,10 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         placed = S.compute_subtitle_layout(720, 1280, [band])
         self.assertEqual(placed.placement, "existing-band")
         self.assertAlmostEqual(placed.anchor_y, int(round(0.85 * 1280)), delta=2)
-        self.assertAlmostEqual(placed.font_size, 1280 * 40 / 1290 * 1.12, places=1)
+        self.assertAlmostEqual(placed.font_size, round(1280 * 0.043, 1), places=1)
 
         horiz = S.compute_subtitle_layout(1280, 720, [])
-        self.assertEqual(horiz.font_size, 42)
+        self.assertEqual(horiz.font_size, 50)
 
         with tempfile.TemporaryDirectory() as td:
             ass = Path(td) / "s.ass"
@@ -389,7 +389,7 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
 
         # یک خط طولانی که با شمارش قدیمی حروف شکسته می‌شد، اکنون در یک خط جا می‌شود.
         lay = S.compute_subtitle_layout(720, 1280, [])
-        line = "بمب‌های فسفری به سمت خانه‌ام شلیک کردند، امروز صبح"
+        line = "بمب‌های فسفری به سمت خانه‌ام شلیک کردند"
         self.assertEqual(S._layout_cues([Segment(0, 3, line)], lay)[0][1], [line])
 
     def test_hide_filters_use_delogo_only_while_text_is_visible(self):
@@ -405,7 +405,7 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
 
     def test_middle_band_uses_feathered_gaussian_blur(self):
         import app.subtitles as S
-        band = S.TextBand(0.40, 0.52, 0.10, 0.90, 1.0, [(1.0, 4.0)])
+        band = S.TextBand(0.50, 0.62, 0.10, 0.90, 1.0, [(1.0, 4.0)])
         joined = ",".join(S.build_hide_filters([band], 720, 1280))
         self.assertIn("gblur=", joined)
         self.assertIn("alphamerge", joined)
