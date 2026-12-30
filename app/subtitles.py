@@ -17,8 +17,8 @@
      Google Translate (translate.googleapis.com) با حفظ دقیق زمان‌بندی سگمنت‌ها.
 
 3. چسباندن زیرنویس:
-   - خروجی ASS با فونت Vazirmatn Regular و شکل‌دهی صحیح راست‌به‌چپ (libass + HarfBuzz).
-   - رمزگذاری سبک با libx264 -preset ultrafast و سقف وضوح 720p (ضلع کوتاه) برای مصرف کم CPU و رم ۵۱۲ مگابایتی.
+   - خروجی ASS با فونت Vazirmatn Bold و شکل‌دهی صحیح راست‌به‌چپ (libass + HarfBuzz).
+   - رمزگذاری باکیفیت libx264 -preset medium -crf 18 و سقف وضوح 720p (ضلع کوتاه) برای متن واضح.
 """
 from __future__ import annotations
 
@@ -27,13 +27,16 @@ import json
 import logging
 import os
 import re
+import struct
+import unicodedata
+from functools import lru_cache
 import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclasses_replace
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -43,7 +46,7 @@ from app.downloader import probe_media
 logger = logging.getLogger("tg-downloader-bot.subtitles")
 
 FONTS_DIR = Path(__file__).resolve().parent / "fonts"
-VAZIR_FONT_PATH = FONTS_DIR / "Vazirmatn-Regular.ttf"
+VAZIR_FONT_PATH = FONTS_DIR / "Vazirmatn-Bold.ttf"
 VAZIR_FONT_NAME = "Vazirmatn"
 
 # سقف ضلع کوتاه هنگام چسباندن زیرنویس برای حفظ سرعت و رم روی سرور رایگان (512 MB / 0.15 CPU)
@@ -1127,14 +1130,16 @@ def translate_segments_to_persian(
 
 # ---------- ساخت زیرنویس ASS با فونت وزیرمتن و شکل‌دهی RTL ----------
 
-# سبک تأییدشده مالک: وزیرمتن Regular، سفید با خط دور مشکی نازک و سایه بسیار کم، بدون کادر.
-# ۲۸ پیکسل روی قاب ۴۶۴×۸۴۸ (حدود ۳.۳٪ ارتفاع) و خط دور ۱.۸ پیکسل.
-STYLE_REF_HEIGHT = 848.0
-STYLE_FONT_PX = 28.0
-STYLE_OUTLINE_PX = 1.8
-STYLE_SHADOW_PX = 0.6
-# ویدیوی افقی: اندازه متناسب با ضلع کوتاه تا روی گوشی خوانا بماند ولی درشت نشود
-HORIZONTAL_FONT_OF_HEIGHT = 0.033
+# سبک مرجع مالک: همان تنظیمات زیرنویس مرجع (۴۰ پیکسل روی قاب ۷۲۰×۱۲۹۰)، وزیرمتن Bold.
+# متن سفید با خط دور مشکی و سایه نرم، بدون کادر، در ناحیه پایین‌ـ‌میانی تصویر.
+REFERENCE_VERTICAL_FONT = 40.0 / 1290.0
+# مالک خواست متن ۱۲٪ از تصویر مرجع بزرگ‌تر باشد.
+VERTICAL_FONT_OF_HEIGHT = REFERENCE_VERTICAL_FONT * 1.12
+SUBTITLE_LINE_WIDTH = 0.87  # حاشیه ۶.۵٪ در هر طرف
+HORIZONTAL_FONT_OF_HEIGHT = 0.058
+OUTLINE_OF_FONT = 3.0 / 40.0
+SHADOW_OF_FONT = 1.5 / 40.0
+DEFAULT_SUBTITLE_Y = 1000.0 / 1290.0
 
 
 @dataclass
@@ -1154,30 +1159,23 @@ def compute_subtitle_layout(width: int, height: int, bands: Optional[list[TextBa
     h = max(2, int(height or 720))
     vertical = h > w
     if vertical:
-        font = STYLE_FONT_PX * h / STYLE_REF_HEIGHT
-    elif h == w:
-        font = 0.038 * h
+        font = float(max(12.0, round(h * VERTICAL_FONT_OF_HEIGHT, 1)))
     else:
-        font = HORIZONTAL_FONT_OF_HEIGHT * h
-    font = max(12.0, font)
-    scale = h / STYLE_REF_HEIGHT if vertical else font / STYLE_FONT_PX
-    outline = max(0.8, STYLE_OUTLINE_PX * scale)
-    shadow = max(0.3, STYLE_SHADOW_PX * scale)
+        font = float(max(16, int(round(h * HORIZONTAL_FONT_OF_HEIGHT))))
+    outline = font * OUTLINE_OF_FONT
+    shadow = font * SHADOW_OF_FONT
 
-    # عرض خط: عمودی باریک‌تر (حاشیه امن رابط کاربری اینستاگرام/تیک‌تاک در طرفین)
-    usable = w * (0.86 if vertical else 0.84)
-    avg_glyph = 0.50 * font
-    max_line_chars = int(usable / avg_glyph)
-    max_line_chars = max(14, min(48 if not vertical else 30, max_line_chars))
+    # تعداد تقریبی حروف؛ شکستن نهایی خط‌ها با اندازه‌گیری واقعی فونت انجام می‌شود.
+    usable = w * SUBTITLE_LINE_WIDTH - 2 * (outline + shadow)
+    max_line_chars = max(14, int(usable / (0.25 * font)))
 
     target = choose_subtitle_band(bands or [])
     if target is not None:
         anchor = int(round(target.cy * h))
         placement = "existing-band"
     else:
-        # جای معمول پایین: زیر خط در ناحیه امن، بالاتر از رابط کاربری پایین تیک‌تاک/اینستاگرام
-        bottom_margin = h * (0.15 if vertical else 0.07)
-        anchor = int(round(h - bottom_margin - font * 1.25))
+        # مرکز دو خط در تصویر مرجع: ۱۰۰۰ از ۱۲۹۰، حدود ۷۷.۵٪ ارتفاع
+        anchor = int(round(h * DEFAULT_SUBTITLE_Y))
         placement = "bottom"
     anchor = max(int(font * 1.4), min(h - int(font * 1.4), anchor))
     return SubtitleLayout(w, h, font, outline, shadow, max_line_chars, anchor, placement)
@@ -1255,6 +1253,166 @@ def _wrap_persian_lines(text: str, max_line_chars: int = 42) -> str:
     return "\u200f" + line1 + "\\N\u200f" + line2
 
 
+@lru_cache(maxsize=1)
+def _font_metrics() -> tuple[dict, dict]:
+    """خواندن عرض حروف از فایل TTF، بدون وابستگی اضافی."""
+    try:
+        data = VAZIR_FONT_PATH.read_bytes()
+        u16 = lambda o: struct.unpack_from(">H", data, o)[0]
+        u32 = lambda o: struct.unpack_from(">I", data, o)[0]
+        tables = {}
+        for i in range(u16(4)):
+            o = 12 + 16 * i
+            tables[data[o:o + 4]] = u32(o + 8)
+        os2 = tables[b"OS/2"]
+        # libass اندازه فونت ASS را بر اساس جمع WinAscent و WinDescent محاسبه می‌کند.
+        denom = float(u16(os2 + 74) + u16(os2 + 76))
+        nmetrics = u16(tables[b"hhea"] + 34)
+        hmtx = tables[b"hmtx"]
+        cmap = tables[b"cmap"]
+        sub = None
+        for i in range(u16(cmap + 2)):
+            o = cmap + 4 + 8 * i
+            platform, encoding, off = struct.unpack_from(">HHI", data, o)
+            if (platform, encoding) in ((3, 1), (0, 3), (0, 4)) and u16(cmap + off) == 4:
+                sub = cmap + off
+                break
+        if sub is None:
+            raise ValueError("cmap format 4 missing")
+        count = u16(sub + 6) // 2
+        ends = sub + 14
+        starts = ends + 2 * count + 2
+        deltas = starts + 2 * count
+        ranges = deltas + 2 * count
+        widths = {}
+        for i in range(count):
+            start, end = u16(starts + 2 * i), u16(ends + 2 * i)
+            delta = u16(deltas + 2 * i)
+            ro_pos = ranges + 2 * i
+            ro = u16(ro_pos)
+            for cp in range(start, min(end, 0xFFFE) + 1):
+                if not (cp < 0x250 or 0x2000 <= cp <= 0x206F or 0x0600 <= cp <= 0x06FF
+                        or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF):
+                    continue
+                gid = u16(ro_pos + ro + 2 * (cp - start)) if ro else cp
+                if ro and gid == 0:
+                    continue
+                gid = (gid + delta) & 0xFFFF
+                if gid:
+                    widths[chr(cp)] = u16(hmtx + 4 * min(gid, nmetrics - 1)) / denom
+        forms = {}
+        for cp in range(0xFB50, 0xFEFF):
+            c = chr(cp)
+            d = unicodedata.decomposition(c).split()
+            if c in widths and len(d) == 2 and d[0] in ("<isolated>", "<final>", "<initial>", "<medial>"):
+                forms.setdefault(chr(int(d[1], 16)), {})[d[0][1:-1]] = widths[c]
+        return widths, forms
+    except (OSError, KeyError, ValueError, struct.error, IndexError):
+        logger.warning("Could not read subtitle font metrics; using approximate text widths")
+        return {}, {}
+
+
+@lru_cache(maxsize=4096)
+def _text_width_em(text: str) -> float:
+    """عرض تقریبی متن فارسی متصل، نسبت به اندازه فونت ASS."""
+    widths, forms = _font_metrics()
+    chars = [c for c in text if unicodedata.category(c) not in ("Mn", "Cf")]
+    if not widths:
+        return 0.30 * len(chars)
+    total = 0.0
+    for i, c in enumerate(chars):
+        if c in forms:
+            prev = chars[i - 1] if i else ""
+            nxt = chars[i + 1] if i + 1 < len(chars) else ""
+            p = "initial" in forms.get(prev, {})
+            n = "initial" in forms[c] and nxt in forms
+            form = "medial" if p and n else "final" if p else "initial" if n else "isolated"
+            total += forms[c].get(form, widths.get(c, 0.3))
+        else:
+            total += widths.get(c, 0.55)
+    return total
+
+
+def _available_text_em(lay: SubtitleLayout) -> float:
+    return max(1.0, (lay.width * SUBTITLE_LINE_WIDTH) / lay.font_size)
+
+
+def _fit_two_lines(text: str, limit: float) -> Optional[list[str]]:
+    if _text_width_em(text) <= limit:
+        return [text]
+    words = text.split(" ")
+    best = None
+    best_score = float("inf")
+    for i in range(1, len(words)):
+        a, b = " ".join(words[:i]), " ".join(words[i:])
+        wa, wb = _text_width_em(a), _text_width_em(b)
+        if wa > limit or wb > limit:
+            continue
+        score = abs(wa - wb)
+        if words[i - 1].endswith(("،", "؛", ":", "؟", ".", "!", ",")):
+            score -= limit * 0.20
+        if score < best_score:
+            best_score = score
+            best = [a, b]
+    return best
+
+
+def _layout_cues(segments: list[Segment], lay: SubtitleLayout) -> list[tuple[Segment, list[str]]]:
+    """تقسیم زیرنویس بر اساس عرض واقعی حروف؛ هر زیرنویس حداکثر دو خط."""
+    limit = _available_text_em(lay)
+    out: list[tuple[Segment, list[str]]] = []
+
+    def add(seg: Segment) -> None:
+        txt = re.sub(r"\s+", " ", _escape_ass(seg.text or "")).strip()
+        if not txt:
+            return
+        fitted = _fit_two_lines(txt, limit)
+        words = txt.split(" ")
+        if fitted is not None:
+            out.append((Segment(seg.start, seg.end, txt), fitted))
+            return
+        if len(words) == 1:
+            out.append((Segment(seg.start, seg.end, txt), [txt]))
+            return
+
+        # به تعداد لازم تقسیم کن و مرزها را تا حد امکان متعادل انتخاب کن.
+        total = _text_width_em(txt)
+        parts = max(2, int(total / (2 * limit)) + 1)
+        parts = min(parts, len(words))
+        while True:
+            cuts = [0]
+            for k in range(1, parts):
+                goal = total * k / parts
+                lo = cuts[-1] + 1
+                hi = len(words) - (parts - k)
+                best = min(range(lo, hi + 1), key=lambda j: abs(_text_width_em(" ".join(words[:j])) - goal))
+                cuts.append(best)
+            cuts.append(len(words))
+            chunks = [" ".join(words[cuts[k]:cuts[k + 1]]) for k in range(parts)]
+            if all(_fit_two_lines(c, limit) is not None or " " not in c for c in chunks) or parts >= len(words):
+                break
+            parts += 1
+
+        weights = [max(0.01, _text_width_em(c)) for c in chunks]
+        whole = sum(weights)
+        t = seg.start
+        for c, weight in zip(chunks, weights):
+            end = t + (seg.end - seg.start) * weight / whole
+            sub = Segment(t, end, c)
+            fit = _fit_two_lines(c, limit)
+            if fit is not None:
+                out.append((sub, fit))
+            elif len(chunks) > 1:
+                add(sub)
+            else:
+                out.append((sub, [c]))
+            t = end
+
+    for seg in _split_long_segments(segments, max_chars=10 ** 9):
+        add(seg)
+    return out
+
+
 def _fmt_ass_time(sec: float) -> str:
     sec = max(0.0, float(sec))
     h = int(sec // 3600)
@@ -1282,10 +1440,10 @@ def write_ass_file(
     height: int,
     layout: Optional[SubtitleLayout] = None,
 ) -> SubtitleLayout:
-    """نوشتن فایل زیرنویس ASS با وزیرمتن Regular، خط دور نازک، بدون کادر، وسط‌چین افقی."""
+    """نوشتن فایل زیرنویس ASS با وزیرمتن Bold، خط دور مشکی، بدون کادر، وسط‌چین افقی."""
     lay = layout or compute_subtitle_layout(width, height)
     w, h = lay.width, lay.height
-    margin_lr = max(10, int(round(w * 0.05)))
+    margin_lr = max(10, int(round(w * (1.0 - SUBTITLE_LINE_WIDTH) / 2.0)))
 
     header = (
         "[Script Info]\n"
@@ -1299,22 +1457,26 @@ def write_ass_file(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{VAZIR_FONT_NAME},{_ass_num(lay.font_size)},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,"
-        f"0,0,0,0,100,100,0,0,1,{_ass_num(lay.outline)},{_ass_num(lay.shadow)},5,{margin_lr},{margin_lr},10,1\n"
+        f"Style: Default,{VAZIR_FONT_NAME},{_ass_num(lay.font_size)},&H00FFFFFF,&H000000FF,&H00000000,&H90000000,"
+        f"-1,0,0,0,100,100,0,0,1,{_ass_num(lay.outline)},{_ass_num(lay.shadow)},5,{margin_lr},{margin_lr},10,1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
 
-    cues = _split_long_segments(segments, max_chars=lay.max_line_chars * 2)
     lines = [header]
-    pos = f"{{\\an5\\pos({w // 2},{lay.anchor_y})}}"
-    for cue in cues:
-        wrapped = _wrap_persian_lines(_escape_ass(cue.text), max_line_chars=lay.max_line_chars)
-        if not wrapped:
-            continue
+    bs = chr(92)
+    pos = "{" + bs + "an5" + bs + f"pos({w // 2},{lay.anchor_y})" + "}"
+    for cue, fitted in _layout_cues(segments, lay):
+        wrapped = (bs + "N").join("‫" + ln + "‏‬" for ln in fitted)
+        cue_pos = pos
+        widest = max(_text_width_em(ln) for ln in fitted)
+        limit = _available_text_em(lay)
+        if widest > limit:
+            # فقط کلمه بسیار بلند؛ بقیه متن اندازه ثابت دارد.
+            cue_pos = pos[:-1] + bs + "fscx" + _ass_num(100.0 * limit / widest) + "}"
         lines.append(
-            f"Dialogue: 0,{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)},Default,,0,0,0,,{pos}{wrapped}\n"
+            f"Dialogue: 0,{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)},Default,,0,0,0,,{cue_pos}{wrapped}" + chr(10)
         )
     ass_path.write_text("".join(lines), encoding="utf-8")
     return lay
@@ -1341,20 +1503,64 @@ def _compute_output_dims(width: int, height: int) -> tuple[int, int, Optional[st
     scale = MAX_BURN_SHORT_SIDE / float(short)
     ow = max(2, int(round(width * scale)) & ~1)
     oh = max(2, int(round(height * scale)) & ~1)
-    return ow, oh, f"scale={ow}:{oh}"
+    return ow, oh, f"scale={ow}:{oh}:flags=lanczos"
 
 
 def _even(v: float) -> int:
     return int(round(v)) & ~1
 
 
-def build_hide_filters(bands: list[TextBand], out_w: int, out_h: int) -> list[str]:
-    """حذف موضعی متن چسبیده با delogo و نرم‌کردن افقی، فقط وقتی آن متن روی تصویر است.
+def expand_hide_bands(bands: list[TextBand], out_w: int, out_h: int) -> list[TextBand]:
+    """ناحیه هدف را طوری بزرگ می‌کند که دو خط زیرنویس فارسی داخل آن جا شود."""
+    target = choose_subtitle_band(bands)
+    if target is None or out_w <= 0 or out_h <= 0:
+        return list(bands)
+    lay = compute_subtitle_layout(out_w, out_h, bands)
+    # ارتفاع واقعی دو خط حدود ۱.۶ برابر فونت است؛ خط دور و سایه هم اضافه می‌شود.
+    half_h = lay.font_size * 0.86 + lay.outline + lay.shadow + 2
+    top = max(0.0, (lay.anchor_y - half_h) / out_h)
+    bottom = min(1.0, (lay.anchor_y + half_h) / out_h)
+    # متن فارسی وسط قاب قرار می‌گیرد؛ ناحیه پنهان‌شده را نسبت به مرکز متقارن می‌کنیم.
+    half_existing = max(0.5 - target.x0, target.x1 - 0.5)
+    left = min(target.x0, 0.5 - half_existing)
+    right = max(target.x1, 0.5 + half_existing)
+    expanded = dataclasses_replace(
+        target,
+        y0=min(target.y0, top),
+        y1=max(target.y1, bottom),
+        x0=max(0.0, left),
+        x1=min(1.0, right),
+    )
+    return [expanded if b is target else b for b in bands]
 
-    بدون نوار تیره یا کادر. مستطیل delogo نباید به لبهٔ فریم بچسبد.
-    """
+
+def build_hide_filters(
+    bands: list[TextBand],
+    out_w: int,
+    out_h: int,
+    segments: Optional[list[Segment]] = None,
+) -> list[str]:
+    """پنهان‌کردن موضعی متن چسبیده، فقط وقتی آن متن روی تصویر است، بدون نوار تیره."""
+    filtered = expand_hide_bands(bands, out_w, out_h)
+    if segments and bands and out_w > 0 and out_h > 0:
+        target = choose_subtitle_band(bands)
+        lay = compute_subtitle_layout(out_w, out_h, bands)
+        widest = 0.0
+        for cue, fitted in _layout_cues(segments, lay):
+            for ln in fitted:
+                widest = max(widest, _text_width_em(ln))
+        text_w = min(out_w * SUBTITLE_LINE_WIDTH,
+                     widest * lay.font_size + 2 * (lay.outline + lay.shadow + 4))
+        for i, b in enumerate(bands):
+            if b is target:
+                filtered[i] = dataclasses_replace(
+                    filtered[i],
+                    x0=min(filtered[i].x0, max(0.0, 0.5 - text_w / 2 / out_w)),
+                    x1=max(filtered[i].x1, min(1.0, 0.5 + text_w / 2 / out_w)),
+                )
+
     filters: list[str] = []
-    for b in bands:
+    for original_i, b in enumerate(filtered):
         x0 = max(1, _even(b.x0 * out_w))
         x1 = min(out_w - 1, _even(b.x1 * out_w) + 2)
         y0 = max(1, _even(b.y0 * out_h))
@@ -1366,19 +1572,78 @@ def build_hide_filters(bands: list[TextBand], out_w: int, out_h: int) -> list[st
         enable = ""
         if b.intervals:
             enable = ":enable='" + "+".join(f"between(t,{s:.2f},{e:.2f})" for s, e in b.intervals) + "'"
-        cy = (y0 + y1) / 2 / max(1, out_h)
-        # پایین کادر: delogo تنها تمیزتر است. وسط تصویر (متن رنگی روی سوژه) رگه‌های عمودی delogo را با محو افقی نرم می‌کنیم.
+        # موقعیت اصلی نوار، نه ناحیه بزرگ‌شده، نوع پنهان‌سازی را تعیین می‌کند.
+        cy = bands[original_i].cy
         if cy >= 0.68:
             filters.append(f"delogo=x={x0}:y={y0}:w={cw}:h={ch}{enable}")
+            continue
+
+        # نوار میانی: محو گوسی یکنواخت با لبه‌های نرم، بدون رگه‌های delogo.
+        # کل ناحیه تشخیص‌داده‌شده کاملاً محو می‌ماند و محوشدگی تدریجی بیرون آن است.
+        short = min(out_w, out_h)
+        fx = max(4, _even(short * 0.035))
+        fy = max(4, _even(short * 0.022))
+        ex0 = max(0, (x0 - fx) // 2 * 2)
+        ey0 = max(0, (y0 - fy) // 2 * 2)
+        ex1 = min(out_w // 2 * 2, x1 + fx)
+        ey1 = min(out_h // 2 * 2, y1 + fy)
+        ex1 -= (ex1 - ex0) % 2
+        ey1 -= (ey1 - ey0) % 2
+        ew, eh = ex1 - ex0, ey1 - ey0
+
+        # ماسک کوچک و سپس بزرگ‌نمایی؛ فقط ماسک کوچک محاسبه می‌شود.
+        mw = max(16, min(ew, (ew // 4) // 2 * 2))
+        mh = max(8, min(eh, (eh // 4) // 2 * 2))
+        terms = []
+        def add_term(axis: str, expr: str) -> None:
+            terms.append(f"clip({expr},0,1)")
+
+        sx, sy = mw / ew, mh / eh
+        if ex0 > 0:
+            add_term("x", f"X/{max(1.0, (x0 - ex0) * sx):.3f}")
         else:
-            blur_x = max(8, min(48, int(round(out_w * 0.042))))
-            filters.append(
-                f"delogo=x={x0}:y={y0}:w={cw}:h={ch}{enable},"
-                f"split[hb{idx}a][hb{idx}b];"
-                f"[hb{idx}b]crop={cw}:{ch}:{x0}:{y0},avgblur=sizeX={blur_x}:sizeY=2[hb{idx}c];"
-                f"[hb{idx}a][hb{idx}c]overlay={x0}:{y0}{enable}"
-            )
+            add_term("x", "1")
+        if ex1 < out_w - 1:
+            add_term("x", f"({mw}-1-X)/{max(1.0, (ex1 - x1) * sx):.3f}")
+        if ey0 > 0:
+            add_term("y", f"Y/{max(1.0, (y0 - ey0) * sy):.3f}")
+        if ey1 < out_h - 1:
+            add_term("y", f"({mh}-1-Y)/{max(1.0, (ey1 - y1) * sy):.3f}")
+        alpha = "255"
+        for term in terms:
+            alpha += "*" + term
+        sigma = max(4.0, short * 0.036)
+        filters.append(
+            f"split=3[hb{idx}a][hb{idx}b][hb{idx}m];"
+            f"[hb{idx}b]crop={ew}:{eh}:{ex0}:{ey0},"
+            f"gblur=sigma={sigma:.2f}:sigmaV={sigma * 0.85:.2f}:steps=2,format=yuva420p[hb{idx}c];"
+            f"[hb{idx}m]crop={ew}:{eh}:{ex0}:{ey0},scale={mw}:{mh},format=gray,"
+            f"geq=lum='{alpha}',scale={ew}:{eh}:flags=bilinear[hb{idx}k];"
+            f"[hb{idx}c][hb{idx}k]alphamerge[hb{idx}f];"
+            f"[hb{idx}a][hb{idx}f]overlay={ex0}:{ey0}{enable}"
+        )
     return filters
+
+
+def _read_ass_segments(ass_path: Path) -> list[Segment]:
+    """متن خط‌های فایل ASS برای برآورد عرض ناحیه لازم زیرنویس."""
+    out: list[Segment] = []
+    try:
+        content = ass_path.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in content.splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        parts = line.split(",", 9)
+        if len(parts) < 10:
+            continue
+        txt = re.sub(r"\{[^}]*\}", "", parts[9])
+        txt = re.sub("[‎‏‪-‮]", "", txt)
+        for ln in txt.split("\\N"):
+            if ln.strip():
+                out.append(Segment(0.0, 1.0, ln.strip()))
+    return out
 
 
 def burn_subtitles(
@@ -1397,7 +1662,10 @@ def burn_subtitles(
     ass_esc = _escape_ffmpeg_filter_path(ass_path)
     fonts_esc = _escape_ffmpeg_filter_path(FONTS_DIR)
     sub_filter = f"ass='{ass_esc}':fontsdir='{fonts_esc}'"
-    hide = build_hide_filters(hide_bands or [], *(out_dims or (0, 0))) if hide_bands and out_dims else []
+    hide = (
+        build_hide_filters(hide_bands or [], *out_dims, segments=_read_ass_segments(ass_path))
+        if hide_bands and out_dims else []
+    )
 
     if hide:
         chain = ([scale_filter] if scale_filter else []) + hide + [sub_filter]
@@ -1410,7 +1678,9 @@ def burn_subtitles(
             "ffmpeg", "-y",
             "-i", str(video_path),
             "-vf", vf,
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-x264-params", "rc-lookahead=10:ref=3:sync-lookahead=0",
+            "-filter_threads", "2",
             "-pix_fmt", "yuv420p",
             "-threads", "2",
             *audio_args,

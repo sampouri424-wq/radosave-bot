@@ -118,8 +118,8 @@ class TestSubtitleCore(unittest.TestCase):
         self.assertAlmostEqual(split[-1].end, 12.0, places=2)
 
     def test_output_dims_cap_720p(self):
-        self.assertEqual(_compute_output_dims(1920, 1080), (1280, 720, "scale=1280:720"))
-        self.assertEqual(_compute_output_dims(1080, 1920), (720, 1280, "scale=720:1280"))
+        self.assertEqual(_compute_output_dims(1920, 1080), (1280, 720, "scale=1280:720:flags=lanczos"))
+        self.assertEqual(_compute_output_dims(1080, 1920), (720, 1280, "scale=720:1280:flags=lanczos"))
         self.assertEqual(_compute_output_dims(640, 360), (640, 360, None))
 
 
@@ -329,23 +329,25 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         self.assertEqual(used, ["openai/gpt-oss-20b"])
         self.assertEqual(calls[0], "openai/gpt-oss-120b")
 
-    def test_approved_regular_style_and_placement(self):
+    def test_approved_reference_style_and_placement(self):
         import app.subtitles as S
-        self.assertTrue(str(S.VAZIR_FONT_PATH).endswith("Vazirmatn-Regular.ttf"))
-        lay = S.compute_subtitle_layout(464, 848, [])
-        self.assertAlmostEqual(lay.font_size, 28.0, places=1)
-        self.assertAlmostEqual(lay.outline, 1.8, places=1)
+        self.assertTrue(str(S.VAZIR_FONT_PATH).endswith("Vazirmatn-Bold.ttf"))
+        self.assertTrue(S.VAZIR_FONT_PATH.is_file())
+        lay = S.compute_subtitle_layout(720, 1290, [])
+        self.assertAlmostEqual(lay.font_size, 40 * 1.12, places=1)
+        self.assertAlmostEqual(lay.outline / lay.font_size, 3 / 40, places=3)
+        self.assertAlmostEqual(lay.shadow / lay.font_size, 1.5 / 40, places=3)
         self.assertEqual(lay.placement, "bottom")
-        self.assertGreater(lay.anchor_y, 848 * 0.7)
+        self.assertAlmostEqual(lay.anchor_y, 1000, delta=1)
 
         band = S.TextBand(y0=0.80, y1=0.90, x0=0.1, x1=0.9, presence=1.0, intervals=[(0.0, 5.0)])
         placed = S.compute_subtitle_layout(720, 1280, [band])
         self.assertEqual(placed.placement, "existing-band")
         self.assertAlmostEqual(placed.anchor_y, int(round(0.85 * 1280)), delta=2)
-        self.assertAlmostEqual(placed.font_size, 28.0 * 1280 / 848, places=1)
+        self.assertAlmostEqual(placed.font_size, 1280 * 40 / 1290 * 1.12, places=1)
 
         horiz = S.compute_subtitle_layout(1280, 720, [])
-        self.assertAlmostEqual(horiz.font_size / 720, 0.033, places=3)
+        self.assertEqual(horiz.font_size, 42)
 
         with tempfile.TemporaryDirectory() as td:
             ass = Path(td) / "s.ass"
@@ -354,11 +356,41 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         style = [ln for ln in text.splitlines() if ln.startswith("Style:")][0]
         fields = style.split(",")
         self.assertEqual(fields[1], "Vazirmatn")
-        self.assertEqual(fields[7], "0")  # Bold off
+        self.assertEqual(fields[7], "-1")  # Bold, as in the reference
         self.assertEqual(fields[15], "1")  # outline, not a box
         self.assertEqual(fields[18], "5")  # centered
         self.assertIn(r"\an5\pos(360,", text)
+        self.assertIn("\u202b", text)
         self.assertNotIn("BorderStyle: 3", text)
+
+    def test_wide_measured_lines_and_hidden_area(self):
+        import app.subtitles as S
+        text = ("دولت امروز اعلام کرد که برای کاهش مشکلات اقتصادی و افزایش تولید، "
+                "مذاکرات تازه‌ای را با نمایندگان بخش خصوصی آغاز خواهد کرد.")
+        for w, h in ((720, 1280), (464, 848), (1280, 720)):
+            band = S.TextBand(0.80, 0.82, 0.30, 0.70, 1.0, [(0.0, 6.0)])
+            lay = S.compute_subtitle_layout(w, h, [band])
+            cues = S._layout_cues([Segment(0, 6, text)], lay)
+            self.assertEqual(" ".join(c.text for c, _ in cues), text)
+            for cue, lines in cues:
+                self.assertLessEqual(len(lines), 2)
+                for ln in lines:
+                    px = S._text_width_em(ln) * lay.font_size + 2 * lay.outline
+                    self.assertLessEqual(px, w * 0.88)
+            expanded = S.expand_hide_bands([band], w, h)[0]
+            self.assertLessEqual(expanded.y0 * h, lay.anchor_y - lay.font_size * 0.85)
+            self.assertGreaterEqual(expanded.y1 * h, lay.anchor_y + lay.font_size * 0.85)
+            self.assertEqual(expanded.intervals, band.intervals)
+            filters = S.build_hide_filters([band], w, h, segments=[Segment(0, 6, text)])
+            self.assertEqual(len(filters), 1)
+            rect = dict(part.split("=", 1) for part in filters[0].removeprefix("delogo=").split(":")[:4])
+            self.assertLess(int(rect["x"]), w * 0.30)
+            self.assertGreater(int(rect["x"]) + int(rect["w"]), w * 0.70)
+
+        # یک خط طولانی که با شمارش قدیمی حروف شکسته می‌شد، اکنون در یک خط جا می‌شود.
+        lay = S.compute_subtitle_layout(720, 1280, [])
+        line = "بمب‌های فسفری به سمت خانه‌ام شلیک کردند، امروز صبح"
+        self.assertEqual(S._layout_cues([Segment(0, 3, line)], lay)[0][1], [line])
 
     def test_hide_filters_use_delogo_only_while_text_is_visible(self):
         import app.subtitles as S
@@ -370,6 +402,15 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         self.assertIn("between(t,6.00,8.00)", joined)
         self.assertNotIn("drawbox", joined)
         self.assertNotIn("boxblur", joined)
+
+    def test_middle_band_uses_feathered_gaussian_blur(self):
+        import app.subtitles as S
+        band = S.TextBand(0.40, 0.52, 0.10, 0.90, 1.0, [(1.0, 4.0)])
+        joined = ",".join(S.build_hide_filters([band], 720, 1280))
+        self.assertIn("gblur=", joined)
+        self.assertIn("alphamerge", joined)
+        self.assertIn("between(t,1.00,4.00)", joined)
+        self.assertNotIn("delogo=", joined)
 
     def test_choose_lowest_strong_band(self):
         import app.subtitles as S
