@@ -1093,14 +1093,11 @@ def _detect_text_bands(video_path: Path, duration: float, intermittent: bool = F
             hits = sum(1 for y in strong_rows if active[i][y])
             candidate = hits >= max(2, int(0.4 * len(strong_rows)))
             evidence.append(candidate and _caption_evidence(frames[i], w, h, g0, g1 + 1))
-        # یک فریم نامطمئن بین دو فریم تأییدشده را فقط وقتی بپوشان که هنوز نشانه متن داشته باشد.
+        # یک فریم منفرد بدون تشخیص، بین دو فریم با شواهد متن، نوار را قطع نمی‌کند.
         original_evidence = list(evidence)
         for k in range(1, n - 1):
-            if (not original_evidence[k] and original_evidence[k - 1] and original_evidence[k + 1]
-                    and (k >= 2 and original_evidence[k - 2] or k + 2 < n and original_evidence[k + 2])):
-                hits = sum(1 for y in strong_rows if active[k][y])
-                if hits >= max(2, int(0.4 * len(strong_rows))):
-                    evidence[k] = True
+            if not original_evidence[k] and original_evidence[k - 1] and original_evidence[k + 1]:
+                evidence[k] = True
         on = [False] * n
         required = 3
         i = 0
