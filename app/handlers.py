@@ -86,7 +86,7 @@ from app.keyboards import (
     back_to_menu_keyboard,
     language_keyboard,
     link_prompt_keyboard,
-    direct_subtitle_keyboard,
+    subtitle_mode_keyboard,
     media_type_keyboard,
     platform_keyboard,
     video_quality_keyboard,
@@ -1277,12 +1277,15 @@ def language_selection_text() -> str:
 
 
 async def show_platform_menu_message(message, lang: str) -> None:
-    await message.reply_text(t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+    chat = getattr(message, "chat", None)
+    uid = getattr(chat, "id", None) if getattr(chat, "type", None) == "private" else None
+    await message.reply_text(t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, uid))
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """گام ۱: انتخاب زبان — بدون جوین اجباری."""
     user_id = update.effective_user.id if update.effective_user else None
+    clear_subtitle_mode(user_id)
     prefetch_manager.cancel_user(user_id)
     from app.support import clear_support_state
     clear_support_state(context)
@@ -1336,21 +1339,74 @@ async def _prepare_spotify_link(message, url: str, lang: str) -> Optional[str]:
     return None
 
 
-async def handle_direct_video_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """پذیرش مستقیم فایل ویدیو برای ساخت زیرنویس فارسی (فقط برای کاربران مجاز)."""
+# کاربران منتظر ارسال لینک یا فایل در ابزار مستقل زیرنویس فارسی
+_subtitle_mode_users: set[int] = set()
+SUBTITLE_MODE_PROMPT = """🎬 زیرنویس فارسی
+لینک ویدیو یا خود فایل ویدیو را بفرستید تا برایش زیرنویس فارسی بسازم.
+
+🎬 Persian Subtitles
+Send a video link or a video file and I'll add Persian subtitles."""
+
+
+def in_subtitle_mode(user_id: Optional[int]) -> bool:
+    return user_id is not None and user_id in _subtitle_mode_users
+
+
+def clear_subtitle_mode(user_id: Optional[int]) -> None:
+    if user_id is not None:
+        _subtitle_mode_users.discard(user_id)
+
+
+async def _subtitle_mode_reply(message, user_id: int, lang: str, prefix: str = "") -> None:
+    text = (prefix + chr(10) * 2 if prefix else "") + SUBTITLE_MODE_PROMPT
+    await tg_retry(lambda: message.reply_text(text, reply_markup=subtitle_mode_keyboard(lang)))
+
+
+async def _start_subtitle_from_message(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str, lang: str) -> None:
     message = update.effective_message
-    if not message or not message.video:
-        return
-    user_id = update.effective_user.id if update.effective_user else None
-    if not is_authorized(user_id) or not can_use_subtitles(user_id):
-        return
-    lang = get_user_lang(user_id)
-    token = link_store.put(url=f"tgvideo:{message.video.file_id}", user_id=user_id or 0)
-    await tg_retry(lambda: message.reply_text(
-        t(lang, "sub_direct_prompt"),
-        reply_markup=direct_subtitle_keyboard(token, lang),
+    user_id = update.effective_user.id
+    # با پذیرش همین درخواست به حالت عادی برمی‌گردیم؛ لینک‌های بعدی دانلود معمولی هستند.
+    clear_subtitle_mode(user_id)
+    prefetch_manager.cancel_user(user_id)
+    status = await tg_retry(lambda: message.reply_text(
+        t(lang, "downloading_subtitle"),
         reply_to_message_id=message.message_id,
     ))
+    if status is None:
+        raise RuntimeError("Could not send subtitle status message")
+    await _gate_or_download(
+        _MessageQuery(status, update.effective_user),
+        context,
+        user_id,
+        lang,
+        url,
+        "subtitle",
+        "fa",
+    )
+
+async def handle_direct_video_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """فایل ویدیوی مستقیم فقط در ابزار مستقل زیرنویس فارسی پردازش می‌شود."""
+    message = update.effective_message
+    if not message:
+        return
+    if getattr(update, "channel_post", None) is not None or getattr(update, "edited_channel_post", None) is not None or getattr(getattr(message, "chat", None), "type", None) == "channel":
+        return
+    user_id = update.effective_user.id if update.effective_user else None
+    if not user_id or not in_subtitle_mode(user_id):
+        return
+    lang = get_user_lang(user_id)
+    if not is_authorized(user_id) or not can_use_subtitles(user_id):
+        clear_subtitle_mode(user_id)
+        return
+    video = getattr(message, "video", None) or getattr(message, "video_note", None) or getattr(message, "document", None)
+    if not video:
+        return
+    size = getattr(video, "file_size", None)
+    if isinstance(size, int) and size > 20 * 1024 * 1024:
+        # کاربر می‌تواند لینک یا فایل دیگری بفرستد.
+        await _subtitle_mode_reply(message, user_id, lang, t(lang, "err_subtitle_too_big_direct"))
+        return
+    await _start_subtitle_from_message(update, context, f"tgvideo:{video.file_id}", lang)
 
 
 async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1386,6 +1442,24 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     url = extract_url(message.text)
+    if user_id and in_subtitle_mode(user_id):
+        if not can_use_subtitles(user_id):
+            clear_subtitle_mode(user_id)
+            await tg_retry(lambda: message.reply_text(t(lang, "err_subtitle_admin_only")))
+            return
+        if not url:
+            await _subtitle_mode_reply(message, user_id, lang, t(lang, "invalid_url"))
+            return
+        if not is_supported_platform_url(url):
+            logger.info("Unsupported site link from user %s: %s", user_id, url[:120])
+            await _subtitle_mode_reply(message, user_id, lang, t(lang, "unsupported_site"))
+            return
+        if is_audio_only_url(url):
+            await _subtitle_mode_reply(message, user_id, lang, t(lang, "err_subtitle_audio_only"))
+            return
+        await _start_subtitle_from_message(update, context, url, lang)
+        return
+
     if not url:
         await tg_retry(lambda: message.reply_text(t(lang, "invalid_url")))
         return
@@ -1457,7 +1531,7 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     await tg_retry(lambda: message.reply_text(
         t(lang, "choose_type"),
-        reply_markup=media_type_keyboard(token, lang, show_subtitle=can_use_subtitles(user_id)),
+        reply_markup=media_type_keyboard(token, lang),
         reply_to_message_id=message.message_id,
     ))
     if is_youtube_url(url):
@@ -1557,6 +1631,39 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     parts = query.data.split(":")
     action = parts[0]
 
+    if action == "submode":
+        sub_act = parts[1] if len(parts) == 2 else ""
+        if sub_act == "open":
+            if not user_id or not can_use_subtitles(user_id):
+                clear_subtitle_mode(user_id)
+                await _safe_answer_query(query, t(lang, "err_subtitle_admin_only"), show_alert=True)
+                return
+            _awaiting_cookies.discard(user_id)
+            from app.support import clear_support_state
+            clear_support_state(context)
+            prefetch_manager.cancel_user(user_id)
+            _subtitle_mode_users.add(user_id)
+            await _safe_answer_query(query)
+            await safe_edit_message_text(query, SUBTITLE_MODE_PROMPT, reply_markup=subtitle_mode_keyboard(lang))
+            return
+        if sub_act in {"back", "cancel"}:
+            clear_subtitle_mode(user_id)
+            pending = flow_store.get_pending(user_id) if user_id else None
+            if pending is not None and pending.media_type == "subtitle":
+                flow_store.pop_pending(user_id)
+            if sub_act == "cancel":
+                await _safe_answer_query(query, t(lang, "cancelled_alert"))
+            else:
+                await _safe_answer_query(query)
+            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
+            return
+        await _safe_answer_query(query, t(lang, "invalid_option"))
+        return
+
+    # خروج از ابزار زیرنویس هنگام رفتن به بخش دیگر منو
+    if action in {"lang", "menu", "support", "plat", "nav", "cancel", "back", "type", "dl"}:
+        clear_subtitle_mode(user_id)
+
     # گام ۵: بررسی عضویت -> اگر عضو شده و دانلود در انتظار دارد، خودکار دانلود و ارسال
     if query.data == "check_join":
         if await must_join_channel(context, user_id):
@@ -1568,7 +1675,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         pending = flow_store.pop_pending(user_id)
         if pending is None:
             await _safe_answer_query(query, "✅")
-            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
             return
         await _safe_answer_query(query, t(lang, "pending_starting"))
         media_type, quality = pending.media_type, pending.quality
@@ -1589,7 +1696,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         new_lang = parts[1]
         lang_store.set(user_id, new_lang)
         await _safe_answer_query(query, "✅")
-        await safe_edit_message_text(query, t(new_lang, "platform_menu"), reply_markup=platform_keyboard(new_lang))
+        await safe_edit_message_text(query, t(new_lang, "platform_menu"), reply_markup=platform_keyboard(new_lang, user_id))
         return
 
     if action == "menu" and len(parts) == 2:
@@ -1607,7 +1714,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             from app.support import clear_support_state
             clear_support_state(context)
             await _safe_answer_query(query)
-            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
             return
 
     # پشتیبانی: باز کردن صفحه پشتیبانی یا بازگشت/لغو از آن
@@ -1647,19 +1754,24 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 link_store.pop(parts[2])
             prefetch_manager.cancel_user(user_id)
             await _safe_answer_query(query)
-            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+            await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
             return
         if parts[1] == "joinback":
             # بازگشت از صفحه جوین اجباری به منوی قبلی (کیفیت یا نوع فایل) یا منوی اصلی
             await _safe_answer_query(query)
             pending = flow_store.pop_pending(user_id) if user_id else None
             if pending is None or (pending.user_id and pending.user_id != user_id):
-                await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+                await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
+                return
+            if pending.media_type == "subtitle":
+                # بازگشت / لغو از ابزار زیرنویس -> منوی اصلی و حالت عادی
+                clear_subtitle_mode(user_id)
+                await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
                 return
             token = link_store.put(url=pending.url, user_id=user_id or 0)
             if is_pinterest_url(pending.url):
                 # پینترست منوی نوع/کیفیت ندارد: بازگشت به منوی اصلی پلتفرم‌ها
-                await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+                await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
             elif is_audio_only_url(pending.url):
                 await safe_edit_message_text(
                     query, t(lang, "choose_type_spotify" if is_spotify_url(pending.url) else "choose_type_audio"), reply_markup=audio_only_keyboard(token, lang, soundcloud=is_soundcloud_url(pending.url))
@@ -1672,7 +1784,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             else:
                 # صفحه قبلی: انتخاب نوع فایل
                 await safe_edit_message_text(
-                    query, t(lang, "choose_type"), reply_markup=media_type_keyboard(token, lang, show_subtitle=can_use_subtitles(user_id))
+                    query, t(lang, "choose_type"), reply_markup=media_type_keyboard(token, lang)
                 )
             return
 
@@ -1707,41 +1819,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         await safe_edit_message_text(query,
             t(lang, "choose_type"),
-            reply_markup=media_type_keyboard(token, lang, show_subtitle=can_use_subtitles(user_id)),
+            reply_markup=media_type_keyboard(token, lang),
         )
         return
 
-    if action == "sub" and len(parts) == 3:
-        sub_act, token = parts[1], parts[2]
-        if sub_act == "cancel":
-            item = link_store.get(token)
-            if item and item.user_id != user_id:
-                await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
-                return
-            link_store.pop(token)
-            await _safe_answer_query(query, t(lang, "cancelled_alert"))
-            await safe_edit_message_text(query, t(lang, "cancelled_msg"))
-            return
-        if sub_act == "direct":
-            if not can_use_subtitles(user_id):
-                await _safe_answer_query(query, t(lang, "err_subtitle_admin_only"), show_alert=True)
-                return
-            item = link_store.pop(token)
-            if not item:
-                await _safe_answer_query(query, t(lang, "expired_alert"), show_alert=True)
-                await safe_edit_message_text(query, t(lang, "expired_msg"))
-                return
-            if item.user_id != user_id:
-                link_store._items[token] = item
-                await _safe_answer_query(query, t(lang, "not_your_button"), show_alert=True)
-                return
-            await _safe_answer_query(query, t(lang, "starting_subtitle"))
-            await _gate_or_download(query, context, user_id, lang, item.url, "subtitle", "fa")
-            return
-
     if action == "type" and len(parts) == 3:
         media_type, token = parts[1], parts[2]
-        if media_type not in {"video", "audio", "voice", "subtitle"}:
+        if media_type not in {"video", "audio", "voice"}:
             await _safe_answer_query(query, t(lang, "invalid_option"))
             return
         item = link_store.get(token)
@@ -1767,16 +1851,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 t(lang, "choose_quality"),
                 reply_markup=await _quality_markup(token, lang, item.url),
             )
-            return
-
-        if media_type == "subtitle":
-            if not can_use_subtitles(user_id):
-                await _safe_answer_query(query, t(lang, "err_subtitle_admin_only"), show_alert=True)
-                return
-            link_store.pop(token)
-            prefetch_manager.cancel_user(user_id)
-            await _safe_answer_query(query, t(lang, "starting_subtitle"))
-            await _gate_or_download(query, context, user_id, lang, item.url, "subtitle", "fa")
             return
 
         if media_type in {"voice", "audio"}:
@@ -2326,6 +2400,12 @@ async def _process_download(
     quality: str,
     lang: str,
 ) -> None:
+    if media_type == "subtitle":
+        sub_user = getattr(getattr(query, "from_user", None), "id", None)
+        if not is_authorized(sub_user) or not can_use_subtitles(sub_user):
+            clear_subtitle_mode(sub_user)
+            await safe_edit_message_text(query, t(lang, "err_subtitle_admin_only"))
+            return
     if media_type == "video":
         # دکمه‌های قدیمی 480/720/1080 از پیام‌های قبلی به ۳۶۰p یا کیفیت اصلی نگاشت می‌شوند
         # (برای یوتیوب ارتفاع عددی همان کیفیت واقعی است)
@@ -2370,6 +2450,8 @@ async def _process_download_inner(
 
     if media_type == "video":
         await safe_edit_message_text(query, t(lang, "downloading_video", quality=quality_label))
+    elif media_type == "subtitle":
+        await safe_edit_message_text(query, t(lang, "downloading_subtitle"))
     elif media_type == "voice":
         await safe_edit_message_text(query, t(lang, "downloading_voice"))
     else:
@@ -3180,6 +3262,7 @@ async def setcookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await _save_user_cookies(message, user_id, lang, rest)
         return
     if user_id:
+        clear_subtitle_mode(user_id)
         _awaiting_cookies.add(user_id)
     await message.reply_text(t(lang, "setcookies_prompt"), reply_markup=back_to_menu_keyboard(lang))
 

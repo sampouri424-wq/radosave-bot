@@ -137,7 +137,7 @@ async def support_cancel_callback(query, context, user_id: Optional[int], lang: 
     from app.handlers import _safe_answer_query, safe_edit_message_text
     clear_support_state(context)
     await _safe_answer_query(query)
-    await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang))
+    await safe_edit_message_text(query, t(lang, "platform_menu"), reply_markup=platform_keyboard(lang, user_id))
 
 
 # ---------- ارسال تیکت به ادمین ----------
@@ -357,6 +357,17 @@ async def route_document_message(update: Update, context: ContextTypes.DEFAULT_T
     if _is_awaiting(context):
         await handle_support_message(update, context)
         return
+    from app.handlers import in_subtitle_mode, handle_direct_video_message
+    if message and update.effective_user and in_subtitle_mode(update.effective_user.id):
+        doc = getattr(message, "document", None)
+        if doc is not None:
+            from app.downloader import VIDEO_EXTS
+            from pathlib import Path
+            mime = (getattr(doc, "mime_type", None) or "").lower()
+            suffix = Path(getattr(doc, "file_name", None) or "").suffix.lower()
+            if mime.startswith("video/") or suffix in VIDEO_EXTS:
+                await handle_direct_video_message(update, context)
+                return
     await handle_cookie_document(update, context)
 
 
@@ -372,7 +383,13 @@ async def route_media_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if _is_awaiting(context):
         await handle_support_message(update, context)
         return
-    if message and message.video:
-        from app.handlers import handle_direct_video_message
-        await handle_direct_video_message(update, context)
-        return
+    if message:
+        from app.handlers import in_subtitle_mode, handle_direct_video_message
+        uid = update.effective_user.id if update.effective_user else None
+        if in_subtitle_mode(uid):
+            if message.video or (getattr(message, "video_note", None) and not getattr(message, "animation", None)):
+                await handle_direct_video_message(update, context)
+                return
+            from app.handlers import _subtitle_mode_reply, get_user_lang
+            await _subtitle_mode_reply(message, uid, get_user_lang(uid))
+            return

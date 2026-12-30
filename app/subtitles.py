@@ -941,6 +941,7 @@ def process_video_subtitles(
     finally:
         audio_mp3.unlink(missing_ok=True)
 
+    logger.info("Subtitle transcription provider: %s (segments=%d, language=%s)", stt_provider, len(segments), detected_lang)
     if not segments:
         raise SubtitleError("No speech detected in video", reason="no_speech")
 
@@ -950,6 +951,7 @@ def process_video_subtitles(
         segments, detected_lang, work_dir, on_progress=on_progress
     )
 
+    logger.info("Subtitle translation provider: %s", trans_provider)
     ass_path = work_dir / "subtitles.ass"
     write_ass_file(fa_segments, ass_path, out_w, out_h)
 

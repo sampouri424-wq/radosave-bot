@@ -113,7 +113,7 @@ def language_keyboard(back_lang: Optional[str] = None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
+def platform_keyboard(lang: str, user_id: Optional[int] = None) -> InlineKeyboardMarkup:
     """منوی انتخاب پلتفرم: ۹ پلتفرم (دو دکمه در هر ردیف) + پشتیبانی و تغییر زبان (کنار هم) + بازگشت به انتخاب زبان."""
     rows = []
     for i in range(0, len(PLATFORM_ORDER), 2):
@@ -123,6 +123,14 @@ def platform_keyboard(lang: str) -> InlineKeyboardMarkup:
                 for p in PLATFORM_ORDER[i:i + 2]
             ]
         )
+        if "pinterest" in PLATFORM_ORDER[i:i + 2]:
+            from app.config import can_use_subtitles
+            if user_id is not None and can_use_subtitles(user_id):
+                sub = _ui_button(lang, "btn_subtitle", "subtitle", callback_data="submode:open")
+                if len(rows[-1]) < 2:
+                    rows[-1].append(sub)
+                else:
+                    rows.append([sub])
     rows.append([
         InlineKeyboardButton(t(lang, "btn_support"), callback_data="support:open"),
         _ui_button(lang, "btn_change_lang", "lang", callback_data="menu:lang"),
@@ -150,41 +158,30 @@ def link_prompt_keyboard(lang: str) -> InlineKeyboardMarkup:
     )
 
 
-def media_type_keyboard(token: str, lang: str, *, show_subtitle: bool = False) -> InlineKeyboardMarkup:
-    """دکمه‌های انتخاب نوع فایل: ویدیو، ویس، فایل صوتی (+ زیرنویس فارسی برای کاربران مجاز) + بازگشت."""
-    rows = [
-        [
-            _ui_button(lang, "btn_video", "video", callback_data=f"type:video:{token}"),
-            _ui_button(lang, "btn_voice", "voice", callback_data=f"type:voice:{token}"),
-        ],
-    ]
-    if show_subtitle:
-        rows.append([
-            _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
-            _ui_button(lang, "btn_subtitle", "subtitle", callback_data=f"type:subtitle:{token}"),
-        ])
-        rows.append([
-            _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
-            _back_button(lang, f"nav:menu:{token}"),
-        ])
-    else:
-        rows.append([
-            _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
-            _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
-        ])
-        rows.append([_back_button(lang, f"nav:menu:{token}")])
-    return InlineKeyboardMarkup(rows)
-
-
-def direct_subtitle_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
-    """دکمه‌های تأیید زیرنویس فارسی برای ویدیوی ارسالی مستقیم توسط کاربر."""
+def media_type_keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
+    """دکمه‌های انتخاب نوع فایل: ویدیو، ویس یا فایل صوتی + بازگشت به منوی پلتفرم‌ها."""
     return InlineKeyboardMarkup(
         [
             [
-                _ui_button(lang, "btn_subtitle", "subtitle", callback_data=f"sub:direct:{token}"),
-                _ui_button(lang, "btn_cancel", "cancel", callback_data=f"sub:cancel:{token}"),
+                _ui_button(lang, "btn_video", "video", callback_data=f"type:video:{token}"),
+                _ui_button(lang, "btn_voice", "voice", callback_data=f"type:voice:{token}"),
             ],
+            [
+                _ui_button(lang, "btn_audio", "mp3", callback_data=f"type:audio:{token}"),
+                _ui_button(lang, "btn_cancel", "cancel", callback_data=f"cancel:{token}"),
+            ],
+            [_back_button(lang, f"nav:menu:{token}")],
         ]
+    )
+
+
+def subtitle_mode_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """دکمه‌های لغو و بازگشت در حالت ابزار زیرنویس فارسی."""
+    return InlineKeyboardMarkup(
+        [[
+            _ui_button(lang, "btn_cancel", "cancel", callback_data="submode:cancel"),
+            _back_button(lang, "submode:back"),
+        ]]
     )
 
 
