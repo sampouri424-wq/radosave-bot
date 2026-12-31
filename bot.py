@@ -195,6 +195,8 @@ def build_application() -> Application:
     ))
     # پست‌های کانال: فقط دستور /setarchive برای اتصال کانال خصوصی آرشیو
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, handle_archive_channel_post))
+    from app import subtitle_picker
+    app.add_handler(CallbackQueryHandler(subtitle_picker.telegram_callback, pattern=r"^subpick:"))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_error_handler(on_error)
     return app

@@ -46,25 +46,23 @@ class Picker:
             return InlineKeyboardButton(label, callback_data=f"subpick:{action}:{self.token}")
 
         rows = []
-        for key, f in fonts.FONTS.items():
-            if key == "classic":
-                continue
-            mark = "✅ " if self.choice["font"] == key else ""
-            rows.append([b(mark + f["label"] + " | " + f["en"], "f_" + key)])
         styles = [("default", "پیش‌فرض"), ("cue", "⬜ Cue card"), ("cue_dark", "⬛ Cue card")]
         rows.append([
             b(("✅ " if self.choice["theme"] == key else "") + label, "s_" + key)
             for key, label in styles
         ])
-        rows.append([b("▶️ شروع", "start")])
+        for key, f in fonts.FONTS.items():
+            if key == "classic":
+                continue
+            mark = "✅ " if self.choice["font"] == key else ""
+            rows.append([b(mark + f["label"] + " | " + f["en"], "f_" + key)])
         rows.append([b("✖️ لغو", "cancel")])
         return InlineKeyboardMarkup(rows)
 
     async def _send(self):
         from app import handlers as h, subtitle_edits as e
         text = (
-            "فونت زیرنویس رو انتخاب کن" + chr(10)
-            + "فونت و استایل رو مشخص کن و بعد «▶️ شروع» رو بزن." + chr(10)
+            "استایل رو انتخاب کن (اختیاری)، بعد روی فونت بزن تا شروع بشه" + chr(10)
             + "⬜ کارت سفید | ⬛ کارت مشکی" + chr(10)
             + "در همین فاصله، آماده‌سازی ویدیو در پس‌زمینه انجام می‌شه."
         )
@@ -114,47 +112,84 @@ class Picker:
         return dict(self.choice)
 
     async def click(self, update, user_id):
-        from app import handlers as h, subtitle_edits as e
+        from app import handlers as h
         q = update.callback_query
         parts = (q.data or "").split(":")
         action = parts[1] if len(parts) == 3 else ""
         async with self.lock:
             if self.closed or self.event.is_set():
-                await h._safe_answer_query(q, "این انتخاب قبلاً ثبت شده یا منقضی شده.")
+                await answer(q, "این انتخاب قبلاً ثبت شده یا منقضی شده.")
                 return
             if action == "cancel":
                 self.cancelled = True
                 self.event.set()
-                await h._safe_answer_query(q)
+                await answer(q, "ساخت زیرنویس لغو شد.")
                 return
-            if action == "start":
-                prefs.set(user_id, self.choice)
+
+            is_font = action.startswith("f_") and action[2:] in fonts.FONTS and action[2:] != "classic"
+            is_style = action.startswith("s_") and action[2:] in fonts.STYLES
+            mid = q.message.message_id if getattr(q, "message", None) is not None and isinstance(
+                getattr(q.message, "message_id", None), int) else self.message_id
+            if self.message_id is None and mid:
+                self.message_id = mid
+            mid = self.message_id or mid
+
+            if is_font or action == "start":
+                if is_font:
+                    self.choice["font"] = action[2:]
+                label = fonts.FONTS[self.choice["font"]]["label"]
+                await answer(q, f"✅ {label} انتخاب شد، در حال ساخت…")
                 try:
+                    prefs.set(user_id, self.choice)
                     if h._auto_delete_bot is None:
                         h._auto_delete_bot = self.context.bot
                     h._request_auto_delete_remote_sync()
-                except Exception as exc:
-                    logger.warning("Could not sync subtitle preference: %s", type(exc).__name__)
+                except Exception:
+                    logger.exception("Could not save subtitle picker preference")
                 self.event.set()
-                await h._safe_answer_query(q, "شروع شد")
-                await self.remove_message()
-                return
-            if action.startswith("f_") and action[2:] in fonts.FONTS and action[2:] != "classic":
-                self.choice["font"] = action[2:]
-            elif action.startswith("s_") and action[2:] in fonts.STYLES:
-                self.choice["theme"] = action[2:]
-            else:
-                await h._safe_answer_query(q)
-                return
-            await h._safe_answer_query(q)
-            try:
-                mid = self.message_id or h._msg_id(getattr(q, "message", None))
+                logger.info("Subtitle picker confirmed: user=%s font=%s style=%s",
+                            user_id, self.choice["font"], self.choice["theme"])
                 if mid:
-                    await self.context.bot.edit_message_reply_markup(
-                        chat_id=self.chat_id, message_id=mid, reply_markup=self.keyboard())
+                    try:
+                        await self.context.bot.edit_message_reply_markup(
+                            chat_id=self.chat_id, message_id=mid, reply_markup=self.keyboard())
+                    except Exception as exc:
+                        if "not modified" not in str(exc).lower():
+                            logger.warning("Could not mark selected subtitle font: %s", type(exc).__name__)
+                # Lifecycle cleanup removes this message after the video finishes.
+                return
+
+            if is_style:
+                key = action[2:]
+                self.choice["theme"] = key
+                await answer(q, f"✅ استایل {fonts.STYLES[key]} انتخاب شد")
+            else:
+                await answer(q, "این دکمه معتبر نیست.")
+                return
+
+            try:
+                if not mid:
+                    raise RuntimeError("picker message id missing")
+                await self.context.bot.edit_message_reply_markup(
+                    chat_id=self.chat_id, message_id=mid, reply_markup=self.keyboard())
             except Exception as exc:
                 if "not modified" not in str(exc).lower():
-                    logger.info("Could not update font picker: %s", type(exc).__name__)
+                    logger.warning("Could not update subtitle picker; retrying: %s", type(exc).__name__)
+                    try:
+                        await self.context.bot.edit_message_caption(
+                            chat_id=self.chat_id, message_id=mid,
+                            caption="استایل رو انتخاب کن (اختیاری)، بعد روی فونت بزن تا شروع بشه",
+                            reply_markup=self.keyboard())
+                    except Exception as retry_exc:
+                        logger.warning("Could not refresh subtitle picker: %s", type(retry_exc).__name__)
+                        if getattr(q, "message", None) is not None:
+                            try:
+                                await self.context.bot.edit_message_text(
+                                    chat_id=self.chat_id, message_id=mid,
+                                    text="استایل رو انتخاب کن (اختیاری)، بعد روی فونت بزن تا شروع بشه",
+                                    reply_markup=self.keyboard())
+                            except Exception:
+                                pass
 
     async def remove_message(self):
         from app import handlers as h
@@ -210,18 +245,32 @@ def lifecycle(fn):
     return wrapper
 
 
+async def answer(q, text: str, show_alert: bool = False) -> None:
+    try:
+        await q.answer(text[:200], show_alert=show_alert)
+    except Exception as exc:
+        logger.warning("Could not answer subtitle picker callback: %s", type(exc).__name__)
+
+
 async def handle_callback(update, context, user_id):
-    from app import handlers as h, subtitle_edits as e
+    from app import subtitle_edits as e
     q = update.callback_query
-    if not e.allowed(user_id):
-        await h._safe_answer_query(q, e.DENIED, show_alert=True)
-        return
     parts = (q.data or "").split(":")
+    logger.info("Subtitle picker callback: user=%s action=%s", user_id, parts[1] if len(parts) > 1 else "")
+    if not e.allowed(user_id):
+        await answer(q, e.DENIED, show_alert=True)
+        return
     picker = _active.get(parts[2]) if len(parts) == 3 else None
     if picker is None or picker.user_id != user_id:
-        await h._safe_answer_query(q, "این منو منقضی شده. لطفاً ویدیو رو دوباره بفرست.", show_alert=True)
+        logger.warning("Subtitle picker callback expired or belongs to another user: user=%s", user_id)
+        await answer(q, "این منو منقضی شده. لطفاً ویدیو رو دوباره بفرست.", show_alert=True)
         return
     await picker.click(update, user_id)
+
+
+async def telegram_callback(update, context):
+    user_id = update.effective_user.id if update.effective_user else 0
+    await handle_callback(update, context, user_id)
 
 
 class Slot:

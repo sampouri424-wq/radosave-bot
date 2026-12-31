@@ -120,24 +120,24 @@ class TestInitialSubtitlePicker(unittest.TestCase):
         self.assertEqual(self.burned, [])
         self.assertFalse(h.download_queue.busy)
         call = self.bot.send_photo.call_args.kwargs
-        self.assertTrue(call["caption"].startswith("فونت زیرنویس رو انتخاب کن"))
+        self.assertTrue(call["caption"].startswith("استایل رو انتخاب کن (اختیاری)، بعد روی فونت بزن تا شروع بشه"))
         rows = call["reply_markup"].inline_keyboard
-        self.assertTrue(rows[0][0].text.startswith("✅ ساحل"))
-        self.assertEqual(len(rows[5]), 3)
-        self.assertIn("شروع", rows[6][0].text)
+        self.assertTrue(rows[1][0].text.startswith("✅ ساحل"))
+        self.assertEqual(len(rows[0]), 3)
+        self.assertFalse(any(b.text == "▶️ شروع" for row in rows for b in row))
         for row in rows:
             for b in row:
                 self.assertTrue(valid_callback_data(b.callback_data))
 
         await self.click(p, "f_estedad", user=12345)
         self.assertEqual(p.choice["font"], "sahel")
-        await self.click(p, "f_estedad")
         await self.click(p, "s_cue")
-        self.assertEqual(p.choice, {"font": "estedad", "theme": "cue"})
+        self.assertEqual(p.choice, {"font": "sahel", "theme": "cue"})
         self.assertEqual(prefs.get(ADMIN)["font"], "sahel")
         self.assertEqual(self.burned, [])
 
-        await self.click(p, "start")
+        await self.click(p, "f_estedad")
+        self.assertEqual(p.choice, {"font": "estedad", "theme": "cue"})
         await asyncio.wait_for(task, 10)
         self.assertEqual(len(self.burned), 1)
         self.assertIn("Estedad Medium", self.burned[0])
@@ -184,6 +184,40 @@ class TestInitialSubtitlePicker(unittest.TestCase):
             self.assertFalse(picker._active)
             self.assertFalse(h.download_queue.busy)
             self.assertNotIn(ADMIN, h._active_user_downloads)
+        asyncio.run(run())
+
+
+    def test_font_selected_during_transcription_waits_for_preparation(self):
+        import threading
+
+        async def run():
+            h.download_semaphore = asyncio.Semaphore(3)
+            release = threading.Event()
+            entered = threading.Event()
+
+            def transcribe(*args, **kwargs):
+                entered.set()
+                if not release.wait(10):
+                    raise RuntimeError("test transcription timed out")
+                return [S.Segment(0, 1, "درود به ایران")], "fa", "test"
+
+            self.transcribe.side_effect = transcribe
+            task = asyncio.create_task(h._process_download(
+                self.query, self.context, "tgvideo:EARLY", "subtitle", "best", "fa"))
+            try:
+                await self.until(lambda: entered.is_set() and bool(picker._active), task)
+                p = next(iter(picker._active.values()))
+                await p.sender
+                await self.click(p, "s_cue_dark")
+                await self.click(p, "f_lalezar")
+                self.assertEqual(self.burned, [])
+                self.assertTrue(p.event.is_set())
+            finally:
+                release.set()
+            await asyncio.wait_for(task, 10)
+            self.assertEqual(len(self.burned), 1)
+            self.assertIn("Lalezar", self.burned[0])
+            self.assertEqual(prefs.get(ADMIN), {"font": "lalezar", "theme": "cue_dark"})
         asyncio.run(run())
 
 

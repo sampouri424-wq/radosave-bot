@@ -2816,7 +2816,7 @@ async def _process_download_inner(
                             picker_slot.suspend()
                             jobstate.stage(locals().get("job"), "choosing_subtitle")
                             await safe_edit_message_text(
-                                query, "✅ متن ویدیو آماده‌ست. فونت و استایل رو انتخاب کن و «▶️ شروع» رو بزن.")
+                                query, "✅ متن ویدیو آماده‌ست. استایل رو انتخاب کن (اختیاری)، بعد روی فونت بزن تا شروع بشه")
                         appearance = await picker.wait()
                         if not picker_slot.held:
                             await safe_edit_message_text(query, "⏳ در صف ساخت زیرنویس…")

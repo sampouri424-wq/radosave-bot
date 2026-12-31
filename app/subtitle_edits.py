@@ -602,6 +602,62 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
 
 
 async def handle_callback(update, context, user_id, lang) -> None:
+    """Ensure each subtitle edit tap receives one acknowledgment."""
+    query = update.callback_query
+    answered = False
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) == 3 else ""
+    logger.info("Subtitle edit callback: user=%s action=%s", user_id, action)
+
+    def toast() -> str:
+        labels = {
+            "bigger": "✅ زیرنویس بزرگ‌تر می‌شه",
+            "smaller": "✅ زیرنویس کوچیک‌تر می‌شه",
+            "up": "✅ زیرنویس بالاتر می‌ره",
+            "down": "✅ زیرنویس پایین‌تر می‌ره",
+            "halo": "✅ هاله مشکی تغییر می‌کنه",
+            "style": "🎨 استایل زیرنویس",
+            "font": "🔤 فونت زیرنویس",
+            "back": "برگشت به ویرایش زیرنویس",
+            "edit": "تغییر یا ویرایش زیرنویس",
+            "cancel": "ویرایش لغو شد",
+        }
+        if action.startswith("font_") and action[5:] in subtitle_fonts.FONTS:
+            return f"✅ {subtitle_fonts.FONTS[action[5:]]['label']} انتخاب شد"
+        if action.startswith("theme_") and action[6:] in subtitle_fonts.STYLES:
+            return f"✅ استایل {subtitle_fonts.STYLES[action[6:]]} انتخاب شد"
+        return labels.get(action, "این دکمه معتبر نیست.")
+
+    class QueryProxy:
+        def __getattr__(self, name):
+            return getattr(query, name)
+
+        async def answer(self, text=None, *args, **kwargs):
+            nonlocal answered
+            if answered:
+                return True
+            answered = True
+            try:
+                return await query.answer(text or toast(), *args, **kwargs)
+            except Exception as exc:
+                logger.warning("Could not answer subtitle edit callback: %s", type(exc).__name__)
+                return False
+
+    class UpdateProxy:
+        callback_query = QueryProxy()
+
+        def __getattr__(self, name):
+            return getattr(update, name)
+
+    wrapped = UpdateProxy()
+    try:
+        await _handle_callback(wrapped, context, user_id, lang)
+    finally:
+        if not answered:
+            await wrapped.callback_query.answer()
+
+
+async def _handle_callback(update, context, user_id, lang) -> None:
     from app import handlers as h
     query = update.callback_query
     if not allowed(user_id):
