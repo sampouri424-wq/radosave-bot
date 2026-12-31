@@ -50,12 +50,28 @@ class TestSubtitleConfigAndKeyboard(unittest.TestCase):
                 row = next(r for r in rows if any(b.callback_data == "submode:open" for b in r))
                 self.assertEqual(row[0].callback_data, "submode:open")
                 self.assertEqual(row[0].icon_custom_emoji_id, "5886371069941523029")
-                self.assertIn("cover:open", [b.callback_data for b in row])
+                self.assertIn("cover:open", [b.callback_data for r in rows for b in r])
                 back = [b.callback_data for r in subtitle_mode_keyboard(lang).inline_keyboard for b in r]
                 self.assertIn("submode:back", back)
         with patch.dict(os.environ, {"SUBTITLES_ADMIN_ONLY": "false"}):
             cbs = [b.callback_data for r in platform_keyboard("fa", 999999999).inline_keyboard for b in r]
             self.assertIn("submode:open", cbs)
+
+
+    def test_subtitle_menu_label_is_full_width(self):
+        for lang in ("fa", "en"):
+            for covers in (False, True):
+                with patch("app.config.can_use_covers", return_value=covers):
+                    rows = platform_keyboard(lang, config.ADMIN_CHAT_ID).inline_keyboard
+                pin = next(i for i, row in enumerate(rows)
+                           if any(b.callback_data == "plat:pinterest" for b in row))
+                row = rows[pin + 1]
+                self.assertEqual(len(row), 1)
+                self.assertEqual(row[0].callback_data, "submode:open")
+                self.assertEqual(row[0].text, "اضافه کردن زیرنویس فارسی به ویدیو")
+                self.assertEqual(row[0].icon_custom_emoji_id, UI_CUSTOM_EMOJI["subtitle"])
+                covers_found = [b for r in rows for b in r if b.callback_data == "cover:open"]
+                self.assertEqual(len(covers_found), int(covers))
 
 
 class TestSubtitleCore(unittest.TestCase):

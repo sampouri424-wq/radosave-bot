@@ -47,11 +47,12 @@ class TestCoverAccess(unittest.TestCase):
         for lang in ("fa", "en"):
             rows = platform_keyboard(lang, ADMIN).inline_keyboard
             data = [[b.callback_data for b in row] for row in rows]
-            self.assertIn(["submode:open", "cover:open"], data)
+            self.assertIn(["submode:open"], data)
             self.assertTrue(all(len(row) <= 2 for row in rows))
-            i = data.index(["submode:open", "cover:open"])
-            self.assertEqual(data[i + 1], ["support:open", "menu:lang"])
-            self.assertEqual(rows[i][1].icon_custom_emoji_id, "5883982922096058231")
+            i = data.index(["submode:open"])
+            self.assertEqual(data[i + 1], ["cover:open"])
+            self.assertEqual(data[i + 2], ["support:open", "menu:lang"])
+            self.assertEqual(rows[i + 1][0].icon_custom_emoji_id, "5883982922096058231")
             for uid in (None, 123):
                 self.assertNotIn("cover:open", [b.callback_data for row in platform_keyboard(lang, uid).inline_keyboard for b in row])
         for row in ch.result_keyboard("abc").inline_keyboard:

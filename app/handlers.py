@@ -1370,10 +1370,10 @@ async def _prepare_spotify_link(message, url: str, lang: str) -> Optional[str]:
 
 # کاربران منتظر ارسال لینک یا فایل در ابزار مستقل زیرنویس فارسی
 _subtitle_mode_users: set[int] = set()
-SUBTITLE_MODE_PROMPT = """🎬 زیرنویس فارسی
+SUBTITLE_MODE_PROMPT = """🎬 اضافه کردن زیرنویس فارسی به ویدیو
 لینک ویدیو یا خود فایل ویدیو را بفرستید تا برایش زیرنویس فارسی بسازم.
 
-🎬 Persian Subtitles
+🎬 اضافه کردن زیرنویس فارسی به ویدیو
 Send a video link or a video file and I'll add Persian subtitles."""
 
 

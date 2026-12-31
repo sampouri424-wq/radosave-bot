@@ -131,9 +131,11 @@ def platform_keyboard(lang: str, user_id: Optional[int] = None) -> InlineKeyboar
                 tools.append(_ui_button(lang, "btn_subtitle", "subtitle", callback_data="submode:open"))
             if user_id is not None and can_use_covers(user_id):
                 tools.append(_ui_button(lang, "btn_cover", "cover", callback_data="cover:open"))
-            if len(tools) == 2:
-                # دو ابزار مستقل در یک ردیف زیر پلتفرم‌ها
-                rows.append(tools)
+            if tools and tools[0].callback_data == "submode:open":
+                # نام طولانی ابزار زیرنویس به یک ردیف تمام‌عرض نیاز دارد.
+                rows.append([tools[0]])
+                if len(tools) > 1:
+                    rows.append(tools[1:])
             elif tools:
                 if len(rows[-1]) < 2:
                     rows[-1].append(tools[0])
