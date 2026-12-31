@@ -1,3 +1,4 @@
+import asyncio
 import os, sys, time, tempfile, threading, subprocess
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -124,4 +125,20 @@ check("ultrafast" in args and args[args.index("-vf") + 1].startswith("scale=-2:'
 # ---- health check returns status
 st = H.health_check_once()
 check("memory_mb" in st, "health check reports memory")
+print("all selfheal tests passed")
+
+# ---- loop lag: a healthy loop must not look wedged one interval later
+async def _lag_probe():
+    loop = asyncio.get_running_loop()
+    H._loop_beat["pending"] = True
+    H._loop_beat["scheduled"] = time.monotonic()
+    loop.call_soon(H._loop_ping, loop)
+    await asyncio.sleep(0.3)
+    return H.health_check_once(time.monotonic() + 60)
+st = asyncio.run(_lag_probe())
+check("restart" not in st and st["loop_lag"] < 5, "healthy event loop is not reported as wedged after 60 s")
+H._loop_beat["pending"] = True
+H._loop_beat["scheduled"] = time.monotonic() - 60
+check("restart" in H.health_check_once(), "callback that never ran is reported as wedged")
+H._loop_beat["pending"] = False
 print("all selfheal tests passed")

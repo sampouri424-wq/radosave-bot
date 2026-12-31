@@ -576,7 +576,11 @@ def health_check_once(now: Optional[float] = None) -> dict:
     """Run one health check. Returns a status dict (restart decisions are returned, not executed)."""
     now = time.monotonic() if now is None else now
     status: dict = {}
-    lag = now - _loop_beat["at"] if _loop_beat.get("seen") else 0.0
+    # Lag = how long a scheduled callback waited to run. If it has not run yet, now - scheduled.
+    if _loop_beat.get("pending"):
+        lag = now - _loop_beat["scheduled"]
+    else:
+        lag = _loop_beat.get("lag", 0.0)
     status["loop_lag"] = lag
     if lag > LOOP_LAG_LIMIT:
         status["restart"] = f"event loop unresponsive for {lag:.0f}s"
@@ -607,14 +611,18 @@ def health_check_once(now: Optional[float] = None) -> dict:
 
 
 def _loop_ping(loop) -> None:
+    _loop_beat["lag"] = time.monotonic() - _loop_beat["scheduled"]
+    _loop_beat["pending"] = False
     _loop_beat["at"] = time.monotonic()
-    _loop_beat["seen"] = True
 
 
 def _health_thread(loop) -> None:
     while True:
         try:
-            loop.call_soon_threadsafe(_loop_ping, loop)
+            if not _loop_beat.get("pending"):
+                _loop_beat["scheduled"] = time.monotonic()
+                _loop_beat["pending"] = True
+                loop.call_soon_threadsafe(_loop_ping, loop)
         except Exception:
             pass
         time.sleep(HEALTH_INTERVAL)
