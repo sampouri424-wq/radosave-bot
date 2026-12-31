@@ -1834,6 +1834,10 @@ SUBTITLE_LINE_WIDTH = 0.87  # حاشیه ۶.۵٪ در هر طرف
 HORIZONTAL_FONT_OF_HEIGHT = 0.058 * 1.20
 OUTLINE_OF_FONT = 3.0 / 40.0
 SHADOW_OF_FONT = 1.5 / 40.0
+# Owner-approved default: 89.32 px font, 6.71 px outline and 3.3 px shadow on a 1080 px short side.
+DEFAULT_FONT_OF_SHORT_SIDE = 89.32 / 1080.0
+DEFAULT_OUTLINE_OF_SHORT_SIDE = 6.71 / 1080.0
+DEFAULT_SHADOW_OF_SHORT_SIDE = 3.3 / 1080.0
 DEFAULT_SUBTITLE_Y = 0.74
 SUBTITLE_RAISE = 0.035
 
@@ -1862,6 +1866,11 @@ def compute_subtitle_layout(width: int, height: int, bands: Optional[list[TextBa
         font = float(max(16, int(round(h * HORIZONTAL_FONT_OF_HEIGHT)))) * 1.05
     outline = font * OUTLINE_OF_FONT
     shadow = font * SHADOW_OF_FONT
+    short = min(w, h)
+    font = max(font, short * DEFAULT_FONT_OF_SHORT_SIDE)
+    # Keep the larger previous size on very tall frames, scaling borders with it.
+    outline = max(outline, font * DEFAULT_OUTLINE_OF_SHORT_SIDE / DEFAULT_FONT_OF_SHORT_SIDE)
+    shadow = max(shadow, font * DEFAULT_SHADOW_OF_SHORT_SIDE / DEFAULT_FONT_OF_SHORT_SIDE)
 
     # تعداد تقریبی حروف؛ شکستن نهایی خط‌ها با اندازه‌گیری واقعی فونت انجام می‌شود.
     usable = w * SUBTITLE_LINE_WIDTH - 2 * (outline + shadow)
@@ -2301,6 +2310,10 @@ def _ass_num(v: float) -> str:
     return f"{v:.1f}".rstrip("0").rstrip(".")
 
 
+def _ass_size(v: float) -> str:
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
 def styled_layout(lay: SubtitleLayout, style: str = "default", font: str = "sahel") -> SubtitleLayout:
     from app import subtitle_fonts
     if style not in subtitle_fonts.STYLES:
@@ -2310,7 +2323,7 @@ def styled_layout(lay: SubtitleLayout, style: str = "default", font: str = "sahe
     # Naskh has larger vertical metrics, so its letters appear smaller at the same ASS size.
     scales = {"naskh": 1.20}
     ratio = scales.get(font, 1.0) / scales.get(lay.font, 1.0)
-    lay = dataclasses_replace(lay, font_size=round(lay.font_size * ratio, 1),
+    lay = dataclasses_replace(lay, font_size=lay.font_size if ratio == 1.0 else round(lay.font_size * ratio, 1),
                               outline=lay.outline * ratio, shadow=lay.shadow * ratio)
     if style in ("cue", "cue_dark"):
         return dataclasses_replace(lay, style=style, font=font, outline=0.0, shadow=0.0)
@@ -2379,8 +2392,8 @@ def write_ass_file(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{font_name},{_ass_num(lay.font_size)},{text_color},&H000000FF,&H00000000,&H90000000,"
-        f"{font_bold},0,0,0,100,100,0,0,1,{_ass_num(lay.outline)},{_ass_num(lay.shadow)},5,{margin_lr},{margin_lr},10,{-1 if lay.style == 'karaoke' else 1}\n"
+        f"Style: Default,{font_name},{_ass_size(lay.font_size)},{text_color},&H000000FF,&H00000000,&H90000000,"
+        f"{font_bold},0,0,0,100,100,0,0,1,{_ass_size(lay.outline)},{_ass_size(lay.shadow)},5,{margin_lr},{margin_lr},10,{-1 if lay.style == 'karaoke' else 1}\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"

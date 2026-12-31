@@ -159,9 +159,11 @@ def hint(rec: dict) -> str:
 def layout_for(rec: dict, style: dict):
     base = rec["base_layout"]
     w, h = base.width, base.height
-    font = max(8.0, round(base.font_size * style["font_scale"], 1))
-    outline = font * S.OUTLINE_OF_FONT
-    shadow = font * S.SHADOW_OF_FONT
+    scale = style["font_scale"]
+    font = base.font_size if abs(scale - 1.0) < 1e-9 else max(8.0, round(base.font_size * scale, 1))
+    ratio = font / base.font_size
+    outline = base.outline * ratio
+    shadow = base.shadow * ratio
     usable = w * S.SUBTITLE_LINE_WIDTH - 2 * (outline + shadow)
     anchor = int(round(base.anchor_y + style["offset_y"] * h))
     anchor = max(int(font * 1.4), min(h - int(font * 1.4), anchor))

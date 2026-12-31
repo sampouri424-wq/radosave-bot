@@ -352,9 +352,9 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         self.assertTrue(str(S.VAZIR_FONT_PATH).endswith("Vazirmatn-Bold.ttf"))
         self.assertTrue(S.VAZIR_FONT_PATH.is_file())
         lay = S.compute_subtitle_layout(720, 1290, [])
-        self.assertAlmostEqual(lay.font_size, round(1290 * 0.04515, 1), places=1)
-        self.assertAlmostEqual(lay.outline / lay.font_size, 3 / 40, places=3)
-        self.assertAlmostEqual(lay.shadow / lay.font_size, 1.5 / 40, places=3)
+        self.assertAlmostEqual(lay.font_size, max(round(1290 * 0.04515, 1), 720 * 89.32 / 1080), places=1)
+        self.assertAlmostEqual(lay.outline / lay.font_size, 6.71 / 89.32, places=3)
+        self.assertAlmostEqual(lay.shadow / lay.font_size, 3.3 / 89.32, places=3)
         self.assertEqual(lay.placement, "bottom")
         self.assertAlmostEqual(lay.anchor_y, round(1290 * 0.74), delta=1)
 
@@ -362,10 +362,10 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         placed = S.compute_subtitle_layout(720, 1280, [band])
         self.assertEqual(placed.placement, "existing-band")
         self.assertAlmostEqual(placed.anchor_y, int(round(0.85 * 1280)), delta=2)
-        self.assertAlmostEqual(placed.font_size, round(1280 * 0.04515, 1), places=1)
+        self.assertAlmostEqual(placed.font_size, max(round(1280 * 0.04515, 1), 720 * 89.32 / 1080), places=1)
 
         horiz = S.compute_subtitle_layout(1280, 720, [])
-        self.assertEqual(horiz.font_size, 52.5)
+        self.assertAlmostEqual(horiz.font_size, max(52.5, 720 * 89.32 / 1080), places=2)
 
         with tempfile.TemporaryDirectory() as td:
             ass = Path(td) / "s.ass"
