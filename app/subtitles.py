@@ -1311,12 +1311,13 @@ def translate_segments_to_persian(
 # متن سفید با خط دور مشکی و سایه نرم، بدون کادر، در ناحیه پایین‌ـ‌میانی تصویر.
 REFERENCE_VERTICAL_FONT = 40.0 / 1290.0
 # مالک خواست متن بزرگ‌تر شود؛ ۴.۳٪ ارتفاع ویدیوی عمودی.
-VERTICAL_FONT_OF_HEIGHT = 0.043
+VERTICAL_FONT_OF_HEIGHT = 0.04515
 SUBTITLE_LINE_WIDTH = 0.87  # حاشیه ۶.۵٪ در هر طرف
 HORIZONTAL_FONT_OF_HEIGHT = 0.058 * 1.20
 OUTLINE_OF_FONT = 3.0 / 40.0
 SHADOW_OF_FONT = 1.5 / 40.0
-DEFAULT_SUBTITLE_Y = 1000.0 / 1290.0
+DEFAULT_SUBTITLE_Y = 0.74
+SUBTITLE_RAISE = 0.035
 
 
 @dataclass
@@ -1338,7 +1339,7 @@ def compute_subtitle_layout(width: int, height: int, bands: Optional[list[TextBa
     if vertical:
         font = float(max(12.0, round(h * VERTICAL_FONT_OF_HEIGHT, 1)))
     else:
-        font = float(max(16, int(round(h * HORIZONTAL_FONT_OF_HEIGHT))))
+        font = float(max(16, int(round(h * HORIZONTAL_FONT_OF_HEIGHT)))) * 1.05
     outline = font * OUTLINE_OF_FONT
     shadow = font * SHADOW_OF_FONT
 
@@ -1350,8 +1351,16 @@ def compute_subtitle_layout(width: int, height: int, bands: Optional[list[TextBa
     if target is not None:
         anchor = int(round(target.cy * h))
         placement = "existing-band"
+        # فقط وقتی بالاتر ببر که هر دو خط داخل ناحیه پنهان‌شده فعلی بمانند.
+        base = max(int(font * 1.4), min(h - int(font * 1.4), anchor))
+        raised = int(round(base - h * SUBTITLE_RAISE))
+        half_h = font * 0.86 + outline + shadow + 2
+        hidden_top = max(h * HIDE_MIN_Y, min(target.y0 * h, base - half_h))
+        hidden_bottom = min(float(h), max(target.y1 * h, base + half_h))
+        if raised - half_h >= hidden_top and raised + half_h <= hidden_bottom:
+            anchor = raised
     else:
-        # مرکز دو خط در تصویر مرجع: ۱۰۰۰ از ۱۲۹۰، حدود ۷۷.۵٪ ارتفاع
+        # مرکز پیش‌فرض دو خط: ۷۴٪ ارتفاع تصویر
         anchor = int(round(h * DEFAULT_SUBTITLE_Y))
         placement = "bottom"
     anchor = max(int(font * 1.4), min(h - int(font * 1.4), anchor))
@@ -1717,89 +1726,61 @@ def build_hide_filters(
     out_h: int,
     segments: Optional[list[Segment]] = None,
 ) -> list[str]:
-    """پنهان‌کردن موضعی متن چسبیده، فقط وقتی آن متن روی تصویر است، بدون نوار تیره."""
-    # آخرین مانع: هیچ ورودی نمی‌تواند بخش بالایی را برای پنهان‌سازی انتخاب کند.
+    """هاله سیاه نرم و نیمه‌شفاف روی زیرنویس اصلی، فقط هنگام نمایش آن."""
     bands = [b for b in bands if _is_lower_band(b)]
-    filtered = expand_hide_bands(bands, out_w, out_h)
-    if segments and bands and out_w > 0 and out_h > 0:
-        target = choose_subtitle_band(bands)
-        lay = compute_subtitle_layout(out_w, out_h, bands)
-        widest = 0.0
-        for cue, fitted in _layout_cues(segments, lay):
-            for ln in fitted:
-                widest = max(widest, _text_width_em(ln))
-        text_w = min(out_w * SUBTITLE_LINE_WIDTH,
-                     widest * lay.font_size + 2 * (lay.outline + lay.shadow + 4))
-        for i, b in enumerate(bands):
-            if b is target:
-                filtered[i] = dataclasses_replace(
-                    filtered[i],
-                    x0=min(filtered[i].x0, max(0.0, 0.5 - text_w / 2 / out_w)),
-                    x1=max(filtered[i].x1, min(1.0, 0.5 + text_w / 2 / out_w)),
-                )
-
+    if not bands or out_w <= 0 or out_h <= 0:
+        return []
+    lay = compute_subtitle_layout(out_w, out_h, bands)
+    font = lay.font_size
+    pad = font * 0.6
+    sigma = max(1.0, font * 0.5)
+    feather = sigma * 2.0
+    lower_limit = int(math.ceil(out_h * HIDE_MIN_Y / 2.0)) * 2
     filters: list[str] = []
-    for original_i, b in enumerate(filtered):
-        x0 = max(1, _even(b.x0 * out_w))
-        x1 = min(out_w - 1, _even(b.x1 * out_w) + 2)
-        lower_limit = int(math.ceil(out_h * HIDE_MIN_Y / 2.0)) * 2
-        y0 = max(1, lower_limit, _even(b.y0 * out_h))
-        y1 = min(out_h - 1, _even(b.y1 * out_h) + 2)
-        cw, ch = x1 - x0, y1 - y0
-        if cw < 8 or ch < 8:
+    opacity = 204  # ۸۰٪
+
+    for b in bands:
+        x0 = max(0.0, b.x0 * out_w - pad)
+        x1 = min(float(out_w), b.x1 * out_w + pad)
+        y0 = max(float(lower_limit), b.y0 * out_h - pad)
+        y1 = min(float(out_h), b.y1 * out_h + pad)
+        if x1 - x0 < 8 or y1 - y0 < 8:
             continue
+        ex0 = max(0, int(math.floor((x0 - feather) / 2.0)) * 2)
+        ey0 = max(lower_limit, int(math.floor((y0 - feather) / 2.0)) * 2)
+        ex1 = min(out_w // 2 * 2, int(math.ceil((x1 + feather) / 2.0)) * 2)
+        ey1 = min(out_h // 2 * 2, int(math.ceil((y1 + feather) / 2.0)) * 2)
+        ew, eh = ex1 - ex0, ey1 - ey0
+        if ew < 8 or eh < 8:
+            continue
+
+        mw = max(16, int(round(ew / 4.0)))
+        mh = max(8, int(round(eh / 4.0)))
+        sx, sy = mw / float(ew), mh / float(eh)
+        cx = ((x0 + x1) / 2.0 - ex0) * sx
+        cy = ((y0 + y1) / 2.0 - ey0) * sy
+        hw = (x1 - x0) / 2.0
+        hh = (y1 - y0) / 2.0
+        radius = min(font * 0.8, hw, hh)
+        # فاصله از مستطیل گوشه‌گرد، با مختصات پیکسل اصلی
+        dist = (
+            f"hypot(max(abs(X-{cx:.3f})/{sx:.5f}-{hw-radius:.3f},0),"
+            f"max(abs(Y-{cy:.3f})/{sy:.5f}-{hh-radius:.3f},0))"
+        )
+        alpha = f"{opacity}*clip({radius + 0.5:.3f}-{dist},0,1)"
+
         idx = len(filters)
         enable = ""
         if b.intervals:
             enable = ":enable='" + "+".join(f"between(t,{s:.2f},{e:.2f})" for s, e in b.intervals) + "'"
-        # موقعیت اصلی نوار، نه ناحیه بزرگ‌شده، نوع پنهان‌سازی را تعیین می‌کند.
-        cy = bands[original_i].cy
-        if cy >= 0.68:
-            filters.append(f"delogo=x={x0}:y={y0}:w={cw}:h={ch}{enable}")
-            continue
-
-        # نوار میانی: محو گوسی یکنواخت با لبه‌های نرم، بدون رگه‌های delogo.
-        # کل ناحیه تشخیص‌داده‌شده کاملاً محو می‌ماند و محوشدگی تدریجی بیرون آن است.
-        short = min(out_w, out_h)
-        fx = max(4, _even(short * 0.035))
-        fy = max(4, _even(short * 0.022))
-        ex0 = max(0, (x0 - fx) // 2 * 2)
-        ey0 = max(lower_limit, (y0 - fy) // 2 * 2)
-        ex1 = min(out_w // 2 * 2, x1 + fx)
-        ey1 = min(out_h // 2 * 2, y1 + fy)
-        ex1 -= (ex1 - ex0) % 2
-        ey1 -= (ey1 - ey0) % 2
-        ew, eh = ex1 - ex0, ey1 - ey0
-
-        # ماسک کوچک و سپس بزرگ‌نمایی؛ فقط ماسک کوچک محاسبه می‌شود.
-        mw = max(16, min(ew, (ew // 4) // 2 * 2))
-        mh = max(8, min(eh, (eh // 4) // 2 * 2))
-        terms = []
-        def add_term(axis: str, expr: str) -> None:
-            terms.append(f"clip({expr},0,1)")
-
-        sx, sy = mw / ew, mh / eh
-        if ex0 > 0:
-            add_term("x", f"X/{max(1.0, (x0 - ex0) * sx):.3f}")
-        else:
-            add_term("x", "1")
-        if ex1 < out_w - 1:
-            add_term("x", f"({mw}-1-X)/{max(1.0, (ex1 - x1) * sx):.3f}")
-        if ey0 > 0:
-            add_term("y", f"Y/{max(1.0, (y0 - ey0) * sy):.3f}")
-        if ey1 < out_h - 1:
-            add_term("y", f"({mh}-1-Y)/{max(1.0, (ey1 - y1) * sy):.3f}")
-        alpha = "255"
-        for term in terms:
-            alpha += "*" + term
-        sigma = max(4.0, short * 0.036)
         filters.append(
-            f"split=3[hb{idx}a][hb{idx}b][hb{idx}m];"
-            f"[hb{idx}b]crop={ew}:{eh}:{ex0}:{ey0},"
-            f"gblur=sigma={sigma:.2f}:sigmaV={sigma * 0.85:.2f}:steps=2,format=yuva420p[hb{idx}c];"
-            f"[hb{idx}m]crop={ew}:{eh}:{ex0}:{ey0},scale={mw}:{mh},format=gray,"
-            f"geq=lum='{alpha}',scale={ew}:{eh}:flags=bilinear[hb{idx}k];"
-            f"[hb{idx}c][hb{idx}k]alphamerge[hb{idx}f];"
+            f"split=2[hb{idx}a][hb{idx}b];"
+            f"[hb{idx}b]crop={ew}:{eh}:{ex0}:{ey0},scale={mw}:{mh}:flags=neighbor,format=gray,"
+            f"geq=lum='{alpha}',gblur=sigma={sigma * sx:.3f}:sigmaV={sigma * sy:.3f}:steps=2,"
+            f"scale={ew}:{eh}:flags=bilinear,split=2[hb{idx}c][hb{idx}k];"
+            f"[hb{idx}c]lut=y=16,format=gray[hb{idx}y];"
+            f"[hb{idx}y]format=yuva420p,lutyuv=y=16:u=128:v=128[hb{idx}d];"
+            f"[hb{idx}d][hb{idx}k]alphamerge[hb{idx}f];"
             f"[hb{idx}a][hb{idx}f]overlay={ex0}:{ey0}{enable}"
         )
     return filters

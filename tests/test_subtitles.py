@@ -334,20 +334,20 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         self.assertTrue(str(S.VAZIR_FONT_PATH).endswith("Vazirmatn-Bold.ttf"))
         self.assertTrue(S.VAZIR_FONT_PATH.is_file())
         lay = S.compute_subtitle_layout(720, 1290, [])
-        self.assertAlmostEqual(lay.font_size, round(1290 * 0.043, 1), places=1)
+        self.assertAlmostEqual(lay.font_size, round(1290 * 0.04515, 1), places=1)
         self.assertAlmostEqual(lay.outline / lay.font_size, 3 / 40, places=3)
         self.assertAlmostEqual(lay.shadow / lay.font_size, 1.5 / 40, places=3)
         self.assertEqual(lay.placement, "bottom")
-        self.assertAlmostEqual(lay.anchor_y, 1000, delta=1)
+        self.assertAlmostEqual(lay.anchor_y, round(1290 * 0.74), delta=1)
 
         band = S.TextBand(y0=0.80, y1=0.90, x0=0.1, x1=0.9, presence=1.0, intervals=[(0.0, 5.0)])
         placed = S.compute_subtitle_layout(720, 1280, [band])
         self.assertEqual(placed.placement, "existing-band")
         self.assertAlmostEqual(placed.anchor_y, int(round(0.85 * 1280)), delta=2)
-        self.assertAlmostEqual(placed.font_size, round(1280 * 0.043, 1), places=1)
+        self.assertAlmostEqual(placed.font_size, round(1280 * 0.04515, 1), places=1)
 
         horiz = S.compute_subtitle_layout(1280, 720, [])
-        self.assertEqual(horiz.font_size, 50)
+        self.assertEqual(horiz.font_size, 52.5)
 
         with tempfile.TemporaryDirectory() as td:
             ass = Path(td) / "s.ass"
@@ -362,6 +362,24 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         self.assertIn(r"\an5\pos(360,", text)
         self.assertIn("\u202b", text)
         self.assertNotIn("BorderStyle: 3", text)
+
+    def test_raise_over_hidden_band_only_when_two_lines_fit(self):
+        import app.subtitles as S
+        for w, h in ((720, 1280), (1280, 720)):
+            default = S.compute_subtitle_layout(w, h, [])
+            self.assertEqual(default.anchor_y, round(h * 0.74))
+            for y0, y1, moved in ((0.80, 0.90, False), (0.65, 0.99, True),
+                                  (0.45, 0.55, False), (0.90, 1.00, False)):
+                band = S.TextBand(y0, y1, 0.1, 0.9, 1.0, [(0.0, 5.0)])
+                lay = S.compute_subtitle_layout(w, h, [band])
+                base = max(int(lay.font_size * 1.4),
+                           min(h - int(lay.font_size * 1.4), int(round(band.cy * h))))
+                expected = int(round(base - h * 0.035)) if moved else base
+                self.assertEqual(lay.anchor_y, expected, (w, h, y0, y1))
+                expanded = S.expand_hide_bands([band], w, h)[0]
+                half = lay.font_size * 0.86 + lay.outline + lay.shadow + 2
+                self.assertLessEqual(expanded.y0 * h, lay.anchor_y - half + 1)
+                self.assertGreaterEqual(expanded.y1 * h, min(h, lay.anchor_y + half) - 1)
 
     def test_wide_measured_lines_and_hidden_area(self):
         import app.subtitles as S
@@ -383,34 +401,31 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
             self.assertEqual(expanded.intervals, band.intervals)
             filters = S.build_hide_filters([band], w, h, segments=[Segment(0, 6, text)])
             self.assertEqual(len(filters), 1)
-            rect = dict(part.split("=", 1) for part in filters[0].removeprefix("delogo=").split(":")[:4])
-            self.assertLess(int(rect["x"]), w * 0.30)
-            self.assertGreater(int(rect["x"]) + int(rect["w"]), w * 0.70)
+            cw, ch, x, y = map(int, filters[0].split("crop=", 1)[1].split(",")[0].split(":"))
+            self.assertLess(x, w * 0.30)
+            self.assertGreater(x + cw, w * 0.70)
+            self.assertLessEqual(y, band.y0 * h)
+            self.assertGreaterEqual(y + ch, band.y1 * h)
 
         # یک خط طولانی که با شمارش قدیمی حروف شکسته می‌شد، اکنون در یک خط جا می‌شود.
         lay = S.compute_subtitle_layout(720, 1280, [])
         line = "بمب‌های فسفری به سمت خانه‌ام شلیک کردند"
         self.assertEqual(S._layout_cues([Segment(0, 3, line)], lay)[0][1], [line])
 
-    def test_hide_filters_use_delogo_only_while_text_is_visible(self):
+    def test_hide_filters_use_soft_halo_only_while_text_is_visible(self):
         import app.subtitles as S
-        band = S.TextBand(y0=0.80, y1=0.90, x0=0.08, x1=0.86, presence=1.0, intervals=[(1.0, 4.0), (6.0, 8.0)])
-        filters = S.build_hide_filters([band], 720, 1280)
-        joined = ",".join(filters)
-        self.assertIn("delogo=", joined)
-        self.assertIn("between(t,1.00,4.00)", joined)
-        self.assertIn("between(t,6.00,8.00)", joined)
-        self.assertNotIn("drawbox", joined)
-        self.assertNotIn("boxblur", joined)
-
-    def test_middle_band_uses_feathered_gaussian_blur(self):
-        import app.subtitles as S
-        band = S.TextBand(0.50, 0.62, 0.10, 0.90, 1.0, [(1.0, 4.0)])
-        joined = ",".join(S.build_hide_filters([band], 720, 1280))
-        self.assertIn("gblur=", joined)
-        self.assertIn("alphamerge", joined)
-        self.assertIn("between(t,1.00,4.00)", joined)
-        self.assertNotIn("delogo=", joined)
+        for y0, y1 in ((0.80, 0.90), (0.50, 0.62)):
+            band = S.TextBand(y0=y0, y1=y1, x0=0.08, x1=0.86, presence=1.0, intervals=[(1.0, 4.0), (6.0, 8.0)])
+            joined = ",".join(S.build_hide_filters([band], 720, 1280))
+            self.assertIn("alphamerge", joined)
+            self.assertIn("lutyuv=y=16:u=128:v=128", joined)
+            self.assertIn("gblur=", joined)
+            self.assertIn("between(t,1.00,4.00)", joined)
+            self.assertIn("between(t,6.00,8.00)", joined)
+            self.assertNotIn("delogo=", joined)
+            self.assertNotIn("drawbox", joined)
+            self.assertNotIn("boxblur", joined)
+        self.assertEqual(S.build_hide_filters([], 720, 1280), [])
 
     def test_choose_lowest_strong_band(self):
         import app.subtitles as S
