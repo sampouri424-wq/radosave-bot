@@ -144,6 +144,14 @@ class StatusQuery:
                 except Exception:
                     logger.exception("Could not update in-flight subtitle status")
                 try:
+                    from app import resume
+                    job = resume.current_job()
+                    if job is not None:
+                        job["message_id"] = h._msg_id(new)
+                        asyncio.get_running_loop().create_task(resume.save())
+                except Exception:
+                    logger.exception("Could not update in-flight subtitle status")
+                try:
                     await picker.context.bot.delete_message(chat_id=picker.chat_id, message_id=old_id)
                 except Exception as exc:
                     logger.info("Could not delete previous subtitle status: %s", type(exc).__name__)
