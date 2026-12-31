@@ -200,6 +200,11 @@ def build_application() -> Application:
     app.add_handler(CallbackQueryHandler(subtitle_picker.telegram_callback, pattern=r"^subpick:"))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_error_handler(on_error)
+    try:
+        from app import selfheal
+        selfheal.install(app)
+    except Exception as exc:
+        logger.warning("Self-heal could not be installed: %s", type(exc).__name__)
     return app
 
 
@@ -294,6 +299,11 @@ async def run_webhook(base_url: str) -> None:
         await application.start()
         started = True
         try:
+            from app import selfheal
+            selfheal.start_health(asyncio.get_running_loop())
+        except Exception as exc:
+            logger.warning("Self-heal health check failed to start: %s", type(exc).__name__)
+        try:
             await restore_pending_auto_deletes(application.bot)
         except Exception as exc:
             logger.warning("Auto-delete restore failed: %s", type(exc).__name__)
@@ -378,6 +388,11 @@ def main() -> None:
     app = build_application()
     logger.info("Bot started and polling...")
     async def _post_init(application):
+        try:
+            from app import selfheal
+            selfheal.start_health(asyncio.get_running_loop())
+        except Exception as exc:
+            logger.warning("Self-heal health check failed to start: %s", type(exc).__name__)
         try:
             await restore_pending_auto_deletes(application.bot)
         except Exception as exc:
