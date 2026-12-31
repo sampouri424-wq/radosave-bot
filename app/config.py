@@ -22,8 +22,8 @@ ADMIN_CHAT_ID = _admin_chat_id()
 
 
 def is_subtitles_admin_only() -> bool:
-    '''آیا ابزار زیرنویس فارسی فعلاً فقط برای ادمین فعال است؟ (پیش‌فرض: True)'''
-    raw = os.getenv("SUBTITLES_ADMIN_ONLY", "true").strip().lower()
+    '''آیا ابزار زیرنویس فارسی فعلاً فقط برای ادمین فعال است؟ (پیش‌فرض: False)'''
+    raw = os.getenv("SUBTITLES_ADMIN_ONLY", "false").strip().lower()
     return raw not in ("0", "false", "no", "off")
 
 

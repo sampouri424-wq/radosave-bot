@@ -28,10 +28,10 @@ class TestSubtitleConfigAndKeyboard(unittest.TestCase):
     def test_admin_only_default_and_toggle(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SUBTITLES_ADMIN_ONLY", None)
-            self.assertTrue(config.is_subtitles_admin_only())
+            self.assertFalse(config.is_subtitles_admin_only())
             self.assertTrue(config.can_use_subtitles(config.ADMIN_CHAT_ID))
-            self.assertFalse(config.can_use_subtitles(999999999))
-            self.assertFalse(config.can_use_subtitles(None))
+            self.assertTrue(config.can_use_subtitles(999999999))
+            self.assertTrue(config.can_use_subtitles(None))
 
         with patch.dict(os.environ, {"SUBTITLES_ADMIN_ONLY": "false"}):
             self.assertFalse(config.is_subtitles_admin_only())

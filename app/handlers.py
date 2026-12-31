@@ -2573,6 +2573,13 @@ async def _process_download(
             clear_subtitle_mode(sub_user)
             await safe_edit_message_text(query, t(lang, "err_subtitle_admin_only"))
             return
+        from app import subtitle_limits
+        resumed = bool((resume.current_job() or {}).get("resumes"))
+        if not resumed and subtitle_limits.daily_exceeded(sub_user):
+            await safe_edit_message_text(query, subtitle_limits.DAILY_LIMIT)
+            return
+        if not resumed:
+            subtitle_limits.note_started(sub_user)
     if media_type in {"cover", "cover_ai", "cover_design"}:
         from app.config import can_use_covers
         from app import cover_handlers
@@ -2989,6 +2996,11 @@ async def _process_download_inner(
                     file_path, title = items[0].path, result.title
                 src_meta = await asyncio.to_thread(probe_media, file_path)
                 request_monitor.safe(monitor, "set_duration", src_meta.get("duration"))
+                from app import subtitle_limits
+                if subtitle_limits.too_long(req_user_id, src_meta.get("duration")):
+                    await safe_edit_message_text(query, subtitle_limits.TOO_LONG)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return
                 request_monitor.safe(monitor, "set_size", file_path.stat().st_size)
                 jobstate.stage(locals().get("job"), "subtitling")
 
@@ -3087,6 +3099,11 @@ async def _process_download_inner(
                         cache_key = tuple(_cache_key(url, media_type, quality)) + (
                             appearance["theme"], appearance["font"])
                         source_caption_cache_put(cache_key, source_data)
+                        from app import subtitle_limits
+                        async def _notify_queue(text):
+                            await safe_edit_message_text(query, text)
+                        burn_slot = subtitle_limits.BurnSlot(req_user_id, _notify_queue)
+                        await burn_slot.__aenter__()
                         finishing = asyncio.ensure_future(asyncio.to_thread(
                             finish_video_subtitles, prepared_res["prepared"],
                             on_progress=_on_sub_progress, appearance=appearance,
@@ -3099,24 +3116,34 @@ async def _process_download_inner(
                             else:
                                 await asyncio.gather(finishing, return_exceptions=True)
                             raise
+                        finally:
+                            await burn_slot.__aexit__(None, None, None)
                     else:
                         appearance = None
                         _rj = resume.current_job() or {}
                         if media_type == "subtitle" and _rj.get("resumes") and _rj.get("appearance"):
                             appearance = dict(_rj["appearance"])
                         saved_prepared = (resume.current_job() or {}).get("prepared")
-                        if saved_prepared:
-                            from app.subtitles import finish_video_subtitles
-                            sub_res = await asyncio.to_thread(
-                                finish_video_subtitles,
-                                resume.restore_prepared(saved_prepared, file_path, tmp_dir),
-                                on_progress=_on_sub_progress, appearance=appearance,
-                            )
-                        else:
-                            sub_res = await asyncio.to_thread(
-                                process_video_subtitles, file_path, tmp_dir, _on_sub_progress,
-                                appearance=appearance,
-                            )
+                        from app import subtitle_limits
+                        async def _notify_queue_resume(text):
+                            await safe_edit_message_text(query, text)
+                        burn_slot = subtitle_limits.BurnSlot(req_user_id, _notify_queue_resume)
+                        await burn_slot.__aenter__()
+                        try:
+                            if saved_prepared:
+                                from app.subtitles import finish_video_subtitles
+                                sub_res = await asyncio.to_thread(
+                                    finish_video_subtitles,
+                                    resume.restore_prepared(saved_prepared, file_path, tmp_dir),
+                                    on_progress=_on_sub_progress, appearance=appearance,
+                                )
+                            else:
+                                sub_res = await asyncio.to_thread(
+                                    process_video_subtitles, file_path, tmp_dir, _on_sub_progress,
+                                    appearance=appearance,
+                                )
+                        finally:
+                            await burn_slot.__aexit__(None, None, None)
                 finally:
                     if pending_edits:
                         control = subtitle_cancel.current.get()
