@@ -102,7 +102,7 @@ class TestSubtitleCore(unittest.TestCase):
             write_ass_file(segs, ass_path, 1280, 720)
             content = ass_path.read_text(encoding="utf-8")
             self.assertIn("Fontname", content)
-            self.assertIn("Vazirmatn", content)
+            self.assertIn("Style: Default,Sahel,", content)
             self.assertIn("PlayResX: 1280", content)
             self.assertIn("\u200f", content)
             self.assertIn("Dialogue: 0,0:00:00.50,0:00:04.20", content)
@@ -355,7 +355,7 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
             text = ass.read_text(encoding="utf-8")
         style = [ln for ln in text.splitlines() if ln.startswith("Style:")][0]
         fields = style.split(",")
-        self.assertEqual(fields[1], "Vazirmatn")
+        self.assertEqual(fields[1], "Sahel")
         self.assertEqual(fields[7], "-1")  # Bold, as in the reference
         self.assertEqual(fields[15], "1")  # outline, not a box
         self.assertEqual(fields[18], "5")  # centered

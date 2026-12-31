@@ -1676,6 +1676,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     parts = query.data.split(":")
     action = parts[0]
 
+    if action == "subpick":
+        from app import subtitle_picker
+        await subtitle_picker.handle_callback(update, context, user_id)
+        return
+
     if action == "subedit":
         from app import subtitle_edits
         await subtitle_edits.handle_callback(update, context, user_id, lang)
@@ -2520,6 +2525,17 @@ async def _process_download(
         _end_user_download(limit_user_id)
 
 
+def _subtitle_picker_lifecycle(fn):
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapped(*args, **kwargs):
+        from app import subtitle_picker
+        return await subtitle_picker.lifecycle(fn)(*args, **kwargs)
+    return wrapped
+
+
+@_subtitle_picker_lifecycle
 async def _process_download_inner(
     query,
     context: ContextTypes.DEFAULT_TYPE,
@@ -2553,9 +2569,37 @@ async def _process_download_inner(
     if media_type == "subtitle" and req_user_id:
         from app import subtitle_prefs
         preferred = subtitle_prefs.get(req_user_id)
-        if preferred != subtitle_prefs.clean({}):
-            cache_key = tuple(cache_key) + (preferred["theme"], preferred["font"])
+        cache_key = tuple(cache_key) + (preferred["theme"], preferred["font"])
+    picker = None
+    if media_type == "subtitle" and req_user_id:
+        from app import subtitle_picker
+        picker = subtitle_picker.open_picker(context, chat_id, req_user_id)
+
     cached = file_id_cache_get(cache_key)
+    if picker is not None:
+        # A previously delivered version can be reused only after the user confirms.
+        from app import subtitle_edits, subtitle_prefs
+        previous = subtitle_edits.get(req_user_id)
+        if previous and previous.get("url") == url and not previous.get("edited"):
+            base_key = _cache_key(url, media_type, quality)
+            from app import subtitle_fonts
+            candidates = [
+                tuple(base_key) + (theme, font)
+                for theme in subtitle_fonts.STYLES
+                for font in subtitle_fonts.FONTS
+            ]
+            if any(file_id_cache_get(k) for k in candidates):
+                try:
+                    selected = await picker.wait()
+                except subtitle_picker.PickerCancelled as exc:
+                    await safe_edit_message_text(query, str(exc))
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return
+                cache_key = tuple(base_key) + (selected["theme"], selected["font"])
+                cached = file_id_cache_get(cache_key)
+                if subtitle_prefs.clean(previous["style"]) != selected:
+                    cached = None
+
     if cached and media_type == "subtitle":
         # Serve a cached subtitled video only if its editable source is still available.
         from app import subtitle_edits, subtitle_prefs
@@ -2622,7 +2666,8 @@ async def _process_download_inner(
             if queue_served:
                 return
 
-        async with download_semaphore:
+        picker_slot = subtitle_picker.Slot(download_semaphore, queue_ticket) if picker is not None else None
+        async with (picker_slot if picker_slot is not None else download_semaphore):
             # زمان‌سنجی از شروع واقعی دانلود (بعد از صف FIFO و سمافور)؛ انتظار صف جدا ثبت می‌شود.
             if monitor is None:
                 monitor = request_monitor.begin(
@@ -2753,11 +2798,47 @@ async def _process_download_inner(
 
                 try:
                     from app import subtitle_prefs
-                    appearance = subtitle_prefs.get(req_user_id) if req_user_id else None
-                    extra_args = {"appearance": appearance} if appearance and appearance != subtitle_prefs.clean({}) else {}
-                    sub_res = await asyncio.to_thread(
-                        process_video_subtitles, file_path, tmp_dir, _on_sub_progress, **extra_args
-                    )
+                    if picker is not None:
+                        from app.subtitles import finish_video_subtitles
+                        preparing = asyncio.ensure_future(asyncio.to_thread(
+                            process_video_subtitles, file_path, tmp_dir, _on_sub_progress,
+                            prepare_only=True,
+                        ))
+                        try:
+                            prepared_res = await asyncio.shield(preparing)
+                        except asyncio.CancelledError:
+                            await asyncio.gather(preparing, return_exceptions=True)
+                            raise
+                        if pending_edits:
+                            await asyncio.gather(*pending_edits, return_exceptions=True)
+                            pending_edits.clear()
+                        if not picker.event.is_set():
+                            picker_slot.suspend()
+                            jobstate.stage(locals().get("job"), "choosing_subtitle")
+                            await safe_edit_message_text(
+                                query, "✅ متن ویدیو آماده‌ست. فونت و استایل رو انتخاب کن و «▶️ شروع» رو بزن.")
+                        appearance = await picker.wait()
+                        if not picker_slot.held:
+                            await safe_edit_message_text(query, "⏳ در صف ساخت زیرنویس…")
+                            await picker_slot.resume()
+                        jobstate.stage(locals().get("job"), "subtitling")
+                        cache_key = tuple(_cache_key(url, media_type, quality)) + (
+                            appearance["theme"], appearance["font"])
+                        source_caption_cache_put(cache_key, source_data)
+                        finishing = asyncio.ensure_future(asyncio.to_thread(
+                            finish_video_subtitles, prepared_res["prepared"],
+                            on_progress=_on_sub_progress, appearance=appearance,
+                        ))
+                        try:
+                            sub_res = await asyncio.shield(finishing)
+                        except asyncio.CancelledError:
+                            await asyncio.gather(finishing, return_exceptions=True)
+                            raise
+                    else:
+                        appearance = None
+                        sub_res = await asyncio.to_thread(
+                            process_video_subtitles, file_path, tmp_dir, _on_sub_progress
+                        )
                 finally:
                     if pending_edits:
                         await asyncio.gather(*pending_edits, return_exceptions=True)
@@ -3001,6 +3082,10 @@ async def _process_download_inner(
         }.get(exc.reason, "err_story_unavailable")
         await safe_edit_message_text(query, t(lang, key))
     except SubtitleError as exc:
+        from app import subtitle_picker
+        if isinstance(exc, subtitle_picker.PickerCancelled):
+            await safe_edit_message_text(query, str(exc))
+            return
         if not queue_ok:
             request_monitor.safe(monitor, "report_failure", exc)
         logger.warning("SubtitleError (%s) for %s: %s", exc.reason, url, str(exc)[:200])

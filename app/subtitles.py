@@ -1333,7 +1333,7 @@ class SubtitleLayout:
     anchor_y: int  # مرکز عمودی بلوک زیرنویس
     placement: str  # "bottom" یا "existing-band"
     style: str = "default"
-    font: str = "vazirmatn"
+    font: str = "sahel"
 
 
 def compute_subtitle_layout(width: int, height: int, bands: Optional[list[TextBand]] = None) -> SubtitleLayout:
@@ -1663,12 +1663,12 @@ def _ass_num(v: float) -> str:
     return f"{v:.1f}".rstrip("0").rstrip(".")
 
 
-def styled_layout(lay: SubtitleLayout, style: str = "default", font: str = "vazirmatn") -> SubtitleLayout:
+def styled_layout(lay: SubtitleLayout, style: str = "default", font: str = "sahel") -> SubtitleLayout:
     from app import subtitle_fonts
     if style not in subtitle_fonts.STYLES:
         style = "default"
     if font not in subtitle_fonts.FONTS:
-        font = "vazirmatn"
+        font = "sahel"
     # Naskh has larger vertical metrics, so its letters appear smaller at the same ASS size.
     scales = {"naskh": 1.20}
     ratio = scales.get(font, 1.0) / scales.get(lay.font, 1.0)
@@ -2041,6 +2041,7 @@ def process_video_subtitles(
     work_dir: Path,
     on_progress: ProgressCallback = None,
     appearance: Optional[dict] = None,
+    prepare_only: bool = False,
 ) -> dict:
     """پایپ‌لاین کامل: استخراج صدا -> رونویسی -> ترجمه فارسی -> ساخت ASS -> چسباندن روی ویدیو.
 
@@ -2115,9 +2116,34 @@ def process_video_subtitles(
 
     logger.info("Subtitle translation provider: %s", trans_provider)
     _check_abort(work_dir)
+    prepared = {'video_path': video_path, 'work_dir': work_dir, 'out_w': out_w, 'out_h': out_h, 'scale_filter': scale_filter, 'bands': bands, 'fa_segments': fa_segments, 'duration': duration, 'pipeline_start': pipeline_start, 'timings': timings, 'stt_provider': stt_provider, 'trans_provider': trans_provider, 'was_translated': was_translated}
+    if prepare_only:
+        return {'prepared': prepared}
+    return finish_video_subtitles(prepared, on_progress=on_progress, appearance=appearance)
+
+
+def finish_video_subtitles(
+    prepared: dict,
+    on_progress: ProgressCallback = None,
+    appearance: Optional[dict] = None,
+) -> dict:
+    video_path = prepared['video_path']
+    work_dir = prepared['work_dir']
+    out_w = prepared['out_w']
+    out_h = prepared['out_h']
+    scale_filter = prepared['scale_filter']
+    bands = prepared['bands']
+    fa_segments = prepared['fa_segments']
+    duration = prepared['duration']
+    pipeline_start = prepared['pipeline_start']
+    timings = prepared['timings']
+    stt_provider = prepared['stt_provider']
+    trans_provider = prepared['trans_provider']
+    was_translated = prepared['was_translated']
+    _check_abort(work_dir)
     layout = compute_subtitle_layout(out_w, out_h, bands)
     if appearance:
-        layout = styled_layout(layout, appearance.get("theme", "default"), appearance.get("font", "vazirmatn"))
+        layout = styled_layout(layout, appearance.get("theme", "default"), appearance.get("font", "sahel"))
     logger.info(
         "Subtitle layout: %dx%d font=%.1f outline=%.1f placement=%s anchor_y=%d max_line_chars=%d hide_bands=%d",
         out_w, out_h, layout.font_size, layout.outline, layout.placement, layout.anchor_y,

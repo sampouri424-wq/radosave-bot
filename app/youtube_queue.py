@@ -94,6 +94,28 @@ class Ticket:
         self.position = 0
         self.leader_succeeded: Optional[bool] = None
         self._released = False
+        self._paused = False
+
+    def pause(self) -> None:
+        q, job = self._queue, self._job
+        if self.follower or self._released or job is None or q._active is not job:
+            return
+        q._active = None
+        q._active_count -= 1
+        self._paused = True
+        q._kick()
+
+    async def resume(self) -> None:
+        if not self._paused or self._released or self._job is None:
+            return
+        q, job = self._queue, self._job
+        self._paused = False
+        job.granted = asyncio.get_running_loop().create_future()
+        job.cobalt = False  # The video is already downloaded.
+        job.on_start = None
+        q._waiting.append(job)
+        q._kick()
+        await job.granted
 
     async def wait_turn(self) -> None:
         """Leader: block until this job reaches the front (calls on_start). Follower: no-op."""

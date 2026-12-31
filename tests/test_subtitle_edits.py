@@ -201,7 +201,7 @@ class TestSubtitleEdits(unittest.TestCase):
 
         prefs._data = None
         self.assertEqual(prefs.get(ADMIN), {"theme": "cue", "font": "lalezar"})
-        self.assertEqual(prefs.get(12345), {"theme": "default", "font": "vazirmatn"})
+        self.assertEqual(prefs.get(12345), {"theme": "default", "font": "sahel"})
         archived = h._build_auto_delete_state_text([])
         e.clear(ADMIN)
         prefs._data = {}
@@ -239,6 +239,63 @@ class TestSubtitleEdits(unittest.TestCase):
             result = S.process_video_subtitles(self.source, work, appearance={"theme": "cue", "font": "estedad"})
         self.assertEqual(result["edit_data"]["appearance"], {"theme": "cue", "font": "estedad"})
         self.assertIn("Estedad Medium", captured["ass"])
+
+    def test_sahel_default_and_one_time_owner_migration(self):
+        import json
+        self.assertEqual(next(iter(fonts.FONTS)), "sahel")
+        self.assertEqual(fonts.resolve(S.compute_subtitle_layout(720, 1280).font, "default"),
+                         (fonts.DIR / "Sahel-Bold.ttf", "Sahel", -1))
+        self.assertEqual(prefs.get(2066398246), {"theme": "default", "font": "sahel"})
+
+        def restore(values):
+            prefs._data = {}
+            blob = json.dumps(values, separators=(",", ":")).encode()
+            import base64, zlib
+            encoded = base64.b64encode(zlib.compress(blob)).decode()
+            prefs.note_pinned_text("state" + chr(10) + json.dumps([{"sp": encoded}]))
+
+        restore({
+            "2066398246": ["cue", "vazirmatn", 1],
+            "12345": ["default", "vazirmatn", 1],
+            "12346": ["default", "estedad", 1],
+        })
+        self.assertEqual(prefs.get(2066398246), {"theme": "cue", "font": "sahel"})
+        self.assertEqual(prefs.get(12345)["font"], "vazirmatn")
+        self.assertEqual(prefs.get(12346)["font"], "estedad")
+
+        restore({"2066398246": ["default", "lalezar", 1]})
+        self.assertEqual(prefs.get(2066398246)["font"], "lalezar")
+
+        prefs.set(2066398246, {"theme": "default", "font": "vazirmatn"})
+        archived = h._build_auto_delete_state_text([])
+        prefs._data = None
+        self.assertEqual(prefs.get(2066398246)["font"], "vazirmatn")
+        prefs._data = {}
+        prefs.note_pinned_text(archived)
+        self.assertEqual(prefs.get(2066398246)["font"], "vazirmatn")
+        prefs.restore({"2066398246": {"theme": "default", "font": "vazirmatn", "ts": 1}})
+        self.assertEqual(prefs.get(2066398246)["font"], "vazirmatn")
+
+        prefs._path().write_text(json.dumps({"2066398246": {"theme": "cue_dark", "ts": 1}}))
+        prefs._data = None
+        self.assertEqual(prefs.get(2066398246), {"theme": "cue_dark", "font": "sahel"})
+
+    def test_prepare_before_selecting_font(self):
+        work = self.root / "prepare"
+        work.mkdir()
+        captured = {}
+
+        def burn(video, ass, out, *args, **kwargs):
+            captured["ass"] = Path(ass).read_text(encoding="utf-8")
+            shutil.copy2(video, out)
+
+        with patch.object(S, "extract_audio_mp3", return_value=1),              patch.object(S, "detect_text_bands", return_value=[]),              patch.object(S, "transcribe_audio", return_value=(self.data["segments"], "fa", "test")) as transcribe,              patch.object(S, "translate_segments_to_persian", return_value=(self.data["segments"], False, "test")),              patch.object(S, "burn_subtitles", side_effect=burn) as burner:
+            result = S.process_video_subtitles(self.source, work, prepare_only=True)
+            burner.assert_not_called()
+            final = S.finish_video_subtitles(result["prepared"], appearance={"theme": "default", "font": "sahel"})
+            self.assertEqual(transcribe.call_count, 1)
+        self.assertIn("Style: Default,Sahel,", captured["ass"])
+        self.assertEqual(final["edit_data"]["appearance"], {"theme": "default", "font": "sahel"})
 
 if __name__ == "__main__":
     unittest.main()

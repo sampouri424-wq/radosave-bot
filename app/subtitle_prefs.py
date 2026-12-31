@@ -28,10 +28,10 @@ def _path() -> Path:
 def clean(value) -> dict:
     value = value if isinstance(value, dict) else {}
     theme = value.get("theme", "default")
-    font = value.get("font", "vazirmatn")
+    font = value.get("font", "sahel")
     return {
-        "theme": theme if theme in STYLES else "default",
-        "font": font if font in FONTS else "vazirmatn",
+        "theme": theme if isinstance(theme, str) and theme in STYLES else "default",
+        "font": font if isinstance(font, str) and font in FONTS else "sahel",
     }
 
 
@@ -47,6 +47,27 @@ def _stored(value) -> dict:
     return out
 
 
+OWNER_ID = "2066398246"
+VERSION = 2
+
+
+def _persisted(user_id, value) -> dict:
+    old = value if isinstance(value, dict) else {}
+    current = old.get("v") == VERSION
+    item_in = dict(old)
+    if not current:
+        # Preserve what other users had before Sahel became the default.
+        font = old.get("font", "vazirmatn")
+        if str(user_id) == OWNER_ID and (not old.get("font") or font == "vazirmatn"):
+            font = "sahel"
+        item_in["font"] = font
+    item = _stored(item_in)
+    item["v"] = VERSION
+    if not current:
+        item["ts"] = max(int(time.time() * 1000), int(item.get("ts", 0)) + 1)
+    return item
+
+
 def _load() -> dict:
     global _data
     with _lock:
@@ -54,10 +75,16 @@ def _load() -> dict:
             try:
                 p = _path()
                 raw = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
-                _data = {str(k): _stored(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+                _data = {str(k): _persisted(k, v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+                if isinstance(raw, dict) and any(not isinstance(v, dict) or v.get("v") != VERSION for v in raw.values()):
+                    try:
+                        _write()
+                    except Exception as exc:
+                        logger.warning("Could not save migrated subtitle preferences: %s", type(exc).__name__)
             except Exception as exc:
                 logger.warning("Could not load subtitle preferences: %s", type(exc).__name__)
-                _data = {}
+                if _data is None:
+                    _data = {}
         return _data
 
 
@@ -78,6 +105,7 @@ def set(user_id, value: dict) -> None:
     with _lock:
         data = _load()
         item = clean(value)
+        item["v"] = VERSION
         previous = int(data.get(str(user_id), {}).get("ts", 0))
         item["ts"] = max(int(time.time() * 1000), previous + 1)
         data[str(user_id)] = item
@@ -97,8 +125,13 @@ def restore(remote: dict) -> None:
         data = _load()
         changed = False
         for k, v in (remote or {}).items():
-            item = _stored(v)
             key = str(k)
+            legacy = not isinstance(v, dict) or v.get("v") != VERSION
+            if legacy and key in data:
+                original = _stored(v).get("ts", 0)
+                if original < data[key].get("ts", 0):
+                    continue
+            item = _persisted(key, v)
             if key not in data or item.get("ts", 0) > data[key].get("ts", 0):
                 data[key] = item
                 changed = True
@@ -117,7 +150,7 @@ def pinned_entries() -> list:
         items = sorted(data.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)
         while items:
             # Named values survive future reordering of the menus.
-            compact = {k: [v["theme"], v["font"], v.get("ts", 0)] for k, v in items}
+            compact = {k: [v["theme"], v["font"], v.get("ts", 0), v.get("v", VERSION)] for k, v in items}
             raw = json.dumps(compact, separators=(",", ":")).encode("utf-8")
             blob = base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
             if len(blob) <= 900:
@@ -139,7 +172,8 @@ def note_pinned_text(text) -> None:
         for entry in data if isinstance(data, list) else []:
             if isinstance(entry, dict) and "sp" in entry:
                 decoded = json.loads(zlib.decompress(base64.b64decode(entry["sp"])).decode("utf-8"))
-                restore({k: {"theme": v[0], "font": v[1], "ts": v[2]} for k, v in decoded.items()})
+                restore({k: {"theme": v[0], "font": v[1], "ts": v[2],
+                             "v": v[3] if len(v) > 3 else 1} for k, v in decoded.items()})
         _remote_seen = True
     except Exception as exc:
         logger.warning("Could not restore archived subtitle preferences: %s", type(exc).__name__)

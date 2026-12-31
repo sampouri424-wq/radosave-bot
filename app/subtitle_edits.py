@@ -146,7 +146,7 @@ def hint(rec: dict) -> str:
     )
     text += (
         NL + "استایل: " + subtitle_fonts.STYLES[st.get("theme", "default")]
-        + " | فونت: " + subtitle_fonts.FONTS[st.get("font", "vazirmatn")]["label"]
+        + " | فونت: " + subtitle_fonts.FONTS[st.get("font", "sahel")]["label"]
         + NL + "استایل و فونتی که انتخاب کنی، پیش‌فرض ویدیوهای بعدی هم می‌شه."
     )
     if not rec["data"]["bands"]:
@@ -165,7 +165,7 @@ def layout_for(rec: dict, style: dict):
     anchor = max(int(font * 1.4), min(h - int(font * 1.4), anchor))
     lay = replace(base, font_size=font, outline=outline, shadow=shadow,
                   max_line_chars=max(14, int(usable / (0.25 * font))), anchor_y=anchor)
-    return S.styled_layout(lay, style.get("theme", "default"), style.get("font", "vazirmatn"))
+    return S.styled_layout(lay, style.get("theme", "default"), style.get("font", "sahel"))
 
 
 def render(rec: dict, work: Path, style: dict, segments: list, on_progress=None) -> Path:
@@ -728,7 +728,7 @@ async def handle_message(update, context, user_id, url: Optional[str]) -> bool:
 async def save_preferences(rec: dict, bot=None) -> None:
     subtitle_prefs.set(rec["user_id"], {
         "theme": rec["style"].get("theme", "default"),
-        "font": rec["style"].get("font", "vazirmatn"),
+        "font": rec["style"].get("font", "sahel"),
     })
     try:
         from app import handlers
@@ -801,7 +801,7 @@ async def show_menu(context, chat_id: int, rec: dict, action: str, source_messag
         for key, f in subtitle_fonts.FONTS.items():
             if key == "classic":
                 continue
-            mark = "✅ " if rec["style"].get("font", "vazirmatn") == key else ""
+            mark = "✅ " if rec["style"].get("font", "sahel") == key else ""
             rows.append([b(mark + f["label"] + " | " + f["en"], "font_" + key)])
         text = "🔤 فونت زیرنویس" + NL + "فونت رو انتخاب کن؛ برای ویدیوهای بعدی هم ذخیره می‌شه."
     rows.append([b("↩️ برگشت", "back")])
@@ -811,7 +811,7 @@ async def show_menu(context, chat_id: int, rec: dict, action: str, source_messag
         with tempfile.TemporaryDirectory(prefix="tgsubpreview_") as td:
             try:
                 path = await asyncio.to_thread(
-                    font_preview, Path(td) / "preview.png", rec["style"].get("font", "vazirmatn"))
+                    font_preview, Path(td) / "preview.png", rec["style"].get("font", "sahel"))
                 with path.open("rb") as f:
                     msg = await context.bot.send_photo(chat_id=chat_id, photo=f, caption=text, reply_markup=markup)
             except Exception as exc:
