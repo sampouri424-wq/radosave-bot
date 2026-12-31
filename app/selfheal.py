@@ -1172,6 +1172,9 @@ def _install_admin_reports(application) -> None:
         def report_failure(self, exc=None, reason_key="", reason_text=""):
             res = orig(self, exc, reason_key, reason_text)
             try:
+                blob = f"{type(exc).__name__ if exc is not None else ''} {exc or ''} {reason_key} {reason_text}".lower()
+                if "cancel" in blob or "picker" in blob:
+                    return res
                 kind = error_kind(exc, reason_key or "request")
                 ctx = f"{getattr(self, 'platform', '')} {getattr(self, 'media_type', '')}/{getattr(self, 'quality', '')} مرحله {getattr(self, 'stage', '')} {reason_text or ''}"
                 report_to_admin(kind, exc, context=ctx.strip(), final_failure=True)
