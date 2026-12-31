@@ -180,6 +180,7 @@ def render(rec: dict, work: Path, style: dict, segments: list, on_progress=None)
         scale_filter=d["scale_filter"], on_progress=on_progress,
         hide_bands=d["bands"] if style["halo"] else [], out_dims=(w, h),
         halo_font=lay.font_size,
+        **({"preserve_position": True} if style.get("offset_y") else {}),
     )
     return out
 
@@ -396,7 +397,8 @@ def apply(rec: dict, changes: dict) -> tuple[dict, list]:
         current = layout_for(rec, style)
         style["offset_y"] = (current.anchor_y - base.anchor_y) / h + changes["offset_y"]
     lay = layout_for(rec, style)
-    style["offset_y"] = (lay.anchor_y - base.anchor_y) / h
+    if "position_y" in changes or "offset_y" in changes or rec["style"].get("offset_y"):
+        style["offset_y"] = (lay.anchor_y - base.anchor_y) / h
     if "halo" in changes:
         style["halo"] = changes["halo"]
     for field in ("theme", "font"):
