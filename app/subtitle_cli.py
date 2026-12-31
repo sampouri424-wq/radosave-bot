@@ -70,8 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m app.subtitle_cli",
         description="Run @RadoSave_bot's accurate Persian subtitle pipeline on a local video file or URL. "
-                "Default subtitle size matches the bot: 8.27% of the frame's shorter side, "
-                "or the previous size where that was larger.",
+                "Default subtitle size matches the bot: 9.10% of the frame's shorter side "
+                "(10% larger than before), or 10% larger than the older size where that was larger.",
     )
     p.add_argument("--input", required=True, help="Input video file path or media URL")
     p.add_argument("--out", required=True, help="Output subtitled MP4 path")

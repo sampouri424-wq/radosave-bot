@@ -175,7 +175,7 @@ class TestSubtitleEdits(unittest.TestCase):
                 self.assertIn(f"Style: Default,{name},", text)
                 self.assertEqual(chr(92) + "p1}" in text, style in ("cue", "cue_dark"))
         self.assertEqual(fonts.resolve("vazirmatn", "cue")[1], "Vazirmatn Medium")
-        self.assertAlmostEqual(base.font_size, max(1280 * .04515, 720 * 89.32 / 1080), places=1)
+        self.assertAlmostEqual(base.font_size, 1.10 * max(1280 * .04515, 720 * 89.32 / 1080), places=1)
         long = [S.Segment(0, 9, " ".join(["این یک جمله برای آزمایش پهنای زیرنویس فارسی است"] * 8))]
         for font in fonts.FONTS:
             S.write_ass_file(long, ass, 720, 1280, layout=S.styled_layout(base, "cue", font))

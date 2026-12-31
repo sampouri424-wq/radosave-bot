@@ -352,7 +352,7 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         self.assertTrue(str(S.VAZIR_FONT_PATH).endswith("Vazirmatn-Bold.ttf"))
         self.assertTrue(S.VAZIR_FONT_PATH.is_file())
         lay = S.compute_subtitle_layout(720, 1290, [])
-        self.assertAlmostEqual(lay.font_size, max(round(1290 * 0.04515, 1), 720 * 89.32 / 1080), places=1)
+        self.assertAlmostEqual(lay.font_size, 1.10 * max(round(1290 * 0.04515, 1), 720 * 89.32 / 1080), places=1)
         self.assertAlmostEqual(lay.outline / lay.font_size, 6.71 / 89.32, places=3)
         self.assertAlmostEqual(lay.shadow / lay.font_size, 3.3 / 89.32, places=3)
         self.assertEqual(lay.placement, "bottom")
@@ -362,10 +362,10 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         placed = S.compute_subtitle_layout(720, 1280, [band])
         self.assertEqual(placed.placement, "existing-band")
         self.assertAlmostEqual(placed.anchor_y, int(round(0.85 * 1280)), delta=2)
-        self.assertAlmostEqual(placed.font_size, max(round(1280 * 0.04515, 1), 720 * 89.32 / 1080), places=1)
+        self.assertAlmostEqual(placed.font_size, 1.10 * max(round(1280 * 0.04515, 1), 720 * 89.32 / 1080), places=1)
 
         horiz = S.compute_subtitle_layout(1280, 720, [])
-        self.assertAlmostEqual(horiz.font_size, max(52.5, 720 * 89.32 / 1080), places=2)
+        self.assertAlmostEqual(horiz.font_size, 1.10 * max(52.5, 720 * 89.32 / 1080), places=2)
 
         with tempfile.TemporaryDirectory() as td:
             ass = Path(td) / "s.ass"
@@ -428,7 +428,14 @@ class TestSubtitleV2StyleAndPlacement(unittest.TestCase):
         # یک خط طولانی که با شمارش قدیمی حروف شکسته می‌شد، اکنون در یک خط جا می‌شود.
         lay = S.compute_subtitle_layout(720, 1280, [])
         line = "بمب‌های فسفری به سمت خانه‌ام شلیک کردند"
-        self.assertEqual(S._layout_cues([Segment(0, 3, line)], lay)[0][1], [line])
+        # At the larger default size this sentence wraps into two lines without shrinking.
+        cues = S._layout_cues([Segment(0, 3, line)], lay)
+        self.assertEqual(len(cues), 1)
+        self.assertEqual(cues[0][1], ["بمب‌های فسفری به سمت", "خانه‌ام شلیک کردند"])
+        for part in cues[0][1]:
+            self.assertLessEqual(S._text_width_em(part), S._available_text_em(lay))
+        short = "بمب‌های فسفری به سمت"
+        self.assertEqual(S._layout_cues([Segment(0, 3, short)], lay)[0][1], [short])
 
     def test_hide_filters_use_soft_halo_only_while_text_is_visible(self):
         import app.subtitles as S

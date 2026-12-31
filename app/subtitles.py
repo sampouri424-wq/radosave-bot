@@ -1834,10 +1834,12 @@ SUBTITLE_LINE_WIDTH = 0.87  # حاشیه ۶.۵٪ در هر طرف
 HORIZONTAL_FONT_OF_HEIGHT = 0.058 * 1.20
 OUTLINE_OF_FONT = 3.0 / 40.0
 SHADOW_OF_FONT = 1.5 / 40.0
-# Owner-approved default: 89.32 px font, 6.71 px outline and 3.3 px shadow on a 1080 px short side.
-DEFAULT_FONT_OF_SHORT_SIDE = 89.32 / 1080.0
-DEFAULT_OUTLINE_OF_SHORT_SIDE = 6.71 / 1080.0
-DEFAULT_SHADOW_OF_SHORT_SIDE = 3.3 / 1080.0
+# Owner request (2026-12-31): 10% larger than the previous default, for every aspect ratio.
+# 98.25 px font, 7.38 px outline and 3.63 px shadow on a 1080 px short side.
+DEFAULT_SUBTITLE_SIZE_SCALE = 1.10
+DEFAULT_FONT_OF_SHORT_SIDE = 89.32 * DEFAULT_SUBTITLE_SIZE_SCALE / 1080.0
+DEFAULT_OUTLINE_OF_SHORT_SIDE = 6.71 * DEFAULT_SUBTITLE_SIZE_SCALE / 1080.0
+DEFAULT_SHADOW_OF_SHORT_SIDE = 3.3 * DEFAULT_SUBTITLE_SIZE_SCALE / 1080.0
 DEFAULT_SUBTITLE_Y = 0.74
 SUBTITLE_RAISE = 0.035
 
@@ -1864,6 +1866,7 @@ def compute_subtitle_layout(width: int, height: int, bands: Optional[list[TextBa
         font = float(max(12.0, round(h * VERTICAL_FONT_OF_HEIGHT, 1)))
     else:
         font = float(max(16, int(round(h * HORIZONTAL_FONT_OF_HEIGHT)))) * 1.05
+    font *= DEFAULT_SUBTITLE_SIZE_SCALE
     outline = font * OUTLINE_OF_FONT
     shadow = font * SHADOW_OF_FONT
     short = min(w, h)

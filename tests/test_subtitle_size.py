@@ -21,8 +21,8 @@ TEXT = {
 
 def previous(w, h):
     if h > w:
-        return float(max(12.0, round(h * 0.04515, 1)))
-    return float(max(16, int(round(h * (0.058 * 1.20))))) * 1.05
+        return 1.10 * float(max(12.0, round(h * 0.04515, 1)))
+    return 1.10 * float(max(16, int(round(h * (0.058 * 1.20))))) * 1.05
 
 
 def style_of(path):
@@ -46,10 +46,11 @@ class SubtitleSize(unittest.TestCase):
     def test_all_sizes_languages_and_styles(self):
         for w, h in SIZES:
             base = S.compute_subtitle_layout(w, h)
-            expected = max(previous(w, h), min(w, h) * 89.32 / 1080)
+            expected = max(previous(w, h), min(w, h) * 89.32 * 1.10 / 1080)
             self.assertGreaterEqual(base.font_size + 1e-6, previous(w, h))
             self.assertAlmostEqual(base.font_size, expected, places=2)
-            self.assertAlmostEqual(base.anchor_y, round(h * .74), delta=1) if h < 2 * w else None
+            anchor = min(round(h * .74), h - int(base.font_size * 1.4))
+            self.assertAlmostEqual(base.anchor_y, anchor, delta=1) if h < 2 * w else None
             for lang, font in (("fa", "sahel"), ("en", "montserrat")):
                 subtitle_target.current.set(lang)
                 for style in subtitle_fonts.STYLES:
@@ -63,7 +64,7 @@ class SubtitleSize(unittest.TestCase):
                         if style in ("default", "karaoke"):
                             self.assertAlmostEqual(float(fields[16]) / expected, 6.71 / 89.32, delta=.003)
                             self.assertGreaterEqual(float(fields[17]) + .011,
-                                                    min(w, h) * 3.3 / 1080)
+                                                    min(w, h) * 3.3 * 1.10 / 1080)
                         else:
                             self.assertEqual((float(fields[16]), float(fields[17])), (0, 0))
                         token = S._font_context.set(subtitle_fonts.resolve(font, style)[0])
@@ -78,19 +79,19 @@ class SubtitleSize(unittest.TestCase):
     def test_reference_and_relative_edits(self):
         for w, h in ((1920, 1080), (1080, 1920)):
             base = S.compute_subtitle_layout(w, h)
-            self.assertAlmostEqual(base.font_size, 89.32)
-            self.assertAlmostEqual(base.outline, 6.71)
-            self.assertAlmostEqual(base.shadow, 3.3)
+            self.assertAlmostEqual(base.font_size, 89.32 * 1.10)
+            self.assertAlmostEqual(base.outline, 6.71 * 1.10)
+            self.assertAlmostEqual(base.shadow, 3.3 * 1.10)
             for style in subtitle_fonts.STYLES:
                 for scale in (.95, 1, 1.05):
                     rec = {"base_layout": base}
                     lay = subtitle_edits.layout_for(rec, {
                         "font_scale": scale, "offset_y": 0, "theme": style, "font": "sahel"})
-                    self.assertAlmostEqual(lay.font_size, 89.32 * scale, delta=.06)
+                    self.assertAlmostEqual(lay.font_size, 89.32 * 1.10 * scale, delta=.06)
                     self.assertEqual(lay.anchor_y, round(h * .74))
                     if style in ("default", "karaoke"):
-                        self.assertAlmostEqual(lay.outline, 6.71 * scale, delta=.01)
-                        self.assertAlmostEqual(lay.shadow, 3.3 * scale, delta=.01)
+                        self.assertAlmostEqual(lay.outline, 6.71 * 1.10 * scale, delta=.01)
+                        self.assertAlmostEqual(lay.shadow, 3.3 * 1.10 * scale, delta=.01)
 
     def test_cover_grows_with_two_lines(self):
         for w, h in ((1920, 1080), (1080, 1920)):
@@ -131,6 +132,40 @@ class SubtitleSize(unittest.TestCase):
                         if l.startswith("Dialogue:") and r"\p1}" not in l:
                             m = re.search(r"pos\(([-0-9.]+),([-0-9.]+)\)", l)
                             self.assertTrue(y < float(m.group(2)) < y + ch)
+
+    def test_long_cues_wrap_then_split_without_shrinking(self):
+        for w, h in ((1920, 1080), (1080, 1920)):
+            for lang, font in (("fa", "sahel"), ("en", "montserrat")):
+                subtitle_target.current.set(lang)
+                for style in subtitle_fonts.STYLES:
+                    with self.subTest(w=w, h=h, lang=lang, style=style):
+                        base = S.compute_subtitle_layout(w, h)
+                        for scale in (.5, .95, 1, 1.05, 1.5, 2):
+                            lay = subtitle_edits.layout_for({"base_layout": base}, {
+                                "font_scale": scale, "offset_y": 0, "theme": style, "font": font})
+                            self.assertAlmostEqual(lay.font_size, 98.252 * scale, delta=.06)
+                            text = " ".join([TEXT[lang]] * 3)
+                            path = self.root / "long.ass"
+                            S.write_ass_file([S.Segment(0, 6, text)], path, w, h, layout=lay)
+                            self.assertNotIn("fscx", path.read_text(encoding="utf-8"))
+                            self.assertNotIn("fscy", path.read_text(encoding="utf-8"))
+                            token = S._font_context.set(subtitle_fonts.resolve(font, style)[0])
+                            try:
+                                build = S._karaoke_cues if style == "karaoke" else S._layout_cues
+                                cues = build([S.Segment(0, 6, text)], lay)
+                                self.assertGreater(len(cues), 1)
+                                self.assertTrue(any(len(lines) == 2 for _, lines in cues))
+                                self.assertEqual(" ".join(" ".join(lines) for _, lines in cues), text)
+                                self.assertAlmostEqual(cues[0][0].start, 0)
+                                self.assertAlmostEqual(cues[-1][0].end, 6)
+                                for i, (cue, lines) in enumerate(cues):
+                                    self.assertLessEqual(len(lines), 2)
+                                    if i:
+                                        self.assertAlmostEqual(cues[i - 1][0].end, cue.start)
+                                    for line in lines:
+                                        self.assertLessEqual(S._text_width_em(line) * lay.font_size, w * .88)
+                            finally:
+                                S._font_context.reset(token)
 
     def test_cli_uses_shared_pipeline_and_keeps_default_font(self):
         args = subtitle_cli.build_parser().parse_args(["--input", "in.mp4", "--out", str(self.root/"out.mp4")])
