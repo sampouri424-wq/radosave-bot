@@ -184,6 +184,14 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("clearcookies", clearcookies_command, filters=~filters.UpdateType.CHANNEL_POSTS))
     app.add_handler(CommandHandler("support", support_command, filters=~filters.UpdateType.CHANNEL_POSTS))
     app.add_handler(CommandHandler("precache", precache_command, filters=~filters.UpdateType.CHANNEL_POSTS))
+    from app import moderation
+    _private_cmds = ~filters.UpdateType.CHANNEL_POSTS
+    app.add_handler(CommandHandler("privacy", moderation.privacy_command, filters=_private_cmds))
+    app.add_handler(CommandHandler("terms", moderation.terms_command, filters=_private_cmds))
+    app.add_handler(CommandHandler("block_url", moderation.block_url_command, filters=_private_cmds))
+    app.add_handler(CommandHandler("unblock_url", moderation.unblock_url_command, filters=_private_cmds))
+    app.add_handler(CommandHandler("ban", moderation.ban_command, filters=_private_cmds))
+    app.add_handler(CommandHandler("unban", moderation.unban_command, filters=_private_cmds))
     # روترها ابتدا پاسخ ادمین به تیکت و پیام کاربر در حالت پشتیبانی را بررسی می‌کنند
     app.add_handler(MessageHandler(filters.Document.ALL & ~filters.UpdateType.CHANNEL_POSTS, route_document_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.UpdateType.CHANNEL_POSTS, route_text_message))

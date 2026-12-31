@@ -28,6 +28,23 @@ logger = logging.getLogger("tg-downloader-bot.security")
 _SETARCHIVE_RE = re.compile(r"^/setarchive(?:@\w+)?\s*$", re.IGNORECASE)
 
 
+# Channels the bot is allowed to stay in: the private Rado Archive and @RadoClub (never posts there).
+ARCHIVE_CHAT_ID = -1005911960638
+
+
+def _is_allowed_channel(chat) -> bool:
+    try:
+        cid = getattr(chat, "id", None)
+        uname = (getattr(chat, "username", None) or "").lower()
+        if cid == ARCHIVE_CHAT_ID or uname == "radoclub":
+            return True
+        from app.handlers import get_archive_channel_id
+        archive = get_archive_channel_id()
+        return archive is not None and cid == archive
+    except Exception:
+        return True  # if unsure, do not leave (never risk leaving the archive)
+
+
 def _chat_type(update) -> str | None:
     chat = getattr(update, "effective_chat", None)
     return getattr(chat, "type", None) if chat is not None else None
@@ -41,7 +58,9 @@ async def private_only_gate(update, context) -> None:
             chat = getattr(mcm, "chat", None)
             ctype = getattr(chat, "type", None)
             status = getattr(getattr(mcm, "new_chat_member", None), "status", None)
-            if ctype in {"group", "supergroup"} and status in {"member", "administrator", "restricted"}:
+            if ctype in {"group", "supergroup", "channel"} and status in {"member", "administrator", "restricted"}:
+                if ctype == "channel" and _is_allowed_channel(chat):
+                    raise ApplicationHandlerStop
                 try:
                     await context.bot.leave_chat(chat.id)
                     logger.info("Left a group the bot was added to (chat type %s).", ctype)
@@ -138,6 +157,17 @@ async def abuse_gate(update, context) -> None:
                 raise ApplicationHandlerStop
         if uid == ADMIN_CHAT_ID:
             return  # owner is never rate limited
+        from app import moderation
+        if moderation.is_banned(uid):
+            if moderation.should_refuse_banned(uid):
+                try:
+                    if query is not None:
+                        await query.answer(moderation.BANNED_TEXT, show_alert=True)
+                    elif msg is not None and _chat_type(update) == "private":
+                        await msg.reply_text(moderation.BANNED_TEXT)
+                except Exception:
+                    pass
+            raise ApplicationHandlerStop
         if not check_rate(uid, "cb" if query is not None else "msg"):
             raise ApplicationHandlerStop
     except ApplicationHandlerStop:

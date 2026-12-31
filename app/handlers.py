@@ -485,6 +485,11 @@ def pinned_extra_entries_safe() -> list:
     except Exception:
         pass
     try:
+        from app import moderation
+        extra += moderation.pinned_entries()
+    except Exception:
+        pass
+    try:
         extra += resume.pinned_entries()
     except Exception:
         pass
@@ -511,6 +516,11 @@ def _build_auto_delete_state_text(entries: list) -> str:
     try:
         from app import subtitle_prefs
         extra = list(extra) + subtitle_prefs.pinned_entries()
+    except Exception:
+        pass
+    try:
+        from app import moderation
+        extra = list(extra) + moderation.pinned_entries()
     except Exception:
         pass
     try:
@@ -592,6 +602,11 @@ async def _read_archive_auto_delete_state(bot):
         try:
             from app import subtitle_prefs
             subtitle_prefs.note_pinned_text(text)
+        except Exception:
+            pass
+        try:
+            from app import moderation
+            moderation.note_pinned_text(text)
         except Exception:
             pass
         return True, _parse_auto_delete_state_text(text)
@@ -1528,6 +1543,16 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not is_supported_platform_url(url):
         logger.info("Unsupported site link from user %s: %s", user_id, url[:120])
         await tg_retry(lambda: message.reply_text(t(lang, "unsupported_site")))
+        return
+
+    from app import moderation
+    if moderation.is_adult_url(url):
+        logger.info("Adult/gore site refused for user %s", user_id)
+        await tg_retry(lambda: message.reply_text(t(lang, "unsupported_site")))
+        return
+    if moderation.is_blocked_url(url):
+        logger.info("Blocked URL refused for user %s", user_id)
+        await tg_retry(lambda: message.reply_text("⛔️ این لینک به درخواست صاحب محتوا یا مدیر ربات مسدود شده و دانلود نمی‌شود."))
         return
 
     if is_spotify_url(url):
@@ -2488,6 +2513,18 @@ async def _process_download(
     quality: str,
     lang: str,
 ) -> None:
+    try:
+        from app import moderation
+        if moderation.is_adult_url(url):
+            logger.info("Adult/gore site refused: %s", url[:120])
+            await safe_edit_message_text(query, t(lang, "unsupported_site"))
+            return
+        if moderation.is_blocked_url(url):
+            logger.info("Blocked URL refused: %s", url[:120])
+            await safe_edit_message_text(query, "⛔️ این لینک به درخواست صاحب محتوا یا مدیر ربات مسدود شده و دانلود نمی‌شود.")
+            return
+    except Exception as exc:
+        logger.warning("Moderation check failed (%s)", type(exc).__name__)
     if media_type == "subtitle":
         sub_user = getattr(getattr(query, "from_user", None), "id", None)
         if not is_authorized(sub_user) or not can_use_subtitles(sub_user):
