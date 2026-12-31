@@ -39,6 +39,10 @@ _dirty = False
 _writer_task: Optional[asyncio.Task] = None
 _last_write = 0.0
 _notified: set = set()
+_notified_order: list = []   # persisted "already told" keys, so a restart never tells again
+NOTIFIED_KEY = "rsifn"
+STALE_SECONDS = 30 * 60
+MAX_NOTIFIED_KEYS = 60
 _check_task: Optional[asyncio.Task] = None
 _previous: dict = {}         # key -> record from an earlier process, not yet notified
 _prev_shutdown: set = set()  # earlier boot ids whose shutdown flush has been seen
@@ -59,7 +63,52 @@ def _archive_id() -> Optional[int]:
 
 
 def _row(r: dict, boot: str) -> list:
-    return [r["user_id"], r["chat_id"], r["lang"], r["message_id"], boot]
+    return [r["user_id"], r["chat_id"], r["lang"], r["message_id"], boot, float(r.get("ts") or 0.0)]
+
+
+def _nkey(r: dict) -> str:
+    return f"{r['user_id']}:{r['chat_id']}:{r.get('message_id') or 0}"
+
+
+def _remember_notified(r: dict) -> None:
+    k = _nkey(r)
+    if k in _notified_order:
+        return
+    _notified_order.append(k)
+    del _notified_order[:-MAX_NOTIFIED_KEYS]
+
+
+def _is_stale(r: dict, now: Optional[float] = None) -> bool:
+    """No timestamp (old format) or older than 30 minutes: never notify."""
+    ts = float(r.get("ts") or 0.0)
+    if ts <= 0:
+        return True
+    return ((now or time.time()) - ts) > STALE_SECONDS
+
+
+def _forbidden_chat(chat_id) -> bool:
+    """Only private user chats (positive ids). Never the archive or any channel/group."""
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return True
+    if cid <= 0:
+        return True
+    aid = _archive_id()
+    return aid is not None and cid == int(aid)
+
+
+def _resume_owns(r: dict) -> bool:
+    """True when the auto-resume module knows this download: it resumes it, already
+    resumed it, or it finished. Those users must not get the interrupted notice."""
+    try:
+        from app import resume
+        for job in list(getattr(resume, "_jobs", {}).values()):
+            if job.get("user_id") == r["user_id"] and job.get("chat_id") == r["chat_id"]:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def writes_frozen() -> bool:
@@ -83,6 +132,8 @@ def extra_entries() -> list:
         if recs:
             out.append({KEY: recs})
         out.append({META_KEY: meta})
+        if _notified_order:
+            out.append({NOTIFIED_KEY: list(_notified_order[-MAX_NOTIFIED_KEYS:])})
         return out
     except Exception:
         return []
@@ -130,6 +181,11 @@ def parse_state(text: Optional[str]) -> tuple:
     for entry in data if isinstance(data, list) else []:
         if isinstance(entry, dict) and isinstance(entry.get(META_KEY), dict):
             meta = entry[META_KEY]
+        if isinstance(entry, dict) and isinstance(entry.get(NOTIFIED_KEY), list):
+            for k in entry[NOTIFIED_KEY]:
+                if isinstance(k, str) and k not in _notified_order:
+                    _notified_order.append(k)
+            del _notified_order[:-MAX_NOTIFIED_KEYS]
         if isinstance(entry, dict) and isinstance(entry.get(KEY), list):
             for rec in entry[KEY]:
                 try:
@@ -139,6 +195,7 @@ def parse_state(text: Optional[str]) -> tuple:
                         "lang": "en" if rec[2] == "en" else "fa",
                         "message_id": int(rec[3]) if rec[3] else None,
                         "boot": str(rec[4]),
+                        "ts": float(rec[5]) if len(rec) > 5 and rec[5] else 0.0,
                     })
                 except Exception:
                     continue
@@ -165,6 +222,7 @@ def start(user_id, chat_id, lang: str, message_id=None, bot=None) -> Optional[in
             "chat_id": int(chat_id),
             "lang": "en" if lang == "en" else "fa",
             "message_id": int(message_id) if isinstance(message_id, int) else None,
+            "ts": time.time(),
         }
         _schedule_write()
         return _next_token
@@ -314,6 +372,9 @@ async def _notify(bot, rec: dict) -> bool:
     from telegram.error import Forbidden, BadRequest, RetryAfter
     text = message_for(rec["lang"])
     chat_id = rec["chat_id"]
+    if _forbidden_chat(chat_id):
+        logger.info("In-flight notice skipped: chat %s is not a private user chat.", chat_id)
+        return True
     if rec.get("message_id"):
         try:
             await bot.edit_message_text(chat_id=chat_id, message_id=rec["message_id"], text=text)
@@ -347,20 +408,37 @@ async def check_interrupted(bot, final: bool = False) -> int:
         return 0
     notified = 0
     changed = False
+    to_send = []
+    now = time.time()
     for key, rec in list(_previous.items()):
         if key in _notified:
             _previous.pop(key, None)
+            changed = True
             continue
         # Wait for the old container's shutdown flush, unless this is the final check (crash).
         if not final and rec["boot"] not in _prev_shutdown:
             continue
-        if await _notify(bot, rec):
-            _notified.add(key)
-            _previous.pop(key, None)
-            notified += 1
-            changed = True
+        _notified.add(key)
+        _previous.pop(key, None)
+        changed = True
+        if _nkey(rec) in _notified_order:
+            logger.info("In-flight notice skipped: user %s was already told about this download.", rec["user_id"])
+            continue
+        if _is_stale(rec, now):
+            logger.info("In-flight notice skipped: stale record for user %s.", rec["user_id"])
+            continue
+        if _forbidden_chat(rec["chat_id"]) or _resume_owns(rec):
+            logger.info("In-flight notice skipped for user %s (channel/archive chat or handled by auto-resume).", rec["user_id"])
+            continue
+        _remember_notified(rec)
+        to_send.append(rec)
     if changed:
+        # Persist the removal and the "already told" marker BEFORE sending, so a crash,
+        # restart or re-read of the stored state can never send the notice again.
         await write_state(bot)
+    for rec in to_send:
+        if await _notify(bot, rec):
+            notified += 1
     if notified:
         logger.info("Notified %d user(s) whose download was interrupted by a restart.", notified)
     return notified

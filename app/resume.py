@@ -81,6 +81,15 @@ def message_resumed(lang: str, media_type: str = "") -> str:
     return MSG_RESUMED_EN if lang == "en" else MSG_RESUMED_FA
 
 
+def _private_chat(chat_id) -> bool:
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return False
+    aid = _archive_id()
+    return cid > 0 and (aid is None or cid != int(aid))
+
+
 def message_failed(lang: str) -> str:
     return MSG_FAILED_EN if lang == "en" else MSG_FAILED_FA
 
@@ -679,7 +688,9 @@ async def _run_resumed(bot, rec: dict) -> None:
         logger.warning("Resume: resumed job %s failed (%s: %s)", rec["id"], type(exc).__name__, str(exc)[:150])
         if not rec.get("delivered") and rec.get("status") not in ("done",):
             rec["status"] = "failed"
-            await _tell(bot, rec, message_failed(rec["lang"]))
+            # This job was already resumed (the user got the "resumed" message), so the
+            # interrupted notice is not sent again.
+            rec["fail_notified"] = True
             rec["status"] = "notified"
     finally:
         if rec.get("status") == "running" and rec.get("boot") == BOOT_ID and not _shutting_down:
@@ -717,7 +728,17 @@ async def resume_interrupted(bot, final: bool = False) -> int:
         resumes = int(rec.get("resumes", 0))
         if age > MAX_AGE_SECONDS or resumes >= MAX_RESUMES:
             rec["status"] = "notified"
-            await _tell(bot, rec, message_failed(rec["lang"]))
+            rec["updated"] = now
+            # Stale jobs (older than 30 minutes) and jobs that were already resumed are
+            # dropped silently: the "interrupted" notice is sent at most once per job.
+            if age > MAX_AGE_SECONDS or resumes >= 1 or rec.get("delivered") or rec.get("fail_notified"):
+                logger.info("Resume: job %s dropped without notice (age %.0fs, resumes %d).", rec["id"], age, resumes)
+                await save(bot)
+                continue
+            rec["fail_notified"] = True
+            await save(bot)  # persist before sending so a restart cannot repeat it
+            if _private_chat(rec.get("chat_id")):
+                await _tell(bot, rec, message_failed(rec["lang"]))
             logger.info("Resume: job %s not resumed (age %.0fs, resumes %d); user told.", rec["id"], age, resumes)
             continue
         rec["resumes"] = resumes + 1
@@ -763,14 +784,25 @@ async def _notify_legacy(bot) -> None:
         from app import inflight
         prev = list(getattr(inflight, "_previous", {}).items())
         known = {(r.get("user_id"), r.get("chat_id"), r.get("message_id")) for r in _jobs.values()}
+        send = []
         for key, rec in prev:
             if key in inflight._notified:
+                inflight._previous.pop(key, None)
                 continue
+            inflight._notified.add(key)
+            inflight._previous.pop(key, None)
             if (rec["user_id"], rec["chat_id"], rec.get("message_id")) in known:
-                inflight._notified.add(key)
                 continue
-            if await inflight._notify(bot, rec):
-                inflight._notified.add(key)
+            if inflight._nkey(rec) in inflight._notified_order:
+                continue
+            if inflight._is_stale(rec) or inflight._forbidden_chat(rec["chat_id"]) or inflight._resume_owns(rec):
+                continue
+            inflight._remember_notified(rec)
+            send.append(rec)
+        # Remove the entries from the stored state before sending (never re-sent later).
+        await inflight.write_state(bot)
+        for rec in send:
+            await inflight._notify(bot, rec)
     except Exception as exc:
         logger.info("Resume: legacy notice skipped (%s)", type(exc).__name__)
 

@@ -64,6 +64,7 @@ class FakeBot:
 def reset():
     F._records.clear()
     F._notified.clear()
+    F._notified_order.clear()
     F._previous.clear()
     F._prev_shutdown.clear()
     F._frozen = False
@@ -100,7 +101,7 @@ class InflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(F.start("bad", object(), "fa"))
 
     async def test_notify_previous_boot_once_by_editing_status(self):
-        old = H.AUTO_DELETE_STATE_HEADER + '\n[[100,5,123],{"rsif":[[1,100,"fa",7,"oldboot"],[2,200,"en",8,"oldboot"]]}]'
+        old = H.AUTO_DELETE_STATE_HEADER + '\n[[100,5,123],{"rsif":[[1,100,"fa",7,"oldboot",1798729527],[2,200,"en",8,"oldboot",1798729527]]}]'
         bot = FakeBot(old)
         H._AUTO_DELETE_PENDING[(100, 5)] = 123
         n = await F.check_interrupted(bot, final=True)
@@ -120,13 +121,13 @@ class InflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.edits, [])
 
     async def test_edit_failure_falls_back_to_new_message(self):
-        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot"]]}]')
+        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot",1798729527]]}]')
         bot.fail_edit = BadRequest("Message to edit not found")
         self.assertEqual(await F.check_interrupted(bot, final=True), 1)
         self.assertEqual(bot.sent, [(100, F.MSG_FA)])
 
     async def test_blocked_user_handled(self):
-        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"en",7,"oldboot"]]}]')
+        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"en",7,"oldboot",1798729527]]}]')
         bot.fail_edit = Forbidden("bot was blocked by the user")
         self.assertEqual(await F.check_interrupted(bot, final=True), 1)
         self.assertEqual(bot.sent, [])
@@ -154,7 +155,7 @@ class RestoreRegressionTests(unittest.IsolatedAsyncioTestCase):
         H._runtime_archive_channel_id = self.old_runtime
 
     async def test_restore_rewrite_keeps_previous_record_and_user_is_notified(self):
-        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot"]]},{"rsifm":{"w":"oldboot","sd":"oldboot"}}]')
+        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot",1798729527]]},{"rsifm":{"w":"oldboot","sd":"oldboot"}}]')
         await H.restore_pending_auto_deletes(bot)
         self.assertIn("oldboot", bot.pinned_text)
         tok = F.start(5, 500, "fa", 3)
@@ -168,7 +169,7 @@ class RestoreRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("oldboot", bot.pinned_text)
 
     async def test_overlap_uses_latest_old_list_and_waits_for_shutdown(self):
-        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot"]]},{"rsifm":{"w":"oldboot"}}]')
+        bot = FakeBot(H.AUTO_DELETE_STATE_HEADER + '\n[{"rsif":[[1,100,"fa",7,"oldboot",1798729527]]},{"rsifm":{"w":"oldboot"}}]')
         await H.restore_pending_auto_deletes(bot)
         self.assertEqual(await F.check_interrupted(bot), 0)
         bot.pinned_text = H.AUTO_DELETE_STATE_HEADER + '\n[{"rsifm":{"w":"oldboot","sd":"oldboot"}}]'

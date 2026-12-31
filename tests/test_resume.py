@@ -293,7 +293,8 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         await self._restart_and_resume()
         self.assertEqual(self.runs, [])
         texts = [t for _, _, t in self.store.user_msgs]
-        self.assertTrue(any("دوباره بفرست" in t for t in texts), texts)
+        # A job that was already resumed is dropped silently (notice at most once per job).
+        self.assertFalse(any("دوباره بفرست" in t for t in texts), texts)
 
     async def test_graceful_shutdown_marks_resume(self):
         await self._crash_keep_running("https://example.com/v", "audio", "audio")
