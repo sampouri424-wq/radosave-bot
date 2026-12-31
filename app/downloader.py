@@ -2106,6 +2106,28 @@ def _requested_height_cap(quality: str) -> Optional[int]:
 
 
 _YT_QUALITY_CACHE: dict = {}
+# مدت ویدیوهای یوتیوب (ثانیه) که هنگام جست‌وجوی کیفیت از متادیتا به دست آمده: vid -> (زمان، مدت)
+_YT_DURATION_CACHE: dict = {}
+_YT_DURATION_HINT = threading.local()   # vid در حال جست‌وجو در همین ترد
+
+
+def _note_youtube_duration(vid, seconds) -> None:
+    try:
+        seconds = float(seconds or 0)
+    except (TypeError, ValueError):
+        return
+    if not vid or seconds <= 0:
+        return
+    with _YT_LOOKUP_LOCK:
+        if len(_YT_DURATION_CACHE) >= 500:
+            _YT_DURATION_CACHE.clear()
+        _YT_DURATION_CACHE[vid] = (time.time(), seconds)
+
+
+def _hint_duration(seconds) -> None:
+    vid = getattr(_YT_DURATION_HINT, "vid", None)
+    if vid:
+        _note_youtube_duration(vid, seconds)
 _YT_QUALITY_CACHE_TTL = 1800.0
 _YT_QUALITY_TIMEOUT = float(os.getenv("YT_QUALITY_TIMEOUT", "4"))
 YT_DEFAULT_HEIGHTS = [240, 360, 480, 720, 1080]
@@ -2120,6 +2142,7 @@ def _heights_from_invidious(data: dict) -> tuple[list, dict]:
         duration = int(data.get("lengthSeconds") or 0)
     except (TypeError, ValueError):
         duration = 0
+    _hint_duration(duration)
     streams = list(data.get("adaptiveFormats") or []) + list(data.get("formatStreams") or [])
     audio_br = 0
     for f in streams:
@@ -2157,6 +2180,9 @@ def _qualities_from_watch_page(vid: str, timeout: float) -> list:
     )
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
         page = resp.read().decode("utf-8", "replace")
+    m = re.search(r'"lengthSeconds"\s*:\s*"(\d+)"', page)
+    if m:
+        _hint_duration(m.group(1))
     heights = set()
     for label in re.findall(r'"qualityLabel"\s*:\s*"(\d+)p', page):
         heights.add(int(label))
@@ -2247,6 +2273,7 @@ def _qualities_from_piped(api: str, vid: str, timeout: float = 8) -> tuple[list,
     host = (urllib.parse.urlsplit(api).hostname or "").lower()
     known = {(urllib.parse.urlsplit(a).hostname or "").lower() for a in _YT_LOOKUP_PIPED}
     data = _lookup_json(f"{api}/streams/{vid}", timeout, known & {host})
+    _hint_duration(data.get("duration"))
     heights = set()
     for f in data.get("videoStreams") or []:
         if not isinstance(f, dict):
@@ -2279,6 +2306,7 @@ def _qualities_from_ytdlp(vid: str, client: str = "default") -> tuple[list, dict
         opts = _with_pot_logger(opts)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False, process=False)
+    _hint_duration((info or {}).get("duration"))
     heights = set()
     for f in (info or {}).get("formats") or []:
         if not isinstance(f, dict) or f.get("has_drm") or f.get("vcodec") in (None, "none"):
@@ -2360,6 +2388,7 @@ def _start_youtube_lookup(vid: str):
         next_tier_at = [0.0, 0.6, 2.0]
 
         def run(source, label, fn):
+            _YT_DURATION_HINT.vid = vid
             try:
                 heights, sizes = fn()
                 results.put((source, label, heights, sizes, None))
@@ -3754,3 +3783,81 @@ def download_audio(url: str, output_dir: Path, as_voice: bool, user_id: Optional
         raise
     _capture_finish(output_dir, url, (result[1] if isinstance(result, tuple) and len(result) > 1 else "") or "")
     return result
+
+
+def youtube_cached_duration(url: str) -> Optional[float]:
+    vid = youtube_video_id(url) if is_youtube_url(url) else None
+    if not vid:
+        return None
+    with _YT_LOOKUP_LOCK:
+        item = _YT_DURATION_CACHE.get(vid)
+    if item and time.time() - item[0] < _YT_QUALITY_CACHE_TTL:
+        return float(item[1])
+    return None
+
+
+def _duration_via_cobalt(url: str) -> Optional[float]:
+    """مدت ویدیو از پاسخ متادیتای Cobalt (بدون دانلود فایل)."""
+    for api in _cobalt_ranked_apis()[:2]:
+        try:
+            data = _cobalt_request(api, {"url": url, "downloadMode": "auto"})
+        except Exception:
+            continue
+        text = " ".join(str(data.get(k) or "") for k in ("filename", "title"))
+        m = re.search(r"\((\d{1,2}):(\d{2})(?::(\d{2}))?\)", text)
+        if m:
+            a, b, c = m.groups()
+            return int(a) * 3600 + int(b) * 60 + int(c) if c else int(a) * 60 + int(b)
+    return None
+
+
+def subtitle_source_info(url: str, timeout: float = 12.0) -> dict:
+    """مدت (ثانیه) و کیفیت‌های موجود یک لینک، فقط از متادیتا و قبل از دانلود.
+    خروجی: {"duration": float|None, "heights": list}. هرگز استثنا نمی‌دهد."""
+    out: dict = {"duration": None, "heights": []}
+    try:
+        if is_youtube_url(url):
+            res = youtube_available_qualities(url, timeout=timeout)
+            if res.get("source") != "default":
+                out["heights"] = list(res.get("heights") or [])
+            dur = youtube_cached_duration(url)
+            if not dur:
+                vid = youtube_video_id(url)
+                if vid:
+                    _YT_DURATION_HINT.vid = vid
+                    try:
+                        _qualities_from_ytdlp(vid)
+                    except Exception:
+                        pass
+                    finally:
+                        _YT_DURATION_HINT.vid = None
+                    dur = youtube_cached_duration(url)
+            if not dur:
+                dur = _duration_via_cobalt(url)
+                if dur:
+                    _note_youtube_duration(youtube_video_id(url), dur)
+            out["duration"] = dur
+            return out
+        # سایت‌های دیگر: فقط متادیتای yt-dlp (بدون دانلود)
+        opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+                "socket_timeout": 8, "retries": 0, "extractor_retries": 0, "ignore_no_formats_error": True}
+        try:
+            _apply_common_opts(opts, None)
+        except Exception:
+            pass
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False, process=False) or {}
+        if info.get("entries"):
+            info = next((e for e in info["entries"] if e), info)
+        if info.get("duration"):
+            out["duration"] = float(info["duration"])
+        hs = set()
+        for f in info.get("formats") or []:
+            if isinstance(f, dict) and f.get("vcodec") not in (None, "none"):
+                h = _fmt_short_side(f)
+                if h:
+                    hs.add(int(h))
+        out["heights"] = sorted(hs)
+    except Exception as exc:
+        logger.info("Subtitle metadata lookup failed for %s: %s", url, type(exc).__name__)
+    return out

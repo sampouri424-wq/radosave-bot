@@ -134,7 +134,7 @@ class EnglishSubtitles(unittest.TestCase):
 
     def test_limits_are_shared_because_both_tools_use_subtitle_jobs(self):
         from app import subtitle_limits as limits
-        self.assertEqual(limits.MAX_DURATION_SECONDS, 180)
+        self.assertEqual(limits.MAX_DURATION_SECONDS, 600)
         self.assertEqual(limits.DAILY_CAP, 6)
         self.assertNotIn("فارسی", limits.TOO_LONG)
         self.assertNotIn("فارسی", limits.DAILY_LIMIT)

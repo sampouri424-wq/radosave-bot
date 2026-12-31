@@ -44,10 +44,10 @@ STAGE_TIMEOUTS = {
     "transcribe": 180.0,
     "translate": 180.0,
     "detect": 180.0,
-    "burn": 180.0,
+    "burn": 300.0,
     "processing": 300.0,
     "compress": 300.0,
-    "subtitling": 240.0,
+    "subtitling": 360.0,
     "uploading": 420.0,
 }
 # Stages where the job waits for the user or the queue: never treated as stuck.

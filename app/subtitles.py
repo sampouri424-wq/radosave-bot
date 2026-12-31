@@ -155,7 +155,7 @@ def extract_audio_mp3(video_path: Path, out_mp3: Path, work_dir: Path) -> float:
     """استخراج صدای مونو 16kHz 32kbps روی دیسک و برگرداندن مدت‌زمان به ثانیه."""
     _check_abort(work_dir)
     cmd = [
-        "ffmpeg", "-y", "-i", str(video_path),
+        "ffmpeg", "-y", "-threads", "2", "-i", str(video_path),
         "-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000",
         "-c:a", "libmp3lame", "-b:a", "32k",
         str(out_mp3),
@@ -2400,7 +2400,8 @@ def _read_ass_segments(ass_path: Path) -> list[Segment]:
     return out
 
 
-BURN_STALL_SECONDS = 180.0
+# Killed only when ffmpeg reports no progress (out_time) at all; generous for videos up to 10 minutes
+BURN_STALL_SECONDS = float(os.getenv("SUBTITLE_BURN_STALL_SECONDS", "300"))
 
 
 _cover_temp_files = contextvars.ContextVar("subtitle_cover_temp_files", default=None)

@@ -570,13 +570,27 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
                     except RuntimeError:
                         pass
 
-            fut = asyncio.ensure_future(asyncio.to_thread(render, rec, work, style, segments, progress))
+            from app import subtitle_limits
+            edit_slot = subtitle_limits.BurnSlot(user_id)
+            await edit_slot.__aenter__()
+            try:
+                subtitle_limits.release_memory()
+                if not await subtitle_limits.wait_for_memory_room():
+                    await _set_status(status, subtitle_limits.MEMORY_FULL_MESSAGE)
+                    await edit_slot.__aexit__(None, None, None)
+                    return
+                fut = asyncio.ensure_future(asyncio.to_thread(render, rec, work, style, segments, progress))
+            except BaseException:
+                await edit_slot.__aexit__(None, None, None)
+                raise
             try:
                 out = await asyncio.shield(fut)
             except asyncio.CancelledError:
                 await asyncio.gather(fut, return_exceptions=True)
                 raise
             finally:
+                await edit_slot.__aexit__(None, None, None)
+                subtitle_limits.release_memory()
                 await asyncio.sleep(0)
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)

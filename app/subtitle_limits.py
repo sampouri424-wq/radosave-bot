@@ -3,7 +3,7 @@
 The admin is unlimited. Everyone else gets:
 - one subtitle job at a time (the existing per-user download slot),
 - at most one subtitle burn at a time, with later jobs queued,
-- videos longer than 3 minutes rejected,
+- videos longer than 10 minutes rejected,
 - at most 6 subtitle jobs per UTC day.
 """
 from __future__ import annotations
@@ -19,11 +19,11 @@ from app.config import ADMIN_CHAT_ID, DATA_DIR
 
 logger = logging.getLogger("tg-downloader-bot.subtitle-limits")
 
-MAX_DURATION_SECONDS = 3 * 60
+MAX_DURATION_SECONDS = 10 * 60
 DAILY_CAP = 6
 
 TOO_LONG = (
-    "⏱ این ویدیو بیشتر از ۳ دقیقه‌ست. برای زیرنویس، ویدیوی حداکثر ۳ دقیقه‌ای بفرست."
+    "⏱ این ویدیو بیشتر از ۱۰ دقیقه‌ست. برای زیرنویس، ویدیوی حداکثر ۱۰ دقیقه‌ای بفرست."
 )
 DAILY_LIMIT = (
     "⛔️ سهمیه امروزت برای زیرنویس تموم شده (۶ بار در روز). فردا دوباره امتحان کن."
@@ -96,6 +96,18 @@ def note_started(user_id) -> None:
     _save()
 
 
+def refund_started(user_id) -> None:
+    """سهمیه‌ی روزانه‌ی کاری که به‌خاطر طول ویدیو رد شد برگردانده می‌شود."""
+    if is_admin(user_id) or not user_id:
+        return
+    _load()
+    users = _daily.get(_today(), {})
+    key = str(user_id)
+    if int(users.get(key, 0)) > 0:
+        users[key] = int(users[key]) - 1
+        _save()
+
+
 def too_long(user_id, duration) -> bool:
     if is_admin(user_id):
         return False
@@ -127,8 +139,7 @@ class BurnSlot:
         self.admin = is_admin(user_id)
 
     async def __aenter__(self):
-        if self.admin:
-            return self
+        # Only one burn at a time in the whole bot (admin included) to stay within 512 MB.
         lock = _lock()
         if lock.locked():
             _waiting.append(id(self))
@@ -151,3 +162,61 @@ class BurnSlot:
             self.acquired = False
             _lock().release()
         return False
+
+
+MEMORY_WAIT_MESSAGE = "⏳ حافظه‌ی سرور الان پره؛ کارت توی صف می‌مونه و به‌محض آزاد شدن حافظه خودکار شروع می‌شه."
+MEMORY_FULL_MESSAGE = "⚠️ حافظه‌ی سرور الان برای ساخت این زیرنویس کافی نیست. لطفاً چند دقیقه‌ی دیگه دوباره امتحان کن."
+
+
+def memory_ratio():
+    """Share of the memory limit in use, not counting reclaimable file cache
+    (a large downloaded video sitting in the page cache is not real pressure)."""
+    try:
+        from app import selfheal
+        usage, limit = selfheal.memory_usage()
+        inactive_file = 0
+        for stat_path in ("/sys/fs/cgroup/memory.stat", "/sys/fs/cgroup/memory/memory.stat"):
+            try:
+                for line in Path(stat_path).read_text().splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0] in ("inactive_file", "total_inactive_file"):
+                        inactive_file = int(parts[1])
+                        break
+                break
+            except Exception:
+                continue
+        if limit:
+            return max(0, usage - inactive_file) / limit
+    except Exception:
+        pass
+    return 0.0
+
+
+async def wait_for_memory_room(notify=None, threshold: float = 0.80, max_wait: float = 180.0) -> bool:
+    """If memory is close to the limit, wait for it to free up instead of crashing."""
+    import gc
+    ratio = memory_ratio()
+    if ratio < threshold:
+        return True
+    gc.collect()
+    if notify is not None:
+        try:
+            await notify(MEMORY_WAIT_MESSAGE)
+        except Exception:
+            pass
+    waited = 0.0
+    while waited < max_wait:
+        await asyncio.sleep(3.0)
+        waited += 3.0
+        gc.collect()
+        if memory_ratio() < threshold:
+            logger.info("Subtitle memory wait ended after %.0fs", waited)
+            return True
+    logger.warning("Subtitle memory still high after %.0fs wait", waited)
+    return False
+
+
+def release_memory() -> None:
+    import gc
+    gc.collect()
+

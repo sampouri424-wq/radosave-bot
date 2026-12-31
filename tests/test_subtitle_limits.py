@@ -34,9 +34,13 @@ class SubtitleLimits(unittest.TestCase):
 
     def test_duration_and_daily_cap_skip_admin(self):
         user = 424242
+        self.assertEqual(limits.MAX_DURATION_SECONDS, 600)
+        self.assertIn("۱۰ دقیقه", limits.TOO_LONG)
+        self.assertNotIn("۳ دقیقه", limits.TOO_LONG)
         self.assertFalse(limits.too_long(user, 180))
-        self.assertTrue(limits.too_long(user, 181))
-        self.assertFalse(limits.too_long(config.ADMIN_CHAT_ID, 600))
+        self.assertFalse(limits.too_long(user, 600))
+        self.assertTrue(limits.too_long(user, 601))
+        self.assertFalse(limits.too_long(config.ADMIN_CHAT_ID, 3600))
         for _ in range(limits.DAILY_CAP):
             self.assertFalse(limits.daily_exceeded(user))
             limits.note_started(user)
@@ -57,12 +61,16 @@ class SubtitleLimits(unittest.TestCase):
             await asyncio.sleep(0.05)
             self.assertFalse(task.done())
             self.assertEqual(seen, ["⏳ در صف ساخت زیرنویس هستی. نفر ۱ در صف."])
+            # Only one burn at a time in the whole bot, admin included (512 MB server).
             admin = limits.BurnSlot(config.ADMIN_CHAT_ID)
-            await admin.__aenter__()
-            await admin.__aexit__(None, None, None)
+            admin_task = asyncio.create_task(admin.__aenter__())
+            await asyncio.sleep(0.05)
+            self.assertFalse(admin_task.done())
             await first.__aexit__(None, None, None)
             await asyncio.wait_for(task, 1)
             await second.__aexit__(None, None, None)
+            await asyncio.wait_for(admin_task, 1)
+            await admin.__aexit__(None, None, None)
         asyncio.run(run())
 
 

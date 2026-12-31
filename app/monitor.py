@@ -216,6 +216,8 @@ def _user_cancelled_request() -> bool:
 
 def classify_failure(exc: Optional[BaseException], reason_key: str = "") -> tuple[str, str]:
     """Returns (category, error_key). category in {"user", "limited", "error"}."""
+    if reason_key == "memory_full":
+        return "limited", "memory_full"
     if reason_key == "still_too_large":
         return "limited", "still_too_large"
     if exc is None:
@@ -466,6 +468,16 @@ class RequestMonitor:
             _spawn(_send_ticket(self.bot, "failure", (self.platform, error_key), self._info(reason)))
         except Exception as exc2:
             logger.debug("monitor failure report failed: %s", exc2)
+
+    def mark_rejected(self, reason_key: str = "rejected") -> None:
+        """درخواست به‌درستی و با پیام روشن رد شد (مثلاً ویدیوی بلندتر از سقف زیرنویس).
+        خطا نیست: outcome=rejected ثبت می‌شود و تیکت خطا فرستاده نمی‌شود."""
+        try:
+            self.outcome = "rejected"
+            self.failure_reported = True
+            self.reject_reason = reason_key
+        except Exception:
+            pass
 
     def finish(self, success: bool) -> None:
         try:

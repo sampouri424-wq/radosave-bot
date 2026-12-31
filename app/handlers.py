@@ -2954,6 +2954,37 @@ async def _process_download_inner(
                             await tg_file.download_to_drive(custom_path=str(raw_video))
                             file_path, title = raw_video, "video"
                         else:
+                            from app import subtitle_limits
+                            from app.downloader import subtitle_source_info
+                            # مدت و کیفیت‌ها را قبل از دانلود از متادیتا می‌گیریم: ویدیوی بلند کاربر عادی
+                            # همین‌جا رد می‌شود، نه بعد از چند دقیقه دانلود.
+                            sub_info = {"duration": None, "heights": []}
+                            try:
+                                sub_info = await asyncio.wait_for(
+                                    asyncio.to_thread(subtitle_source_info, url), timeout=25)
+                            except Exception as exc:
+                                logger.info("Subtitle pre-download metadata unavailable for %s: %s", url, type(exc).__name__)
+                            pre_duration = sub_info.get("duration")
+                            if pre_duration:
+                                request_monitor.safe(monitor, "set_duration", pre_duration)
+                            if subtitle_limits.too_long(req_user_id, pre_duration):
+                                logger.info(
+                                    "Subtitle job rejected before download: video is %.0fs (> %ds) for user %s: %s",
+                                    float(pre_duration), subtitle_limits.MAX_DURATION_SECONDS, req_user_id, url,
+                                )
+                                if picker is not None and not picker.selected:
+                                    # منوی انتخاب فونت هنگام بسته‌شدن پاک می‌شود؛ پیام رد جدا فرستاده می‌شود
+                                    try:
+                                        await context.bot.send_message(chat_id=chat_id, text=subtitle_limits.TOO_LONG)
+                                    except TelegramError:
+                                        await safe_edit_message_text(query, subtitle_limits.TOO_LONG)
+                                else:
+                                    await safe_edit_message_text(query, subtitle_limits.TOO_LONG)
+                                subtitle_limits.refund_started(req_user_id)
+                                request_monitor.safe(monitor, "mark_rejected", "too_long")
+                                shutil.rmtree(tmp_dir, ignore_errors=True)
+                                return
+                            # کیفیت اصلی منبع حفظ می‌شود (بدون کاهش کیفیت)
                             result = await asyncio.to_thread(
                                 download_video, url, tmp_dir, "best", req_user_id
                             )
@@ -3005,11 +3036,18 @@ async def _process_download_inner(
                     if not items or items[0].kind == "photo":
                         raise SubtitleError("Post contains only photos, no video to subtitle", reason="no_audio")
                     file_path, title = items[0].path, result.title
+                from app import subtitle_limits
+                subtitle_limits.release_memory()
                 src_meta = await asyncio.to_thread(probe_media, file_path)
                 request_monitor.safe(monitor, "set_duration", src_meta.get("duration"))
-                from app import subtitle_limits
                 if subtitle_limits.too_long(req_user_id, src_meta.get("duration")):
+                    logger.info(
+                        "Subtitle job rejected after download: video is %ss (> %ds) for user %s: %s",
+                        src_meta.get("duration"), subtitle_limits.MAX_DURATION_SECONDS, req_user_id, url,
+                    )
                     await safe_edit_message_text(query, subtitle_limits.TOO_LONG)
+                    subtitle_limits.refund_started(req_user_id)
+                    request_monitor.safe(monitor, "mark_rejected", "too_long")
                     shutil.rmtree(tmp_dir, ignore_errors=True)
                     return
                 request_monitor.safe(monitor, "set_size", file_path.stat().st_size)
@@ -3115,6 +3153,13 @@ async def _process_download_inner(
                             await safe_edit_message_text(query, text)
                         burn_slot = subtitle_limits.BurnSlot(req_user_id, _notify_queue)
                         await burn_slot.__aenter__()
+                        subtitle_limits.release_memory()
+                        if not await subtitle_limits.wait_for_memory_room(_notify_queue):
+                            await burn_slot.__aexit__(None, None, None)
+                            await safe_edit_message_text(query, subtitle_limits.MEMORY_FULL_MESSAGE)
+                            request_monitor.safe(monitor, "report_failure", None, "memory_full", "حافظه‌ی سرور برای ساخت زیرنویس کافی نبود")
+                            shutil.rmtree(tmp_dir, ignore_errors=True)
+                            return
                         finishing = asyncio.ensure_future(asyncio.to_thread(
                             finish_video_subtitles, prepared_res["prepared"],
                             on_progress=_on_sub_progress, appearance=appearance,
@@ -3140,6 +3185,13 @@ async def _process_download_inner(
                             await safe_edit_message_text(query, text)
                         burn_slot = subtitle_limits.BurnSlot(req_user_id, _notify_queue_resume)
                         await burn_slot.__aenter__()
+                        subtitle_limits.release_memory()
+                        if not await subtitle_limits.wait_for_memory_room(_notify_queue_resume):
+                            await burn_slot.__aexit__(None, None, None)
+                            await safe_edit_message_text(query, subtitle_limits.MEMORY_FULL_MESSAGE)
+                            request_monitor.safe(monitor, "report_failure", None, "memory_full", "حافظه‌ی سرور برای ساخت زیرنویس کافی نبود")
+                            shutil.rmtree(tmp_dir, ignore_errors=True)
+                            return
                         try:
                             if saved_prepared:
                                 from app.subtitles import finish_video_subtitles
@@ -3410,6 +3462,7 @@ async def _process_download_inner(
         from app import subtitle_picker
         if isinstance(exc, subtitle_picker.PickerCancelled):
             await safe_edit_message_text(query, str(exc))
+            request_monitor.safe(monitor, "mark_rejected", "cancelled")
             return
         if not queue_ok:
             request_monitor.safe(monitor, "report_failure", exc)
