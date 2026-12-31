@@ -18,7 +18,7 @@
 
 3. چسباندن زیرنویس:
    - خروجی ASS با فونت Vazirmatn Bold و شکل‌دهی صحیح راست‌به‌چپ (libass + HarfBuzz).
-   - رمزگذاری باکیفیت libx264 -preset veryfast -crf 20 و سقف وضوح 720p (ضلع کوتاه) برای متن واضح.
+   - رمزگذاری باکیفیت libx264 -preset superfast -crf 20 و سقف وضوح 720p (ضلع کوتاه) برای متن واضح.
 """
 from __future__ import annotations
 
@@ -2374,7 +2374,7 @@ def burn_subtitles(
             "-threads", "2",
             "-i", str(video_path),
             "-vf", vf,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:v", "libx264", "-preset", "superfast", "-crf", "20",
             "-x264-params", "rc-lookahead=5:ref=1:sync-lookahead=0",
             "-filter_threads", "2",
             "-pix_fmt", "yuv420p",
