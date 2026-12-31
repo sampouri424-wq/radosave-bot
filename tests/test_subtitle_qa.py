@@ -629,7 +629,10 @@ class ButtonsQA(Temp):
                 u = self.update(data_)
                 asyncio.run(E.handle_callback(u, ctx, self.admin, "fa"))
                 u.callback_query.answer.assert_awaited_once()
-                self.assertEqual(u.callback_query.answer.call_args.args[0], E.EXPIRED)
+                if data_.startswith("subedit:finish:"):
+                    self.assertEqual(u.callback_query.answer.call_args.args[0], "✅ ویرایش تمام شد")
+                else:
+                    self.assertEqual(u.callback_query.answer.call_args.args[0], E.EXPIRED)
             rr.assert_not_awaited()
 
     def test_unrelated_edit_keeps_automatic_caption_centering(self):

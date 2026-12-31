@@ -33,6 +33,7 @@ DENIED = "⛔️ ابزار «اضافه کردن زیرنویس فارسی به
 _lock = threading.RLock()
 _sessions: dict = {}
 _waiting: dict = {}
+_finished: dict = {}
 
 
 def clear_mode(user_id) -> None:
@@ -127,6 +128,7 @@ def keyboard(rec: dict) -> InlineKeyboardMarkup:
         [b(f"🌑 هاله مشکی: {halo}", "halo")],
         [b("🎨 استایل", "style"), b("🔤 فونت", "font")],
         [b("✏️ تغییر یا ویرایش", "edit")],
+        [b("✅ پایان", "finish")],
     ])
 
 
@@ -671,6 +673,7 @@ async def handle_callback(update, context, user_id, lang) -> None:
             "back": "برگشت به ویرایش زیرنویس",
             "edit": "تغییر یا ویرایش زیرنویس",
             "cancel": "ویرایش لغو شد",
+            "finish": "✅ ویرایش تمام شد",
         }
         if action.startswith("font_") and action[5:] in subtitle_fonts.FONTS:
             return f"✅ {subtitle_fonts.FONTS[action[5:]]['label']} انتخاب شد"
@@ -707,6 +710,70 @@ async def handle_callback(update, context, user_id, lang) -> None:
             await wrapped.callback_query.answer()
 
 
+async def _finish_editing(update, context, user_id, lang, token: str) -> None:
+    """Close the subtitle editor and return to the user's main dashboard."""
+    from app import handlers as h
+    from app.subtitle_picker import dismiss_message, is_photo
+    from app.support import clear_support_state
+
+    query = update.callback_query
+    message = getattr(query, "message", None)
+    chat_id = getattr(message, "chat_id", None)
+    if chat_id is None:
+        chat_id = user_id
+    if chat_id != user_id:
+        await h._safe_answer_query(query, EXPIRED, show_alert=True)
+        return
+
+    stale = False
+    duplicate = False
+    with _lock:
+        rec = _sessions.get(user_id)
+        if rec is not None and rec["token"] != token:
+            rec = None
+            stale = True
+        elif rec is not None:
+            clear(user_id)
+        elif _finished.get(user_id) == token:
+            duplicate = True
+
+        if not stale and not duplicate:
+            h.clear_subtitle_mode(user_id)
+            clear_mode(user_id)
+            clear_support_state(context)
+            h._awaiting_cookies.discard(user_id)
+            pending = h.flow_store.get_pending(user_id)
+            if pending is not None and pending.media_type == "subtitle":
+                h.flow_store.pop_pending(user_id)
+        if not stale:
+            _finished.pop(user_id, None)
+            _finished[user_id] = token
+            while len(_finished) > 1000:
+                _finished.pop(next(iter(_finished)))
+
+    await h._safe_answer_query(query)
+    if duplicate:
+        mid = h._msg_id(message)
+        if mid:
+            await dismiss_message(context.bot, chat_id, mid, photo=is_photo(message))
+        return
+
+    try:
+        if rec is not None:
+            await dismiss_menus(context, chat_id, rec, message)
+        else:
+            mid = h._msg_id(message)
+            if mid:
+                await dismiss_message(context.bot, chat_id, mid, photo=is_photo(message))
+    finally:
+        if not stale:
+            await h.tg_retry(lambda: context.bot.send_message(
+                chat_id=chat_id,
+                text=h.t(lang, "platform_menu"),
+                reply_markup=h.platform_keyboard(lang, user_id),
+            ))
+
+
 async def _handle_callback(update, context, user_id, lang) -> None:
     from app import handlers as h
     query = update.callback_query
@@ -719,6 +786,9 @@ async def _handle_callback(update, context, user_id, lang) -> None:
         await h._safe_answer_query(query)
         return
     action, token = parts[1], parts[2]
+    if action == "finish":
+        await _finish_editing(update, context, user_id, lang, token)
+        return
     rec = get(user_id, token)
     if rec is not None:
         from app import subtitle_target
