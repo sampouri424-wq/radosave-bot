@@ -3225,6 +3225,12 @@ async def _process_download_inner(
                     except Exception:
                         logger.exception("Could not cache video for subtitle editing")
                 file_path = sub_res["path"]
+                if sub_res.get("reduced_quality"):
+                    from app import subtitles as _subtitles
+                    try:
+                        await context.bot.send_message(chat_id=chat_id, text=_subtitles.REDUCED_QUALITY_MESSAGE)
+                    except TelegramError as exc:
+                        logger.warning("Could not send reduced-quality notice: %s", type(exc).__name__)
 
             file_size = file_path.stat().st_size
             request_monitor.safe(monitor, "set_size", file_size)

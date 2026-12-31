@@ -18,7 +18,7 @@
 
 3. چسباندن زیرنویس:
    - خروجی ASS با فونت Vazirmatn Bold و شکل‌دهی صحیح راست‌به‌چپ (libass + HarfBuzz).
-   - رمزگذاری باکیفیت libx264 -preset superfast -crf 20 و سقف وضوح 720p (ضلع کوتاه) برای متن واضح.
+   - رمزگذاری باکیفیت libx264 -preset superfast -crf 20 با حفظ وضوح اصلی ویدیو.
 """
 from __future__ import annotations
 
@@ -55,8 +55,12 @@ FONTS_DIR = Path(__file__).resolve().parent / "fonts"
 VAZIR_FONT_PATH = FONTS_DIR / "Vazirmatn-Bold.ttf"
 VAZIR_FONT_NAME = "Vazirmatn"
 
-# سقف ضلع کوتاه هنگام چسباندن زیرنویس برای حفظ سرعت و رم روی سرور رایگان (512 MB / 0.15 CPU)
+# Used only as a last resort when the server cannot burn at the original resolution.
 MAX_BURN_SHORT_SIDE = 720
+REDUCED_QUALITY_MESSAGE = (
+    "⚠️ چون سرور شلوغ بود، این ویدیوی زیرنویس‌شده با کیفیت پایین‌تری ساخته شد."
+)
+_burn_session: contextvars.ContextVar = contextvars.ContextVar("subtitle_burn_session", default=None)
 # طول هر قطعه صوتی برای Groq (ثانیه): ۱۰ دقیقه ≈ ۲.۴ مگابایت MP3 مونو 32kbps
 GROQ_CHUNK_SECONDS = 600.0
 # بازه طول هر قطعه گفتار در حالت بدون کلید (silencedetect)
@@ -80,6 +84,10 @@ class SubtitleError(Exception):
     def __init__(self, message: str, *, reason: str = "subtitle_failed") -> None:
         super().__init__(message)
         self.reason = reason
+
+
+class BurnRetriesExhausted(SubtitleError):
+    """All burn fallbacks were tried; the outer watchdog must not repeat them."""
 
 
 @dataclass
@@ -2269,19 +2277,64 @@ def _escape_ffmpeg_filter_path(path: Path) -> str:
 
 
 def _compute_output_dims(width: int, height: int) -> tuple[int, int, Optional[str]]:
-    """اگر ضلع کوتاه ویدیو از 720 بزرگ‌تر باشد، به 720p محدود می‌کند تا سرعت و رم بهینه بماند."""
+    """Preserve the source resolution; only round odd dimensions for yuv420p."""
     if not width or not height:
         return 1280, 720, None
+    ow = width - (width % 2)
+    oh = height - (height % 2)
+    ow, oh = max(2, ow), max(2, oh)
+    return ow, oh, f"scale={ow}:{oh}" if (ow != width or oh != height) else None
+
+
+def _fallback_downscale(width: int, height: int) -> str:
+    """Last-resort smaller frame, based on the shorter side (also for vertical video)."""
+    if not width or not height:
+        return "scale=w='if(lt(iw,ih),min(iw,720),-2)':h='if(lt(iw,ih),-2,min(ih,720))':flags=lanczos"
     short = min(width, height)
-    if short <= MAX_BURN_SHORT_SIDE:
-        # تضمین زوج بودن ابعاد برای yuv420p
-        ow = width - (width % 2)
-        oh = height - (height % 2)
-        return ow, oh, f"scale={ow}:{oh}" if (ow != width or oh != height) else None
-    scale = MAX_BURN_SHORT_SIDE / float(short)
+    target = MAX_BURN_SHORT_SIDE if short > MAX_BURN_SHORT_SIDE else max(2, short // 2)
+    scale = target / float(short)
     ow = max(2, int(round(width * scale)) & ~1)
     oh = max(2, int(round(height * scale)) & ~1)
-    return ow, oh, f"scale={ow}:{oh}:flags=lanczos"
+    return f"scale={ow}:{oh}:flags=lanczos"
+
+
+def _resource_burn_failure(rc: int, err: str) -> bool:
+    if rc < 0 or rc in (137, 139, 143):
+        return True
+    if rc == 0:
+        return False
+    text = (err or "").lower()
+    return any(k in text for k in (
+        "cannot allocate memory", "out of memory", "failed to allocate",
+        "malloc of size", "memory allocation", "not enough memory",
+        "killed", "std::bad_alloc",
+    ))
+
+
+def _reduced_marker(out_path: Path) -> Path:
+    return Path(str(out_path) + ".reduced")
+
+
+def take_reduced_quality(out_path: Path) -> bool:
+    marker = _reduced_marker(out_path)
+    if marker.exists():
+        marker.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def _free_burn_memory() -> None:
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _legacy_downscale(scale_filter) -> bool:
+    return bool(scale_filter) and str(scale_filter).startswith("scale=") and "flags=lanczos" in str(scale_filter)
 
 
 def _even(v: float) -> int:
@@ -2476,14 +2529,21 @@ def burn_subtitles(
     else:
         vf = f"{scale_filter},{sub_filter}" if scale_filter else sub_filter
 
+    session = _burn_session.get()
+    level = int(session.get("next", 0)) if session is not None else 0
+    current_vf = [vf]
+    current_preset = ["superfast"]
+
     def _run(audio_args: list[str]) -> tuple[int, str]:
+        preset = current_preset[0]
         cmd = [
             "ffmpeg", "-y",
             "-threads", "2",
             "-i", str(video_path),
-            "-vf", vf,
-            "-c:v", "libx264", "-preset", "superfast", "-crf", "20",
-            "-x264-params", "rc-lookahead=5:ref=1:sync-lookahead=0",
+            "-vf", current_vf[0],
+            "-c:v", "libx264", "-preset", preset, "-crf", "20",
+            "-x264-params", ("rc-lookahead=5:ref=1:sync-lookahead=0" if preset == "superfast"
+                             else "rc-lookahead=0:ref=1:sync-lookahead=0"),
             "-filter_threads", "2",
             "-pix_fmt", "yuv420p",
             "-threads", "2",
@@ -2588,7 +2648,9 @@ def burn_subtitles(
             _check_abort(work_dir)
             stderr_tail = "".join(list(errors_tail))[-400:]
             if stalled.is_set():
-                raise SubtitleError("ساخت زیرنویس متوقف شد. لطفاً دوباره امتحان کن.", reason="burn_failed")
+                st = SubtitleError("ساخت زیرنویس متوقف شد. لطفاً دوباره امتحان کن.", reason="burn_failed")
+                st.killed = True
+                raise st
             if rc != 0:
                 logger.warning("Subtitle ffmpeg exited with code %s: %s", rc, stderr_tail)
             return rc, stderr_tail
@@ -2612,13 +2674,84 @@ def burn_subtitles(
                     pass
 
     # اول با کپی صدا بدون کدگذاری مجدد (سریع‌تر و کم‌مصرف‌تر)
-    rc, err = _run(["-c:a", "copy"])
-    _check_abort(work_dir)
-    if rc != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
-        logger.info("Audio copy failed during subtitle burn, retrying with AAC: %s", err[-150:])
-        rc, err = _run(["-c:a", "aac", "-b:a", "128k"])
-    if rc != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
-        raise SubtitleError(f"FFmpeg subtitle burn failed: {err}", reason="burn_failed")
+    audio_args = ["-c:a", "copy"]
+    audio_retried = False
+    marker = _reduced_marker(out_path)
+    marker.unlink(missing_ok=True)
+    try:
+        from app import selfheal
+        sh_job = selfheal.current_job()
+    except Exception:
+        sh_job = None
+    initial_interrupts = sh_job.interrupts if sh_job is not None else 0
+
+    while True:
+        if session is not None:
+            session["level"] = level
+        current_preset[0] = "superfast" if level == 0 else "ultrafast"
+        current_vf[0] = vf
+        if level >= 2:
+            dims = _display_dims(video_path)
+            if not dims[0] or not dims[1]:
+                dims = tuple(out_dims) if out_dims else (0, 0)
+            small = _fallback_downscale(int(dims[0] or 0), int(dims[1] or 0))
+            # Downscale first to reduce memory; libass scales subtitle coordinates to the frame.
+            current_vf[0] = f"{small},{vf}" if vf else small
+        logger.info("Subtitle burn encoding: level=%d preset=%s dimensions=%s", level, current_preset[0], out_dims)
+
+        resource_error = None
+        try:
+            rc, err = _run(audio_args)
+        except MemoryError as exc:
+            rc, err = -1, "out of memory"
+            resource_error = SubtitleError("FFmpeg subtitle burn failed: out of memory", reason="burn_failed")
+        except SubtitleError as exc:
+            if not getattr(exc, "killed", False):
+                raise
+            rc, err = -9, str(exc)
+            resource_error = exc
+        _check_abort(work_dir)
+
+        success = resource_error is None and rc == 0 and out_path.is_file() and out_path.stat().st_size > 0
+        if success:
+            break
+
+        resource = resource_error is not None or _resource_burn_failure(rc, err)
+        outer_interrupted = sh_job is not None and sh_job.interrupts > initial_interrupts
+        if outer_interrupted:
+            raise resource_error or SubtitleError(f"FFmpeg subtitle burn interrupted: {err}", reason="burn_failed")
+
+        if not resource and not audio_retried:
+            audio_retried = True
+            audio_args = ["-c:a", "aac", "-b:a", "128k"]
+            logger.info("Audio copy failed during subtitle burn, retrying with AAC: %s", err[-150:])
+            continue
+
+        error = resource_error or SubtitleError(f"FFmpeg subtitle burn failed (code {rc}): {err}", reason="burn_failed")
+        if not resource or level >= 2:
+            if level >= 2:
+                raise BurnRetriesExhausted(str(error), reason="burn_failed") from error.__cause__
+            raise error
+
+        level += 1
+        if session is not None:
+            session["level"] = level
+        try:
+            if Path(out_path) != Path(video_path):
+                Path(out_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        _free_burn_memory()
+        _touch(work_dir)
+        if sh_job is not None:
+            sh_job.touch("burn")
+        logger.warning(
+            "Subtitle burn ran out of memory or ffmpeg was killed (code %s); retrying with ultrafast at %s resolution.",
+            rc, "original" if level == 1 else "lower",
+        )
+
+    if level >= 2:
+        marker.write_text("1", encoding="utf-8")
 
     _touch(work_dir)
     logger.info("Subtitle burn progress: 100%s", "%")
@@ -2741,6 +2874,11 @@ def finish_video_subtitles(
     trans_provider = prepared['trans_provider']
     was_translated = prepared['was_translated']
     _check_abort(work_dir)
+    if _legacy_downscale(scale_filter):
+        # A job saved by an older version stored a downscaled output size.
+        src_w, src_h = _display_dims(video_path)
+        if src_w and src_h:
+            out_w, out_h, scale_filter = _compute_output_dims(src_w, src_h)
     layout = compute_subtitle_layout(out_w, out_h, bands)
     from app import subtitle_target
     if appearance:
@@ -2780,11 +2918,13 @@ def finish_video_subtitles(
     timings["burn"] = time.monotonic() - stage_start
     ass_path.unlink(missing_ok=True)
 
+    reduced_quality = take_reduced_quality(out_video)
     final_meta = probe_media(out_video)
     timings["total"] = time.monotonic() - pipeline_start
     logger.info("Subtitle timings: %s", " ".join(f"{k}={v:.2f}s" for k, v in timings.items()))
     return {
         "path": out_video,
+        "reduced_quality": reduced_quality,
         "duration": final_meta.get("duration") or int(round(duration)),
         "width": final_meta.get("width") or out_w,
         "height": final_meta.get("height") or out_h,

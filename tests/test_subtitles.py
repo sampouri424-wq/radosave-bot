@@ -133,9 +133,11 @@ class TestSubtitleCore(unittest.TestCase):
         self.assertAlmostEqual(split[0].start, 0.0, places=2)
         self.assertAlmostEqual(split[-1].end, 12.0, places=2)
 
-    def test_output_dims_cap_720p(self):
-        self.assertEqual(_compute_output_dims(1920, 1080), (1280, 720, "scale=1280:720:flags=lanczos"))
-        self.assertEqual(_compute_output_dims(1080, 1920), (720, 1280, "scale=720:1280:flags=lanczos"))
+    def test_output_dims_keep_original_resolution(self):
+        self.assertEqual(_compute_output_dims(1920, 1080), (1920, 1080, None))
+        self.assertEqual(_compute_output_dims(1080, 1920), (1080, 1920, None))
+        self.assertEqual(_compute_output_dims(3840, 2160), (3840, 2160, None))
+        self.assertEqual(_compute_output_dims(641, 361), (640, 360, "scale=640:360"))
         self.assertEqual(_compute_output_dims(640, 360), (640, 360, None))
 
 

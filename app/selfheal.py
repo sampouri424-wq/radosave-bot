@@ -190,6 +190,8 @@ class _TrackingPopen(_OrigPopen):
 
 
 def _rewrite_ffmpeg(args: list, mode: dict) -> list:
+    if mode.get("managed_burn") is not None:
+        return args
     preset = mode.get("preset")
     if preset:
         for i, v in enumerate(args[:-1]):
@@ -422,13 +424,24 @@ def run_attempts(
                     j.abort_reason = ""
             except ImportError:
                 raise last_exc
+        managed = (mode or {}).get("managed_burn")
+        if managed is not None:
+            if type(last_exc).__name__ == "BurnRetriesExhausted":
+                raise last_exc
+            # Continue with the next quality step, never repeating or skipping backwards.
+            next_level = int(managed.get("level", 0)) + 1
+            if next_level >= len(attempts):
+                raise last_exc
+            managed["next"] = next_level
+            managed["level"] = next_level
+
         if job.retries >= MAX_AUTO_RETRIES or idx + 1 >= len(attempts):
             logger.warning("Self-heal: %s failed after %d auto-retries: %s", label, job.retries,
                            type(last_exc).__name__)
             raise last_exc
         action = classify(last_exc)
         job.retries += 1
-        idx += 1
+        idx = int(managed["next"]) if managed is not None else idx + 1
         # rate limit: short pause before retrying
         if action == "rate_limited":
             time.sleep(min(20.0, 3.0 * job.retries))
@@ -897,11 +910,22 @@ def _wrap_stage(name: str, stage: str, fallback: Optional[Callable] = None):
                 attempts.append((lambda: fn(*args, **kwargs), {"name": "ultrafast lowres", "preset": "ultrafast", "max_height": 720}))
             if job is not None:
                 job.touch(stage)
+            session_token = None
+            if stage == "burn":
+                from app import subtitles as S
+                session = {"next": 0, "level": 0}
+                session_token = S._burn_session.set(session)
+                # The burn itself decides the preset and resolution for every retry.
+                attempts = [(call, {**mode, "managed_burn": session}) for call, mode in attempts]
             try:
                 return run_attempts(job, attempts, stage=stage, label=name)
             except StuckError as exc:
                 from app.subtitles import SubtitleError
                 raise SubtitleError(f"{stage} stuck after automatic retries", reason=f"{stage}_failed") from exc
+            finally:
+                if session_token is not None:
+                    from app import subtitles as S
+                    S._burn_session.reset(session_token)
         wrapper._selfheal = True
         return wrapper
     return deco

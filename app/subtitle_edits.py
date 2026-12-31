@@ -180,9 +180,15 @@ def render(rec: dict, work: Path, style: dict, segments: list, on_progress=None)
     ass = work / "subtitles.ass"
     S.write_ass_file(segments, ass, w, h, layout=lay)
     out = work / "edited_fa_sub.mp4"
+    edit_scale = d["scale_filter"]
+    if S._legacy_downscale(edit_scale):
+        src_w, src_h = S._display_dims(Path(rec["source"]))
+        if src_w and src_h:
+            # libass scales the subtitle canvas to the source frame.
+            edit_scale = S._compute_output_dims(src_w, src_h)[2]
     S.burn_subtitles(
         Path(rec["source"]), ass, out, d["duration"], work,
-        scale_filter=d["scale_filter"], on_progress=on_progress,
+        scale_filter=edit_scale, on_progress=on_progress,
         hide_bands=d["bands"] if style["halo"] else [], out_dims=(w, h),
         halo_font=lay.font_size,
         **({"preserve_position": True} if style.get("offset_y") else {}),
@@ -595,6 +601,14 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
 
+            if S.take_reduced_quality(out):
+                rec["last_render_reduced"] = True
+                try:
+                    await context.bot.send_message(chat_id=chat_id, text=S.REDUCED_QUALITY_MESSAGE)
+                except Exception as exc:
+                    logger.warning("Could not send reduced-quality notice: %s", type(exc).__name__)
+            else:
+                rec["last_render_reduced"] = False
             await _set_status(status, "📤 در حال ارسال ویدیوی ویرایش‌شده…" + NL + "بعد از دریافت، می‌تونی دوباره ویرایشش کنی.")
             h.jobstate.stage(job, "uploading")
             size = out.stat().st_size
