@@ -1417,6 +1417,11 @@ async def _prepare_spotify_link(message, url: str, lang: str) -> Optional[str]:
 
 # کاربران منتظر ارسال لینک یا فایل در ابزار مستقل زیرنویس فارسی
 _subtitle_mode_users: set[int] = set()
+_subtitle_mode_target: dict[int, str] = {}
+SUBTITLE_MODE_PROMPT_EN = """🎬 اضافه کردن زیرنویس انگلیسی به ویدیوی فارسی (ترجمه)
+لینک ویدیو یا خود فایل ویدیو را بفرستید تا گفتار فارسی آن به انگلیسی ترجمه و زیرنویس شود.
+"""
+
 SUBTITLE_MODE_PROMPT = """🎬 اضافه کردن زیرنویس فارسی به ویدیو
 لینک ویدیو یا خود فایل ویدیو را بفرستید تا برایش زیرنویس فارسی بسازم.
 
@@ -1431,6 +1436,7 @@ def in_subtitle_mode(user_id: Optional[int]) -> bool:
 def clear_subtitle_mode(user_id: Optional[int]) -> None:
     if user_id is not None:
         _subtitle_mode_users.discard(user_id)
+        _subtitle_mode_target.pop(user_id, None)
         from app import cover_handlers
         cover_handlers.clear_mode(user_id)
         from app import subtitle_edits
@@ -1446,6 +1452,7 @@ async def _start_subtitle_from_message(update: Update, context: ContextTypes.DEF
     message = update.effective_message
     user_id = update.effective_user.id
     # با پذیرش همین درخواست به حالت عادی برمی‌گردیم؛ لینک‌های بعدی دانلود معمولی هستند.
+    target = _subtitle_mode_target.get(user_id, "fa")
     clear_subtitle_mode(user_id)
     prefetch_manager.cancel_user(user_id)
     status = await tg_retry(lambda: message.reply_text(
@@ -1461,7 +1468,7 @@ async def _start_subtitle_from_message(update: Update, context: ContextTypes.DEF
         lang,
         url,
         "subtitle",
-        "fa",
+        "en" if target == "en" else "fa",
     )
 
 async def handle_direct_video_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1750,7 +1757,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if action == "submode":
         sub_act = parts[1] if len(parts) == 2 else ""
-        if sub_act == "open":
+        if sub_act in {"open", "open_en"}:
             if not user_id or not can_use_subtitles(user_id):
                 clear_subtitle_mode(user_id)
                 await _safe_answer_query(query, t(lang, "err_subtitle_admin_only"), show_alert=True)
@@ -1761,8 +1768,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             clear_support_state(context)
             prefetch_manager.cancel_user(user_id)
             _subtitle_mode_users.add(user_id)
+            _subtitle_mode_target[user_id] = "en" if sub_act == "open_en" else "fa"
             await _safe_answer_query(query)
-            await safe_edit_message_text(query, SUBTITLE_MODE_PROMPT, reply_markup=subtitle_mode_keyboard(lang))
+            prompt = SUBTITLE_MODE_PROMPT_EN if sub_act == "open_en" else SUBTITLE_MODE_PROMPT
+            await safe_edit_message_text(query, prompt, reply_markup=subtitle_mode_keyboard(lang))
             return
         if sub_act in {"back", "cancel"}:
             clear_subtitle_mode(user_id)
@@ -2769,6 +2778,8 @@ async def _process_download_inner(
     chat_id = query.message.chat_id
     req_user_id = getattr(getattr(query, "from_user", None), "id", None)
     quality_label = _quality_label(lang, quality, url)
+    from app import subtitle_target
+    subtitle_target.set_target(quality if media_type == "subtitle" else "fa")
 
     if media_type == "video":
         await safe_edit_message_text(query, t(lang, "downloading_video", quality=quality_label))

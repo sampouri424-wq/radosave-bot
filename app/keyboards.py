@@ -134,6 +134,7 @@ def platform_keyboard(lang: str, user_id: Optional[int] = None) -> InlineKeyboar
             if tools and tools[0].callback_data == "submode:open":
                 # نام طولانی ابزار زیرنویس به یک ردیف تمام‌عرض نیاز دارد.
                 rows.append([tools[0]])
+                rows.append([_ui_button(lang, "btn_subtitle_en", "subtitle", callback_data="submode:open_en")])
                 if len(tools) > 1:
                     rows.append(tools[1:])
             elif tools:

@@ -1460,6 +1460,105 @@ def _google_translate_batch(texts: list[str]) -> list[str]:
     return [_google_translate_single(t) for t in texts]
 
 
+
+_EN_TRANSLATE_SYSTEM_PROMPT = (
+    "You are a senior English subtitle editor translating Persian (Farsi) video subtitles into English.\n"
+    "Write natural, fluent English, as a native subtitle editor would, not a word-for-word gloss.\n"
+    "Keep names of people, places, organizations and political terms accurate. "
+    "Use the standard English form of Iranian proper names "
+    "(for example Reza Pahlavi, Mohammad Reza Shah, Tehran, Islamic Republic) and do not replace them with unrelated names.\n"
+    "Preserve numbers, dates and quantities accurately.\n"
+    "Never merge, split, drop or add lines. Output ONLY the numbered English lines, nothing else."
+)
+
+
+def _looks_english(segments, detected_lang) -> bool:
+    text = " ".join(s.text for s in segments)
+    if any("\u0600" <= c <= "\u06ff" for c in text):
+        return False
+    if detected_lang and str(detected_lang).lower() in {"en", "english"}:
+        return True
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return False
+    latin = sum(1 for c in letters if "a" <= c.lower() <= "z")
+    return latin / len(letters) > 0.8
+
+
+def translate_segments_to_english(segments, detected_lang, work_dir, on_progress=None):
+    """Translate Persian speech into natural English. Already-English speech is kept."""
+    if not segments:
+        return [], False, "none"
+    if _looks_english(segments, detected_lang):
+        if on_progress:
+            on_progress("translate", 100)
+        return segments, False, "native-english"
+    groq_key = _groq_api_key()
+    result = []
+    provider = "google-translate"
+    total = len(segments)
+    batch_size = GROQ_TRANSLATE_BATCH if groq_key else 10
+    for start_idx in range(0, total, batch_size):
+        _check_abort(work_dir)
+        batch = segments[start_idx:start_idx + batch_size]
+        texts = [s.text for s in batch]
+        translated = None
+        if groq_key:
+            translated = _groq_translate_batch_english(texts, groq_key)
+        if translated is None:
+            translated = [_google_translate_to_english(t) for t in texts]
+            provider = "google-translate"
+        else:
+            provider = "groq"
+        for seg, text in zip(batch, translated):
+            result.append(dataclasses_replace(seg, text=text.strip() or seg.text))
+        if on_progress:
+            on_progress("translate", int(100 * min(total, start_idx + len(batch)) / total))
+    return result, True, provider
+
+
+def _groq_translate_batch_english(texts, api_key):
+    numbered = "\n".join(f"[{i + 1}] {t.replace(chr(10), ' ').strip()}" for i, t in enumerate(texts))
+    user_prompt = (
+        f"Translate these {len(texts)} Persian subtitle lines into English. "
+        f"Output exactly {len(texts)} numbered lines, [1] to [{len(texts)}]:\n" + numbered
+    )
+    for model in groq_translation_model_order(api_key):
+        try:
+            content = _groq_chat(model, _EN_TRANSLATE_SYSTEM_PROMPT, user_prompt, api_key)
+            parsed = _parse_numbered_lines(content, len(texts))
+            if parsed is not None:
+                return parsed
+        except jobstate.DownloadAborted:
+            raise
+        except Exception as exc:
+            logger.warning("Groq English translation failed on %s: %s", model, exc)
+    return None
+
+
+def _google_translate_to_english(text: str) -> str:
+    clean = text.strip()
+    if not clean:
+        return ""
+    url = (
+        "https://translate.googleapis.com/translate_a/single"
+        "?client=gtx&sl=auto&tl=en&dt=t&q=" + urllib.parse.quote(clean)
+    )
+    last_err = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return "".join(part[0] for part in (data[0] or []) if part and part[0]).strip()
+        except jobstate.DownloadAborted:
+            raise
+        except Exception as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
+    raise SubtitleError(f"Google Translate failed: {last_err}", reason="translate_failed")
+
 def translate_segments_to_persian(
     segments: list[Segment],
     detected_lang: Optional[str],
@@ -1961,6 +2060,14 @@ def _karaoke_cues(segments: list[Segment], lay: SubtitleLayout) -> list[tuple[Se
     return out
 
 
+
+def _directional(text: str, lay) -> str:
+    from app import subtitle_target
+    if subtitle_target.is_english() or getattr(lay, "font", "") in subtitle_target.EN_FONTS:
+        return text
+    return chr(0x202B) + text + chr(0x200F) + chr(0x202C)
+
+
 def _karaoke_dialogues(cue: Segment, fitted: list[str], cue_pos: str) -> list[str]:
     from app import subtitle_karaoke as karaoke
     bs = chr(92)
@@ -1977,7 +2084,7 @@ def _karaoke_dialogues(cue: Segment, fitted: list[str], cue_pos: str) -> list[st
             for word in ln.split():
                 parts.append(yellow + word + white if index == active else word)
                 index += 1
-            rendered.append(chr(0x202B) + " ".join(parts) + chr(0x200F) + chr(0x202C))
+            rendered.append(_directional(" ".join(parts), None))
         return (bs + "N").join(rendered)
 
     out = []
@@ -2134,9 +2241,9 @@ def write_ass_file(
                 text_tags = "{" + bs + "an5" + bs + f"pos({w // 2},{_ass_num(cy)})" + scaling + "}"
                 lines.append(
                     f"Dialogue: 1,{timing},Default,,0,0,0,,{text_tags}"
-                    + chr(0x202b) + ln + chr(0x200f) + chr(0x202c) + chr(10))
+                    + _directional(ln, layout) + chr(10))
             continue
-        wrapped = (bs + "N").join("‫" + ln + "‏‬" for ln in fitted)
+        wrapped = (bs + "N").join(_directional(ln, layout) for ln in fitted)
         cue_pos = pos
         widest = max(_text_width_em(ln) for ln in fitted)
         limit = _available_text_em(lay)
@@ -2586,9 +2693,15 @@ def process_video_subtitles(
         if on_progress:
             on_progress("translate", 0)
         stage_start = time.monotonic()
-        fa_segments, was_translated, trans_provider = translate_segments_to_persian(
-            segments, detected_lang, work_dir, on_progress=on_progress
-        )
+        from app import subtitle_target
+        if subtitle_target.is_english():
+            fa_segments, was_translated, trans_provider = translate_segments_to_english(
+                segments, detected_lang, work_dir, on_progress=on_progress
+            )
+        else:
+            fa_segments, was_translated, trans_provider = translate_segments_to_persian(
+                segments, detected_lang, work_dir, on_progress=on_progress
+            )
         timings["translate"] = time.monotonic() - stage_start
 
 
@@ -2628,8 +2741,17 @@ def finish_video_subtitles(
     was_translated = prepared['was_translated']
     _check_abort(work_dir)
     layout = compute_subtitle_layout(out_w, out_h, bands)
+    from app import subtitle_target
     if appearance:
-        layout = styled_layout(layout, appearance.get("theme", "default"), appearance.get("font", "sahel"))
+        default_font = subtitle_target.DEFAULT_EN_FONT if subtitle_target.is_english() else "sahel"
+        chosen_font = appearance.get("font", default_font)
+        if subtitle_target.is_english() and chosen_font not in subtitle_target.EN_FONTS:
+            chosen_font = subtitle_target.DEFAULT_EN_FONT
+        elif not subtitle_target.is_english() and chosen_font in subtitle_target.EN_FONTS:
+            chosen_font = "sahel"
+        layout = styled_layout(layout, appearance.get("theme", "default"), chosen_font)
+    elif subtitle_target.is_english():
+        layout = styled_layout(layout, "default", subtitle_target.DEFAULT_EN_FONT)
     logger.info(
         "Subtitle layout: %dx%d font=%.1f outline=%.1f placement=%s anchor_y=%d max_line_chars=%d hide_bands=%d",
         out_w, out_h, layout.font_size, layout.outline, layout.placement, layout.anchor_y,
@@ -2678,6 +2800,6 @@ def finish_video_subtitles(
             "width": out_w,
             "height": out_h,
             "scale_filter": scale_filter,
-            "appearance": {"theme": layout.style, "font": layout.font},
+            "appearance": {"theme": layout.style, "font": layout.font, "target": "en" if __import__("app.subtitle_target", fromlist=["is_english"]).is_english() else "fa"},
         },
     }

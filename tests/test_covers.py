@@ -50,9 +50,12 @@ class TestCoverAccess(unittest.TestCase):
             self.assertIn(["submode:open"], data)
             self.assertTrue(all(len(row) <= 2 for row in rows))
             i = data.index(["submode:open"])
-            self.assertEqual(data[i + 1], ["cover:open"])
-            self.assertEqual(data[i + 2], ["support:open", "menu:lang"])
-            self.assertEqual(rows[i + 1][0].icon_custom_emoji_id, "5883982922096058231")
+            self.assertEqual(data[i + 1], ["submode:open_en"])
+            self.assertEqual(data[i + 2], ["cover:open"])
+            self.assertEqual(data[i + 3], ["support:open", "menu:lang"])
+            self.assertEqual(rows[i + 1][0].icon_custom_emoji_id, "5886371069941523029")
+            self.assertEqual(rows[i + 1][0].text, "اضافه کردن زیرنویس انگلیسی به ویدیوی فارسی (ترجمه)")
+            self.assertEqual(rows[i + 2][0].icon_custom_emoji_id, "5883982922096058231")
             for uid in (None, 123):
                 self.assertNotIn("cover:open", [b.callback_data for row in platform_keyboard(lang, uid).inline_keyboard for b in row])
         for row in ch.result_keyboard("abc").inline_keyboard:

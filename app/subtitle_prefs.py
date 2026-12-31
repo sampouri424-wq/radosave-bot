@@ -35,6 +35,18 @@ def clean(value) -> dict:
     }
 
 
+def for_target(value) -> dict:
+    """Adapt a stored choice to the current subtitle language without rewriting storage."""
+    item = clean(value)
+    from app import subtitle_target
+    if subtitle_target.is_english():
+        if item["font"] not in subtitle_target.EN_FONTS:
+            item["font"] = subtitle_target.DEFAULT_EN_FONT
+    elif item["font"] in subtitle_target.EN_FONTS:
+        item["font"] = "sahel"
+    return item
+
+
 def _stored(value) -> dict:
     out = clean(value)
     if isinstance(value, dict):
@@ -88,9 +100,14 @@ def _load() -> dict:
         return _data
 
 
+def _key(user_id) -> str:
+    from app import subtitle_target
+    return f"{user_id}:en" if subtitle_target.is_english() else str(user_id)
+
+
 def get(user_id) -> dict:
     with _lock:
-        return clean(_load().get(str(user_id), {}))
+        return for_target(_load().get(_key(user_id), {}))
 
 
 def _write() -> None:
@@ -106,9 +123,9 @@ def set(user_id, value: dict) -> None:
         data = _load()
         item = clean(value)
         item["v"] = VERSION
-        previous = int(data.get(str(user_id), {}).get("ts", 0))
+        previous = int(data.get(_key(user_id), {}).get("ts", 0))
         item["ts"] = max(int(time.time() * 1000), previous + 1)
-        data[str(user_id)] = item
+        data[_key(user_id)] = item
         try:
             _write()
         except Exception as exc:

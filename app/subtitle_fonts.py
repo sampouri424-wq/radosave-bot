@@ -36,6 +36,30 @@ FONTS = {
         'bold': ('Lalezar-Regular.ttf', 'Lalezar', 0),
         'medium': ('Lalezar-Regular.ttf', 'Lalezar', 0),
     },
+    'montserrat': {
+        'label': 'Montserrat',
+        'en': 'Montserrat Bold',
+        'bold': ('Montserrat-Bold.ttf', 'Montserrat', -1),
+        'medium': ('Montserrat-Medium.ttf', 'Montserrat Medium', 0),
+    },
+    'inter': {
+        'label': 'Inter',
+        'en': 'Inter',
+        'bold': ('Inter-Bold.ttf', 'Inter', -1),
+        'medium': ('Inter-Medium.ttf', 'Inter Medium', 0),
+    },
+    'roboto': {
+        'label': 'Roboto',
+        'en': 'Roboto',
+        'bold': ('Roboto-Bold.ttf', 'Roboto', -1),
+        'medium': ('Roboto-Medium.ttf', 'Roboto', 0),
+    },
+    'poppins': {
+        'label': 'Poppins',
+        'en': 'Poppins',
+        'bold': ('Poppins-Bold.ttf', 'Poppins', -1),
+        'medium': ('Poppins-Medium.ttf', 'Poppins Medium', 0),
+    },
     'naskh': {
         'label': 'نسخ کلاسیک',
         'en': 'Noto Naskh',

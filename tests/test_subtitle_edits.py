@@ -236,8 +236,8 @@ class TestSubtitleEdits(unittest.TestCase):
             shutil.copy2(video, out)
 
         with patch.object(S, "extract_audio_mp3", return_value=1),              patch.object(S, "detect_text_bands", return_value=[]),              patch.object(S, "transcribe_audio", return_value=(self.data["segments"], "fa", "test")),              patch.object(S, "translate_segments_to_persian", return_value=(self.data["segments"], False, "test")),              patch.object(S, "burn_subtitles", side_effect=burn):
-            result = S.process_video_subtitles(self.source, work, appearance={"theme": "cue", "font": "estedad"})
-        self.assertEqual(result["edit_data"]["appearance"], {"theme": "cue", "font": "estedad"})
+            result = S.process_video_subtitles(self.source, work, appearance={"theme": "cue", "font": "estedad", "target": "fa"})
+        self.assertEqual(result["edit_data"]["appearance"], {"theme": "cue", "font": "estedad", "target": "fa"})
         self.assertIn("Estedad Medium", captured["ass"])
 
     def test_sahel_default_and_one_time_owner_migration(self):
@@ -292,10 +292,10 @@ class TestSubtitleEdits(unittest.TestCase):
         with patch.object(S, "extract_audio_mp3", return_value=1),              patch.object(S, "detect_text_bands", return_value=[]),              patch.object(S, "transcribe_audio", return_value=(self.data["segments"], "fa", "test")) as transcribe,              patch.object(S, "translate_segments_to_persian", return_value=(self.data["segments"], False, "test")),              patch.object(S, "burn_subtitles", side_effect=burn) as burner:
             result = S.process_video_subtitles(self.source, work, prepare_only=True)
             burner.assert_not_called()
-            final = S.finish_video_subtitles(result["prepared"], appearance={"theme": "default", "font": "sahel"})
+            final = S.finish_video_subtitles(result["prepared"], appearance={"theme": "default", "font": "sahel", "target": "fa"})
             self.assertEqual(transcribe.call_count, 1)
         self.assertIn("Style: Default,Sahel,", captured["ass"])
-        self.assertEqual(final["edit_data"]["appearance"], {"theme": "default", "font": "sahel"})
+        self.assertEqual(final["edit_data"]["appearance"], {"theme": "default", "font": "sahel", "target": "fa"})
 
 if __name__ == "__main__":
     unittest.main()

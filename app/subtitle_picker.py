@@ -184,6 +184,15 @@ class StatusQuery:
                     logger.info("Could not delete previous subtitle status: %s", type(exc).__name__)
 
 
+
+def _font_allowed(font: str) -> bool:
+    from app import subtitle_target
+    if font not in fonts.FONTS or font == "classic":
+        return False
+    if subtitle_target.is_english():
+        return font in subtitle_target.EN_FONTS
+    return font not in subtitle_target.EN_FONTS
+
 class Picker:
     def __init__(self, context, chat_id, user_id):
         self.context = context
@@ -212,7 +221,7 @@ class Picker:
                 self.choice["theme"] = pending_style[0]
                 logger.info("Subtitle picker applied earlier style tap: user=%s style=%s", user_id, pending_style[0])
         pending = _pending_font.pop(user_id, None)
-        if pending and pending[0] in fonts.FONTS and pending[0] != "classic":
+        if pending and pending[0] in fonts.FONTS and pending[0] != "classic" and _font_allowed(pending[0]):
             if asyncio.get_running_loop().time() - pending[1] <= PENDING_FONT_TTL:
                 self.choice["font"] = pending[0]
                 self.selected = True
@@ -232,9 +241,12 @@ class Picker:
         rows.append([
             b(("✅ " if self.choice["theme"] == "karaoke" else "") + fonts.STYLES["karaoke"], "s_karaoke")
         ])
-        for key, f in fonts.FONTS.items():
-            if key == "classic":
-                continue
+        from app import subtitle_target
+        font_keys = list(subtitle_target.EN_FONTS) if subtitle_target.is_english() else [
+            key for key in fonts.FONTS if key != "classic" and key not in subtitle_target.EN_FONTS
+        ]
+        for key in font_keys:
+            f = fonts.FONTS[key]
             mark = "✅ " if self.choice["font"] == key else ""
             rows.append([b(mark + f["label"] + " | " + f["en"], "f_" + key)])
         rows.append([b("✖️ لغو", "cancel")])
@@ -333,7 +345,11 @@ class Picker:
                 self.event.set()
                 return
 
-            is_font = action.startswith("f_") and action[2:] in fonts.FONTS and action[2:] != "classic"
+            is_font = action.startswith("f_") and action[2:] in fonts.FONTS and action[2:] != "classic" and (
+                action[2:] in __import__("app.subtitle_target", fromlist=["EN_FONTS"]).EN_FONTS
+                if __import__("app.subtitle_target", fromlist=["is_english"]).is_english()
+                else action[2:] not in __import__("app.subtitle_target", fromlist=["EN_FONTS"]).EN_FONTS
+            )
             is_style = action.startswith("s_") and action[2:] in fonts.STYLES
             mid = q.message.message_id if getattr(q, "message", None) is not None and isinstance(
                 getattr(q.message, "message_id", None), int) else self.message_id

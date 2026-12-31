@@ -122,7 +122,7 @@ class TestSubtitleCallbackChain(unittest.TestCase):
     def test_each_initial_style_and_font(self):
         async def scenario():
             for style in fonts.STYLES:
-                for font in [k for k in fonts.FONTS if k != "classic"]:
+                for font in [k for k in fonts.FONTS if k != "classic" and k not in ("montserrat", "inter", "roboto", "poppins")]:
                     p = picker.open_picker(self.context, ADMIN, ADMIN)
                     await p.sender
                     kb = p.keyboard()

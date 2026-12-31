@@ -169,6 +169,9 @@ def layout_for(rec: dict, style: dict):
 
 
 def render(rec: dict, work: Path, style: dict, segments: list, on_progress=None) -> Path:
+    from app import subtitle_target
+    target = (rec.get("data") or {}).get("appearance", {}).get("target", "fa")
+    subtitle_target.current.set("en" if target == "en" else "fa")
     d = rec["data"]
     w, h = d["width"], d["height"]
     lay = layout_for(rec, style)
@@ -498,6 +501,9 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
     from app import handlers as h
 
     user_id = rec["user_id"]
+    from app import subtitle_target
+    target = (rec.get("data") or {}).get("appearance", {}).get("target", "fa")
+    subtitle_target.current.set("en" if target == "en" else "fa")
     if not allowed(user_id):
         await context.bot.send_message(chat_id=chat_id, text=DENIED)
         return
@@ -714,6 +720,10 @@ async def _handle_callback(update, context, user_id, lang) -> None:
         return
     action, token = parts[1], parts[2]
     rec = get(user_id, token)
+    if rec is not None:
+        from app import subtitle_target
+        target = (rec.get("data") or {}).get("appearance", {}).get("target", "fa")
+        subtitle_target.current.set("en" if target == "en" else "fa")
     if rec is None:
         if _waiting.get(user_id) == token:
             clear_mode(user_id)
@@ -844,7 +854,7 @@ async def save_preferences(rec: dict, bot=None) -> None:
 def font_preview(path: Path, selected: str) -> Path:
     import subprocess
     bs = chr(92)
-    entries = [k for k in subtitle_fonts.FONTS if k != "classic"]
+    entries = [k for k in subtitle_fonts.FONTS if k != "classic" and ((k in __import__("app.subtitle_target", fromlist=["EN_FONTS"]).EN_FONTS) if __import__("app.subtitle_target", fromlist=["is_english"]).is_english() else k not in __import__("app.subtitle_target", fromlist=["EN_FONTS"]).EN_FONTS)]
     w, row_h = 720, 116
     h = row_h * len(entries)
     header = (
@@ -900,9 +910,13 @@ async def show_menu(context, chat_id: int, rec: dict, action: str, source_messag
                 + "پیش‌فرض: متن سفید با خط دور و سایه. Cue card: هر خط روی یک کارت گرد جداگانه." + NL
                 + "استایل انتخاب‌شده برای ویدیوهای بعدی هم ذخیره می‌شه.")
     else:
-        for key, f in subtitle_fonts.FONTS.items():
-            if key == "classic":
-                continue
+        from app import subtitle_target
+        english = (rec.get("data") or {}).get("appearance", {}).get("target") == "en"
+        keys = list(subtitle_target.EN_FONTS) if english else [
+            key for key in subtitle_fonts.FONTS if key != "classic" and key not in subtitle_target.EN_FONTS
+        ]
+        for key in keys:
+            f = subtitle_fonts.FONTS[key]
             mark = "✅ " if rec["style"].get("font", "sahel") == key else ""
             rows.append([b(mark + f["label"] + " | " + f["en"], "font_" + key)])
         text = "🔤 فونت زیرنویس" + NL + "فونت رو انتخاب کن؛ برای ویدیوهای بعدی هم ذخیره می‌شه."

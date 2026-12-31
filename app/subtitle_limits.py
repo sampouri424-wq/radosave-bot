@@ -4,7 +4,7 @@ The admin is unlimited. Everyone else gets:
 - one subtitle job at a time (the existing per-user download slot),
 - at most one subtitle burn at a time, with later jobs queued,
 - videos longer than 3 minutes rejected,
-- at most 5 subtitle jobs per UTC day.
+- at most 6 subtitle jobs per UTC day.
 """
 from __future__ import annotations
 
@@ -20,13 +20,13 @@ from app.config import ADMIN_CHAT_ID, DATA_DIR
 logger = logging.getLogger("tg-downloader-bot.subtitle-limits")
 
 MAX_DURATION_SECONDS = 3 * 60
-DAILY_CAP = 5
+DAILY_CAP = 6
 
 TOO_LONG = (
-    "⏱ این ویدیو بیشتر از ۳ دقیقه‌ست. برای زیرنویس فارسی، ویدیوی حداکثر ۳ دقیقه‌ای بفرست."
+    "⏱ این ویدیو بیشتر از ۳ دقیقه‌ست. برای زیرنویس، ویدیوی حداکثر ۳ دقیقه‌ای بفرست."
 )
 DAILY_LIMIT = (
-    "⛔️ سهمیه امروزت برای زیرنویس فارسی تموم شده (۵ بار در روز). فردا دوباره امتحان کن."
+    "⛔️ سهمیه امروزت برای زیرنویس تموم شده (۶ بار در روز). فردا دوباره امتحان کن."
 )
 
 _burn_lock: asyncio.Lock | None = None
