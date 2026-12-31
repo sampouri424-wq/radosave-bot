@@ -19,7 +19,7 @@ from telegram import InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from app.progress import ProgressReporter
-from app import jobstate
+from app import jobstate, subtitle_cancel
 from app import inflight
 from app import resume
 from telegram.ext import ContextTypes
@@ -2520,6 +2520,7 @@ async def _process_download(
         logger.info("Per-user limit: user %s already has a download queued or running; rejected %s", limit_user_id, url)
         await _tell_user_download_busy(query, lang)
         return
+    owner_control = []
     try:
         from app import subtitle_edits
         if media_type in {"video", "subtitle"} and limit_user_id:
@@ -2555,13 +2556,69 @@ async def _process_download(
         except Exception:
             resume_job_id = None
         try:
-            await _process_download_inner(query, context, url, media_type, quality, lang)
+            if media_type == "subtitle":
+                control = subtitle_cancel.Control()
+
+                def release_user():
+                    if not control.user_released:
+                        control.user_released = True
+                        inflight.finish(inflight_token)
+                        _end_user_download(limit_user_id)
+
+                control.release = release_user
+                def release_cancelled():
+                    rec = resume._jobs.get(resume_job_id) if resume_job_id else None
+                    if rec is not None and rec.get("status") in ("running", "resume"):
+                        rec["status"] = "done"
+                        rec.pop("prepared", None)
+                        try:
+                            asyncio.get_running_loop().create_task(resume.save(getattr(context, "bot", None)))
+                        except Exception:
+                            pass
+                    release_user()
+
+                control.release_cancel = release_cancelled
+                owner_control.append(control)
+
+                async def run_subtitle():
+                    subtitle_cancel.current.set(control)
+                    try:
+                        return await _process_download_inner(query, context, url, media_type, quality, lang)
+                    finally:
+                        if not control.cancelled:
+                            control.finished = True
+
+                child = asyncio.create_task(run_subtitle())
+                control.task = child
+                try:
+                    await asyncio.wait([child])
+                except asyncio.CancelledError:
+                    child.cancel()
+                    await asyncio.gather(child, return_exceptions=True)
+                    raise
+                if control.cancelled:
+                    picker = control.picker
+                    target = picker.status if picker is not None and picker.status is not None else query
+                    underlying = getattr(target, "_current", target)
+                    try:
+                        await safe_edit_message_text(underlying, "ساخت زیرنویس لغو شد.")
+                    except Exception as exc:
+                        logger.info("Could not show subtitle cancellation: %s", type(exc).__name__)
+                else:
+                    child.result()
+            else:
+                await _process_download_inner(query, context, url, media_type, quality, lang)
         except resume.InterruptedByShutdown:
             logger.info("Job for user %s stopped before delivery because of shutdown; it will be resumed.", limit_user_id)
     finally:
-        await resume.end(resume_job_id, getattr(context, "bot", None))
-        inflight.finish(inflight_token)
-        _end_user_download(limit_user_id)
+        try:
+            await resume.end(resume_job_id, getattr(context, "bot", None))
+        finally:
+            if owner_control:
+                owner_control[0].release()
+            else:
+                inflight.finish(inflight_token)
+                _end_user_download(limit_user_id)
 
 
 async def _resume_extra(media_type: str, quality: str) -> Optional[dict]:
@@ -2749,6 +2806,9 @@ async def _process_download_inner(
                 return
 
         picker_slot = subtitle_picker.Slot(download_semaphore, queue_ticket) if picker is not None else None
+        control = subtitle_cancel.current.get()
+        if control is not None and picker_slot is not None:
+            control.slots.append(picker_slot)
         async with (picker_slot if picker_slot is not None else download_semaphore):
             # زمان‌سنجی از شروع واقعی دانلود (بعد از صف FIFO و سمافور)؛ انتظار صف جدا ثبت می‌شود.
             if monitor is None:
@@ -2905,7 +2965,10 @@ async def _process_download_inner(
                         try:
                             prepared_res = await asyncio.shield(preparing)
                         except asyncio.CancelledError:
-                            await asyncio.gather(preparing, return_exceptions=True)
+                            if subtitle_cancel.current.get() is not None and subtitle_cancel.current.get().cancelled:
+                                preparing.add_done_callback(subtitle_cancel.consume)
+                            else:
+                                await asyncio.gather(preparing, return_exceptions=True)
                             raise
                         if pending_edits:
                             await asyncio.gather(*pending_edits, return_exceptions=True)
@@ -2950,7 +3013,10 @@ async def _process_download_inner(
                         try:
                             sub_res = await asyncio.shield(finishing)
                         except asyncio.CancelledError:
-                            await asyncio.gather(finishing, return_exceptions=True)
+                            if subtitle_cancel.current.get() is not None and subtitle_cancel.current.get().cancelled:
+                                finishing.add_done_callback(subtitle_cancel.consume)
+                            else:
+                                await asyncio.gather(finishing, return_exceptions=True)
                             raise
                     else:
                         appearance = None
@@ -2972,7 +3038,12 @@ async def _process_download_inner(
                             )
                 finally:
                     if pending_edits:
-                        await asyncio.gather(*pending_edits, return_exceptions=True)
+                        control = subtitle_cancel.current.get()
+                        if control is not None and control.cancelled:
+                            for pending in pending_edits:
+                                pending.cancel()
+                        else:
+                            await asyncio.gather(*pending_edits, return_exceptions=True)
                 sub_edit_data = sub_res.get("edit_data")
                 if sub_edit_data and req_user_id:
                     from app import subtitle_edits

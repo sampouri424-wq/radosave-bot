@@ -12,6 +12,7 @@ from pathlib import Path
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app import subtitle_fonts as fonts, subtitle_prefs as prefs
+from app import subtitle_cancel
 from app.subtitles import SubtitleError
 
 logger = logging.getLogger("tg-downloader-bot.subtitle-picker")
@@ -59,6 +60,10 @@ async def dismiss_message(bot, chat_id, message_id, photo: bool = False) -> None
                 break
 
 
+def cancel_keyboard(picker):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("✖️ لغو", callback_data=f"subpick:cancel:{picker.token}")]])
+
+
 def is_photo(message) -> bool:
     return bool(getattr(message, "photo", None))
 
@@ -97,12 +102,22 @@ class StatusQuery:
     def message(self):
         return self._current.message
 
+    def with_cancel(self, kwargs):
+        p = self._picker
+        if self._selected and p is not None and "reply_markup" not in kwargs:
+            kwargs = dict(kwargs)
+            if not p.closed and not p.cancelled:
+                kwargs["reply_markup"] = cancel_keyboard(p)
+        return kwargs
+
     async def edit_message_text(self, text: str, **kwargs):
         async with self._lock:
             p = self._picker
+            if p is not None and p.control is not None and p.control.cancelled:
+                return None
             if self._selected and p is not None and p.downloading:
                 return None
-            return await self._current.edit_message_text(text, **kwargs)
+            return await self._current.edit_message_text(text, **self.with_cancel(kwargs))
 
     async def update_progress(self, stage: str, pct: int, text: str):
         from app import handlers as h
@@ -118,7 +133,10 @@ class StatusQuery:
 
     async def _safe_locked(self, text: str):
         from app import handlers as h
-        await h.safe_edit_message_text(self._current, text)
+        p = self._picker
+        if p is not None and p.control is not None and p.control.cancelled:
+            return
+        await h.safe_edit_message_text(self._current, text, **self.with_cancel({}))
 
     async def select(self, picker, text: str):
         from app import handlers as h, inflight
@@ -126,7 +144,8 @@ class StatusQuery:
             self._selected = True
             old = self._current.message
             try:
-                new = await picker.context.bot.send_message(chat_id=picker.chat_id, text=text)
+                new = await picker.context.bot.send_message(
+                    chat_id=picker.chat_id, text=text, reply_markup=cancel_keyboard(picker))
                 if not h._msg_id(new):
                     raise RuntimeError("Progress message id missing")
             except Exception as exc:
@@ -169,6 +188,9 @@ class Picker:
         self.message_id = None
         self.closed = False
         self.lock = asyncio.Lock()
+        self.control = subtitle_cancel.current.get()
+        if self.control is not None:
+            self.control.picker = self
         self.selected = False
         self.downloading = False
         self.status = None
@@ -255,9 +277,31 @@ class Picker:
         q = update.callback_query
         parts = (q.data or "").split(":")
         action = parts[1] if len(parts) == 3 else ""
+        if action == "cancel" and self.control is not None:
+            control = self.control
+            if self.cancelled or control.cancelled:
+                await answer(q, "ساخت زیرنویس لغو شد.")
+                return
+            if self.closed or control.finished:
+                await answer(q, "این پردازش قبلاً تمام شده.")
+                return
+            await answer(q, "ساخت زیرنویس لغو شد.")
+            self.cancelled = True
+            self.event.set()
+            control.cancel()
+            await self.remove_message()
+            return
+
+        if (self.selected or self.event.is_set()) and not self.cancelled and not self.closed:
+            await answer(q, "⏳ در حال ساخته شدنه")
+            return
+
         async with self.lock:
-            if self.closed or self.event.is_set():
-                await answer(q, "این انتخاب قبلاً ثبت شده یا منقضی شده.")
+            if self.closed or self.event.is_set() or self.selected:
+                if self.cancelled or self.closed:
+                    await answer(q, "این انتخاب قبلاً ثبت شده یا منقضی شده.")
+                else:
+                    await answer(q, "⏳ در حال ساخته شدنه")
                 return
             if action == "cancel":
                 await answer(q, "ساخت زیرنویس لغو شد.")
@@ -358,6 +402,14 @@ class Picker:
             # Retrieve a sending exception if processing failed before waiting.
             await asyncio.gather(self.sender, return_exceptions=True)
         await self.remove_message()
+        if self.selected and self.status is not None and not self.cancelled:
+            current_message = self.status.message
+            if isinstance(current_message, ProgressMessage):
+                try:
+                    await self.context.bot.edit_message_reply_markup(
+                        chat_id=self.chat_id, message_id=current_message.message_id, reply_markup=None)
+                except Exception:
+                    pass
 
 
 def open_picker(context, chat_id, user_id) -> Picker:
@@ -420,9 +472,16 @@ class Slot:
         self.semaphore = semaphore
         self.ticket = ticket
         self.held = False
+        self.cancelled_slot = False
 
     async def __aenter__(self):
+        control = subtitle_cancel.current.get()
+        if control is not None and self not in control.slots:
+            control.slots.append(self)
         await self.semaphore.acquire()
+        if self.cancelled_slot:
+            self.semaphore.release()
+            raise asyncio.CancelledError()
         self.held = True
         return self
 
@@ -439,10 +498,24 @@ class Slot:
         if isinstance(self.ticket, Ticket):
             self.ticket.pause()
 
+    def cancel_release(self):
+        from app.youtube_queue import Ticket
+        self.cancelled_slot = True
+        if self.held:
+            self.held = False
+            self.semaphore.release()
+        if isinstance(self.ticket, Ticket):
+            self.ticket.release(False)
+
     async def resume(self):
         from app.youtube_queue import Ticket
+        if self.cancelled_slot:
+            raise asyncio.CancelledError()
         if isinstance(self.ticket, Ticket):
             await self.ticket.resume()
         if not self.held:
             await self.semaphore.acquire()
+            if self.cancelled_slot:
+                self.semaphore.release()
+                raise asyncio.CancelledError()
             self.held = True

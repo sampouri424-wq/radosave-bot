@@ -8,6 +8,7 @@ receiving bytes are never touched.
 """
 from __future__ import annotations
 
+
 import logging
 import os
 import threading
@@ -77,6 +78,13 @@ class Job:
 
 def start_job(directory, user_id=None, label: str = "", max_bytes: Optional[int] = None) -> Job:
     job = Job(directory, user_id, label, max_bytes=max_bytes)
+    from app import subtitle_cancel
+    control = subtitle_cancel.current.get()
+    if control is not None:
+        control.jobs.append(job)
+        if control.cancelled:
+            job.aborted = True
+            job.abort_reason = "cancelled by user"
     with _lock:
         _jobs[job.directory] = job
     _ensure_watchdog()
@@ -88,6 +96,9 @@ def end_job(job: Optional[Job]) -> None:
     if job is None:
         return
     with _lock:
+        if getattr(job, "ended", False):
+            return
+        job.ended = True
         if _jobs.get(job.directory) is job:
             _jobs.pop(job.directory, None)
     logger.info("Job %s: finished (last stage %s%s)", Path(job.directory).name, job.stage,

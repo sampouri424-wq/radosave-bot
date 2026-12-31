@@ -26,7 +26,9 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import collections
 import contextvars
+import threading
 import functools
 import logging
 import os
@@ -44,7 +46,7 @@ from dataclasses import dataclass, replace as dataclasses_replace
 from pathlib import Path
 from typing import Callable, Optional
 
-from app import jobstate
+from app import jobstate, subtitle_cancel
 from app.downloader import probe_media
 
 logger = logging.getLogger("tg-downloader-bot.subtitles")
@@ -99,6 +101,9 @@ def _hf_token() -> str:
 
 
 def _check_abort(work_dir: Path) -> None:
+    control = subtitle_cancel.current.get()
+    if control is not None:
+        control.check()
     if jobstate.is_aborted_for_path(work_dir):
         raise jobstate.DownloadAborted("subtitle job aborted by watchdog")
 
@@ -148,7 +153,7 @@ def extract_audio_mp3(video_path: Path, out_mp3: Path, work_dir: Path) -> float:
         "-c:a", "libmp3lame", "-b:a", "32k",
         str(out_mp3),
     ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300)
+    res = subtitle_cancel.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300)
     if res.returncode != 0 or not out_mp3.is_file() or out_mp3.stat().st_size == 0:
         err = (res.stderr or "")[-300:]
         if "does not contain any stream" in err.lower() or "output file does not contain" in err.lower():
@@ -175,7 +180,7 @@ def detect_speech_chunks(audio_path: Path, duration: float) -> list[tuple[float,
         "-af", "silencedetect=noise=-32dB:d=0.35",
         "-f", "null", "-",
     ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=180)
+    res = subtitle_cancel.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=180)
     stderr = res.stderr or ""
 
     silences: list[tuple[float, float]] = []
@@ -247,7 +252,7 @@ def _slice_audio(src_audio: Path, start: float, end: float, out_path: Path, *, w
         cmd += ["-c:a", "pcm_s16le", str(out_path)]
     else:
         cmd += ["-c:a", "libmp3lame", "-b:a", "32k", str(out_path)]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=120)
+    res = subtitle_cancel.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=120)
     if res.returncode != 0 or not out_path.is_file():
         raise SubtitleError(f"Audio slice failed: {(res.stderr or '')[-200:]}", reason="extract_failed")
 
@@ -797,7 +802,7 @@ class TextBand:
 def _display_dims(video_path: Path) -> tuple[int, int]:
     """ابعاد تصویر پس از اعمال چرخش متادیتا (همان چیزی که ffmpeg رمزگشایی می‌کند)."""
     try:
-        res = subprocess.run(
+        res = subtitle_cancel.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", str(video_path)],
             capture_output=True, text=True, timeout=30,
         )
@@ -838,7 +843,7 @@ def _sample_gray_frames(video_path: Path, duration: float) -> tuple[list[bytes],
         "-frames:v", str(DETECT_MAX_FRAMES + 2),
         "-f", "rawvideo", "-",
     ]
-    res = subprocess.run(cmd, capture_output=True, timeout=180)
+    res = subtitle_cancel.run(cmd, capture_output=True, timeout=180)
     buf = res.stdout or b""
     size = sw * lower_h
     n = len(buf) // size
@@ -1937,6 +1942,9 @@ def _read_ass_segments(ass_path: Path) -> list[Segment]:
     return out
 
 
+BURN_STALL_SECONDS = 180.0
+
+
 def burn_subtitles(
     video_path: Path,
     ass_path: Path,
@@ -1981,36 +1989,105 @@ def burn_subtitles(
             "-progress", "pipe:1", "-nostats",
             str(out_path),
         ]
+        control = subtitle_cancel.current.get()
+        _check_abort(work_dir)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
+        errors_tail = collections.deque(maxlen=80)
+
+        def drain_stderr():
+            try:
+                if proc.stderr is not None:
+                    while True:
+                        chunk = proc.stderr.readline(4096)
+                        if not chunk:
+                            break
+                        errors_tail.append(chunk[-1000:])
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=drain_stderr, name="subtitle-ffmpeg-stderr", daemon=True)
+        reader.start()
+        if control is not None:
+            control.register(proc)
+
+        last_touch = [time.monotonic()]
         last_pct = -1
-        last_touch = time.monotonic()
+        next_log = 10
+        started = time.monotonic()
+        progress_state = {"at": started, "time": -1}
+        done = threading.Event()
+        stalled = threading.Event()
+
+        def monitor():
+            # Also runs when ffmpeg stops producing any output.
+            while not done.wait(0.5):
+                aborted = jobstate.is_aborted_for_path(work_dir) or (control is not None and control.cancelled)
+                if not aborted and time.monotonic() - progress_state["at"] > BURN_STALL_SECONDS:
+                    stalled.set()
+                    aborted = True
+                if aborted:
+                    if stalled.is_set():
+                        tail = "".join(list(errors_tail))[-800:]
+                        logger.warning("Subtitle burn stalled; killing ffmpeg. Last progress=%s%% stderr=%s",
+                                       max(0, last_pct), tail)
+                    subtitle_cancel.kill(proc)
+                    return
+
+        watcher = threading.Thread(target=monitor, name="subtitle-ffmpeg-watch", daemon=True)
+        watcher.start()
+        logger.info("Subtitle burn progress: 0%s", "%")
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
-                if jobstate.is_aborted_for_path(work_dir):
-                    proc.kill()
-                    raise jobstate.DownloadAborted("subtitle burn aborted by watchdog")
-                line = line.strip()
-                if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
-                    val = line.split("=", 1)[1].strip()
-                    if val.isdigit() and duration > 0:
+                _check_abort(work_dir)
+                if stalled.is_set():
+                    break
+                key, sep, val = line.strip().partition("=")
+                if not sep or key not in ("out_time_us", "out_time_ms", "out_time"):
+                    continue
+                try:
+                    if key == "out_time":
+                        parts = val.strip().split(":")
+                        if len(parts) != 3 or val.strip().startswith("-"):
+                            continue
+                        cur_sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+                    else:
                         cur_sec = int(val) / 1_000_000.0
-                        pct = max(0, min(99, int((cur_sec / duration) * 100)))
-                        now = time.monotonic()
-                        if now - last_touch >= 2.0:
-                            _touch(work_dir)
-                            last_touch = now
-                        if on_progress and pct >= last_pct + 5:
-                            last_pct = pct
-                            on_progress("burn", pct)
-            stderr_tail = proc.stderr.read()[-400:] if proc.stderr else ""
-            rc = proc.wait()
+                except (ValueError, OverflowError):
+                    continue
+                if not math.isfinite(cur_sec) or cur_sec < 0:
+                    continue
+                now = time.monotonic()
+                if cur_sec > progress_state["time"]:
+                    progress_state["time"] = cur_sec
+                    progress_state["at"] = now
+                    if now - last_touch[0] >= 2.0:
+                        _touch(work_dir)
+                        last_touch[0] = now
+                if duration > 0:
+                    pct = max(0, min(99, int((cur_sec / duration) * 100)))
+                    if pct >= next_log:
+                        logger.info("Subtitle burn progress: %s (%.1fs elapsed)", str(pct) + "%", now - started)
+                        next_log = (pct // 10 + 1) * 10
+                    if on_progress and pct >= last_pct + 5:
+                        last_pct = pct
+                        on_progress("burn", pct)
+            rc = proc.wait(timeout=10)
+            reader.join(timeout=2)
+            _check_abort(work_dir)
+            stderr_tail = "".join(list(errors_tail))[-400:]
+            if stalled.is_set():
+                raise SubtitleError("ساخت زیرنویس متوقف شد. لطفاً دوباره امتحان کن.", reason="burn_failed")
+            if rc != 0:
+                logger.warning("Subtitle ffmpeg exited with code %s: %s", rc, stderr_tail)
             return rc, stderr_tail
         except BaseException:
             try:
@@ -2019,9 +2096,21 @@ def burn_subtitles(
             except Exception:
                 pass
             raise
+        finally:
+            done.set()
+            if control is not None:
+                control.unregister(proc)
+            reader.join(timeout=2)
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    if pipe is not None and (pipe is not proc.stderr or not reader.is_alive()):
+                        pipe.close()
+                except Exception:
+                    pass
 
     # اول با کپی صدا بدون کدگذاری مجدد (سریع‌تر و کم‌مصرف‌تر)
     rc, err = _run(["-c:a", "copy"])
+    _check_abort(work_dir)
     if rc != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
         logger.info("Audio copy failed during subtitle burn, retrying with AAC: %s", err[-150:])
         rc, err = _run(["-c:a", "aac", "-b:a", "128k"])
@@ -2029,6 +2118,7 @@ def burn_subtitles(
         raise SubtitleError(f"FFmpeg subtitle burn failed: {err}", reason="burn_failed")
 
     _touch(work_dir)
+    logger.info("Subtitle burn progress: 100%s", "%")
     if on_progress:
         on_progress("burn", 100)
     return out_path
@@ -2081,7 +2171,7 @@ def process_video_subtitles(
 
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="subtitle-detect")
     try:
-        detection = worker.submit(detect)
+        detection = worker.submit(contextvars.copy_context().run, detect)
         if on_progress:
             on_progress("transcribe", 0)
         stage_start = time.monotonic()
