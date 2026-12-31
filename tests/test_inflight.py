@@ -1,6 +1,8 @@
 """In-flight download records and restart notification."""
 import asyncio
 import sys
+import time
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -61,6 +63,12 @@ class FakeBot:
         return True
 
 
+def recent_fixture_time():
+    # The fixtures were recorded when this timestamp was recent.
+    return SimpleNamespace(**{name: getattr(time, name) for name in ("monotonic", "sleep")},
+                           time=lambda: 1798729527 + 60)
+
+
 def reset():
     F._records.clear()
     F._notified.clear()
@@ -77,6 +85,9 @@ class InflightTests(unittest.IsolatedAsyncioTestCase):
         reset()
         self.p = patch.object(F, "_archive_id", return_value=555)
         self.p.start()
+        clock = patch.object(F, "time", recent_fixture_time())
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def tearDown(self):
         self.p.stop()
@@ -144,6 +155,9 @@ class RestoreRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         reset()
+        clock = patch.object(F, "time", recent_fixture_time())
+        clock.start()
+        self.addCleanup(clock.stop)
         self.old_archive = H.ARCHIVE_CHANNEL_ID
         self.old_runtime = H._runtime_archive_channel_id
         H._runtime_archive_channel_id = None

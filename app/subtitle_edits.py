@@ -194,6 +194,7 @@ def render(rec: dict, work: Path, style: dict, segments: list, on_progress=None)
         hide_bands=d["bands"] if style["halo"] else [], out_dims=(w, h),
         halo_font=lay.font_size,
         **({"preserve_position": True} if style.get("offset_y") else {}),
+        **({"karaoke_bands": d["bands"]} if lay.style == "karaoke" and not style["halo"] else {}),
     )
     return out
 
@@ -626,6 +627,8 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
                         caption="🎬 زیرنویس ویرایش‌شده", parse_mode=None, title="RadoSave")
                     h._schedule_auto_delete(context.bot, chat_id, h._delivery_msg_id(sent))
                     delivered = True
+                    from app import subtitle_resend
+                    await subtitle_resend.register(context, chat_id, user_id, sent, "🎬 زیرنویس ویرایش‌شده")
                 except Exception as exc:
                     logger.warning("Large subtitle edit upload failed: %s", type(exc).__name__)
             if not delivered:
@@ -648,6 +651,8 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
                             read_timeout=180, write_timeout=180)
                 sent = await h.tg_retry(upload)
                 h._schedule_auto_delete(context.bot, chat_id, h._msg_id(sent))
+                from app import subtitle_resend
+                await subtitle_resend.register(context, chat_id, user_id, sent, "🎬 زیرنویس ویرایش‌شده")
 
             rec["style"] = style
             rec["data"]["segments"] = segments

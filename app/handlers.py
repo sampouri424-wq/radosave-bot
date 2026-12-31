@@ -382,6 +382,9 @@ async def _send_cached(context, chat_id: int, items: list, caption: str, *, medi
         mid = _delivery_msg_id(m)
         if mid is not None:
             sent_ids.append(mid)
+        if len(items) == 1:
+            from app import subtitle_resend
+            subtitle_resend.note_cached(m, items[0])
 
     if len(items) == 1 and items[0] and items[0][0] == "copy":
         _, src_chat_id, src_message_id = items[0]
@@ -484,6 +487,8 @@ def _is_archive_chat(chat_id: int) -> bool:
 
 async def _auto_delete_after(bot, chat_id: int, message_id: int, delay_seconds: float, due: float) -> None:
     finished = False
+    removed = False
+    gone = False
     try:
         if delay_seconds > 0:
             await asyncio.sleep(delay_seconds)
@@ -491,11 +496,14 @@ async def _auto_delete_after(bot, chat_id: int, message_id: int, delay_seconds: 
         if _is_archive_chat(chat_id):
             return
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        removed = True
         logger.info("Auto-deleted message %s in chat %s after %ss", message_id, chat_id, AUTO_DELETE_SECONDS)
     except asyncio.CancelledError:
         # خاموش شدن سرور: در فایل وضعیت می‌ماند تا بعد از ری‌استارت دوباره زمان‌بندی شود.
         raise
     except Exception as exc:
+        low = str(exc).lower()
+        gone = "not found" in low or "message_id_invalid" in low
         logger.info(
             "Auto-delete skipped for message %s in chat %s (%s: %s)",
             message_id, chat_id, type(exc).__name__, str(exc)[:120],
@@ -505,6 +513,14 @@ async def _auto_delete_after(bot, chat_id: int, message_id: int, delay_seconds: 
             _AUTO_DELETE_PENDING.pop((int(chat_id), int(message_id)), None)
             _save_auto_delete_state()
             _request_auto_delete_remote_sync()
+            if isinstance(chat_id, int) and chat_id > 0:
+                try:
+                    from app import subtitle_resend
+                    await subtitle_resend.after_delete(bot, chat_id, message_id, deleted=removed or gone)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Subtitle resend notice skipped (%s)", type(exc).__name__)
 
 
 def _schedule_auto_delete(bot, chat_id: int, message_id: int, delay_seconds: Optional[float] = None, _due: Optional[float] = None):
@@ -1204,6 +1220,9 @@ async def _archive_large_and_deliver(
             message_id=ref[2],
             caption=user_caption if user_caption is not None else caption,
         )
+        from app import subtitle_resend
+        subtitle_resend.note_archive(user_chat_id, _delivery_msg_id(copied), archive_id, archive_mid=ref[2])
+        subtitle_resend.note_large(copied)
         await resume.mark_delivered(context.bot)
         _schedule_auto_delete(context.bot, user_chat_id, _delivery_msg_id(copied))
         if source_extra:
@@ -1236,18 +1255,20 @@ async def mirror_small_files_to_archive(context, user_chat_id: int, message_ids:
         try:
             # کپشن تمیز آرشیو فقط روی اولین پیام (همان پیامی که کپشن دارد)؛ بقیه بدون تغییر کپی می‌شوند.
             if archive_caption_text is not None and copied == 0 and mid == first_mid:
-                await context.bot.copy_message(
+                archived_copy = await context.bot.copy_message(
                     chat_id=archive_id,
                     from_chat_id=user_chat_id,
                     message_id=mid,
                     caption=archive_caption_text,
                 )
             else:
-                await context.bot.copy_message(
+                archived_copy = await context.bot.copy_message(
                     chat_id=archive_id,
                     from_chat_id=user_chat_id,
                     message_id=mid,
                 )
+            from app import subtitle_resend
+            subtitle_resend.note_archive(user_chat_id, mid, archive_id, archived_copy)
             copied += 1
         except Exception as exc:
             logger.warning(
@@ -1847,6 +1868,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if action == "subpick":
         from app import subtitle_picker
         await subtitle_picker.handle_callback(update, context, user_id)
+        return
+
+    if action == "subrs":
+        from app import subtitle_resend
+        await subtitle_resend.handle_callback(update, context, user_id)
         return
 
     if action == "subedit":
@@ -2987,10 +3013,22 @@ async def _process_download_inner(
         try:
             cap, extra = _plan_delivery_caption(lang, source_caption_cache_get(cache_key), media_type)
             resume.check_shutdown_before_delivery()
-            sent_ids = await _send_cached(context, chat_id, cached, cap, media_type=cache_key[1])
+            from app import subtitle_resend
+            resend_capture = []
+            capture_token = subtitle_resend.capture.set(resend_capture if media_type == "subtitle" else None)
+            try:
+                sent_ids = await _send_cached(context, chat_id, cached, cap, media_type=cache_key[1])
+            finally:
+                subtitle_resend.capture.reset(capture_token)
             await resume.mark_delivered(context.bot)
             await _send_source_followups(context, chat_id, extra, sent_ids)
             _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
+            if media_type == "subtitle" and resend_capture:
+                capture_token = subtitle_resend.capture.set(resend_capture)
+                try:
+                    await subtitle_resend.register(context, chat_id, req_user_id, None, cap, extra, cached=cached)
+                finally:
+                    subtitle_resend.capture.reset(capture_token)
             if media_type == "subtitle":
                 from app import subtitle_edits
                 previous = subtitle_edits.get(req_user_id)
@@ -3388,6 +3426,9 @@ async def _process_download_inner(
 
             upload_limit = effective_max_bytes()
             mtproto_sent = False
+            large_via_archive = False
+            from app import subtitle_resend
+            large_holder = []
 
             if file_size > BOT_API_MAX_BYTES and is_mtproto_enabled() and file_size <= upload_limit:
                 # فایل بزرگ‌تر از سقف Bot API: بدون فشرده‌سازی و با همان کیفیت انتخابی، مستقیم با MTProto (تا ~۲ گیگابایت)
@@ -3398,12 +3439,17 @@ async def _process_download_inner(
                 await safe_edit_message_text(query, t(lang, "uploading_large", size=f"{file_size / 1048576:.0f}"))
                 if get_archive_channel_id() is not None:
                     # کانال آرشیو وصل است: یک بار در آرشیو ذخیره و با copyMessage برای کاربر ارسال می‌شود.
-                    mtproto_sent = await _archive_large_and_deliver(
-                        context, chat_id, file_path, sent_kind, archive_post_caption, cache_key, url,
-                        user_caption=caption,
-                        source_extra=source_extra,
-                        audio_meta=audio_tags(source_data) if media_type == "audio" else None,
-                    )
+                    large_token = subtitle_resend.large_delivery.set(large_holder)
+                    try:
+                        mtproto_sent = await _archive_large_and_deliver(
+                            context, chat_id, file_path, sent_kind, archive_post_caption, cache_key, url,
+                            user_caption=caption,
+                            source_extra=source_extra,
+                            audio_meta=audio_tags(source_data) if media_type == "audio" else None,
+                        )
+                    finally:
+                        subtitle_resend.large_delivery.reset(large_token)
+                    large_via_archive = bool(mtproto_sent)
                 try:
                   if not mtproto_sent:
                     mt_sent_msg = await mtproto_uploader.send_large_file(
@@ -3438,6 +3484,13 @@ async def _process_download_inner(
                 queue_ok = True
                 if media_type == "subtitle":
                     from app import subtitle_edits
+                    large_token = subtitle_resend.large_delivery.set(large_holder)
+                    try:
+                        await subtitle_resend.register_large(
+                            context, chat_id, req_user_id, caption, source_extra, large_via_archive,
+                            locals().get("mt_sent_msg"), archive_post_caption)
+                    finally:
+                        subtitle_resend.large_delivery.reset(large_token)
                     await subtitle_edits.deliver_panel(
                         context, chat_id, req_user_id, locals().get("sub_edit_token"))
                 try:
@@ -3581,6 +3634,12 @@ async def _process_download_inner(
             _schedule_auto_delete(context.bot, chat_id, _msg_id(locals().get("sent_msg")))
 
             if media_type == "subtitle":
+                delivered_video = locals().get("sent_msg")
+                # Only real Telegram videos (or mocks in tests) are offered; never documents.
+                if not getattr(delivered_video, "document", None) or getattr(delivered_video, "video", None):
+                    await subtitle_resend.register(
+                        context, chat_id, req_user_id, delivered_video, caption, source_extra,
+                        archive_caption=archive_post_caption)
                 from app import subtitle_edits
                 await subtitle_edits.deliver_panel(
                     context, chat_id, req_user_id, locals().get("sub_edit_token"))

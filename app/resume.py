@@ -151,9 +151,18 @@ def note_pinned_text(text: Optional[str]) -> None:
         pass
 
 
+_resend_preserved = False
+
+
+def _mark_resend_preserved() -> None:
+    global _resend_preserved
+    _resend_preserved = True
+
+
 def _loaded_reset() -> None:
-    global _loaded
+    global _loaded, _resend_preserved
     _loaded = False
+    _resend_preserved = False
 
 
 # ---------------- document storage ----------------
@@ -167,7 +176,12 @@ def _serialize() -> bytes:
         jobs.append(r)
     jobs.sort(key=lambda r: float(r.get("created", 0)))
     jobs = jobs[-MAX_JOBS:]
-    return json.dumps({"v": 1, "jobs": jobs}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    doc = {"v": 1, "jobs": jobs}
+    from app import subtitle_resend
+    resend = subtitle_resend.snapshot()
+    if resend:
+        doc["resend"] = resend
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 async def _download_doc(bot, pointer: dict) -> Optional[dict]:
@@ -184,6 +198,11 @@ async def _download_doc(bot, pointer: dict) -> Optional[dict]:
 def _merge_doc(doc: Optional[dict]) -> None:
     if not doc:
         return
+    try:
+        from app import subtitle_resend
+        subtitle_resend.merge(doc.get("resend"))
+    except Exception as exc:
+        logger.warning("Resume: could not read resend records (%s)", type(exc).__name__)
     for r in doc.get("jobs") or []:
         if not isinstance(r, dict) or not r.get("id"):
             continue
@@ -252,6 +271,18 @@ async def save(bot=None) -> bool:
     async with write_lock:
         try:
             from telegram import InputFile, InputMediaDocument
+            if not _loaded and not _resend_preserved:
+                # Never overwrite resend records written by an earlier process.
+                from app import subtitle_resend
+                if _pointer is None:
+                    await _read_pointer_from_archive(bot)
+                if _pointer is not None:
+                    previous = await _download_doc(bot, _pointer)
+                    if previous is None:
+                        logger.warning("Resume: save skipped because the stored jobs document could not be read.")
+                        return False
+                    subtitle_resend.merge(previous.get("resend"))
+                    _mark_resend_preserved()
             payload = _serialize()
             if _pointer is not None:
                 try:
@@ -638,6 +669,13 @@ async def _deliver_archived(bot, rec: dict) -> bool:
         logger.info("Resume: archived copy failed for job %s (%s); re-running instead.", rec["id"], type(exc).__name__)
         return False
     H._schedule_auto_delete_many(bot, rec["chat_id"], sent_ids)
+    if rec.get("media_type") == "subtitle" and len(sent_ids) == 1 and len(archived) == 1:
+        from types import SimpleNamespace
+        from app import subtitle_resend
+        subtitle_resend.note_archive(rec["chat_id"], sent_ids[0], archive_id, archive_mid=int(archived[0]["m"]))
+        await subtitle_resend.register(
+            SimpleNamespace(bot=bot), rec["chat_id"], rec.get("user_id"),
+            SimpleNamespace(message_id=sent_ids[0]), archived[0].get("caption") or "")
     if rec.get("message_id"):
         try:
             await bot.delete_message(chat_id=rec["chat_id"], message_id=rec["message_id"])

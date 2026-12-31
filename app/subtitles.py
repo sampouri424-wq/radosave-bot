@@ -2678,6 +2678,7 @@ def burn_subtitles(
     out_dims: Optional[tuple[int, int]] = None,
     halo_font: Optional[float] = None,
     preserve_position: bool = False,
+    karaoke_bands: Optional[list[TextBand]] = None,
 ) -> Path:
     """چسباندن زیرنویس ASS روی ویدیو با مصرف کم CPU و گزارش درصد پیشرفت."""
     _check_abort(work_dir)
@@ -2710,6 +2711,28 @@ def burn_subtitles(
                                        preserve_position=preserve_position):
             hide = [f"ass='{_escape_ffmpeg_filter_path(cover_path)}':fontsdir='{fonts_esc}'"]
             sub_filter = f"ass='{_escape_ffmpeg_filter_path(moved_path)}':fontsdir='{fonts_esc}'"
+
+    from app import subtitle_karaoke_bg
+    if subtitle_karaoke_bg.is_karaoke(ass_path):
+        karaoke_text = moved_path if hide else Path(ass_path)
+        karaoke_bg = Path(work_dir) / f"karaoke_background_{uuid.uuid4().hex}.ass"
+        temporary = _cover_temp_files.get()
+        if temporary is not None:
+            temporary.append(karaoke_bg)
+        try:
+            built = subtitle_karaoke_bg.build(
+                video_path, karaoke_text, karaoke_bg, duration, work_dir,
+                bands=list(hide_bands or []) + list(karaoke_bands or []),
+                cover_path=cover_path if hide else None,
+            )
+        except jobstate.DownloadAborted:
+            raise
+        except Exception as exc:
+            _check_abort(work_dir)
+            logger.warning("Could not build karaoke background: %s", exc)
+            raise
+        if built:
+            hide.append(f"ass='{_escape_ffmpeg_filter_path(karaoke_bg)}':fontsdir='{fonts_esc}'")
 
     if hide:
         chain = ([scale_filter] if scale_filter else []) + hide + [sub_filter]

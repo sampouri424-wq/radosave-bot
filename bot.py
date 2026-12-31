@@ -313,7 +313,22 @@ def install_outgoing_guard() -> None:
             chat_id = data.get("chat_id")
             text = data.get("text") if endpoint == "sendMessage" else None
             logger.info("Outgoing %s to chat %s", endpoint, chat_id)
-            if endpoint == "sendMessage" and isinstance(text, str) and not _chat_is_channel_like(chat_id):
+            # Each subtitled video needs its own resend notice; never drop these.
+            resend_notice = False
+            markup = data.get("reply_markup")
+            if endpoint == "sendMessage" and markup is not None:
+                try:
+                    rows = getattr(markup, "inline_keyboard", None)
+                    if rows is None and isinstance(markup, dict):
+                        rows = markup.get("inline_keyboard")
+                    for row in rows or []:
+                        for button in row:
+                            cb = button.get("callback_data") if isinstance(button, dict) else getattr(button, "callback_data", None)
+                            if isinstance(cb, str) and cb.startswith("subrs:"):
+                                resend_notice = True
+                except Exception:
+                    pass
+            if endpoint == "sendMessage" and isinstance(text, str) and not _chat_is_channel_like(chat_id) and not resend_notice:
                 now = time.monotonic()
                 key = str(chat_id)
                 items = [(t, x) for (t, x) in _RECENT_TEXTS.get(key, []) if now - t <= _IDENTICAL_WINDOW]
