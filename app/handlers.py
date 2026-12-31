@@ -2500,7 +2500,9 @@ async def _process_download(
         cover_user = getattr(getattr(query, "from_user", None), "id", None)
         if not is_authorized(cover_user) or not can_use_covers(cover_user):
             cover_handlers.clear_mode(cover_user)
-            await safe_edit_message_text(query, cover_handlers.ADMIN_ONLY)
+            from app.config import is_cover_tool_enabled
+            notice = cover_handlers.ADMIN_ONLY if is_cover_tool_enabled() else cover_handlers.DISABLED
+            await safe_edit_message_text(query, notice)
             return
     if media_type == "video":
         # دکمه‌های قدیمی 480/720/1080 از پیام‌های قبلی به ۳۶۰p یا کیفیت اصلی نگاشت می‌شوند

@@ -13,7 +13,7 @@ from typing import Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.config import can_use_covers
+from app.config import can_use_covers, is_cover_tool_enabled
 
 logger = logging.getLogger("tg-downloader-bot.handlers")
 
@@ -36,6 +36,7 @@ ADMIN_ONLY = bi(
     "⛔️ ابزار کاور ویدیو فعلاً فقط برای ادمین فعال است.",
     "⛔️ The video cover tool is currently admin-only.",
 )
+DISABLED = "ابزار کاور ویدیو فعلاً غیرفعال است. / The video cover tool is currently disabled."
 AI_UNAVAILABLE = bi(
     "⚠️ بهبود با هوش مصنوعی فعلاً در دسترس نیست. لطفاً کمی بعد دوباره تلاش کنید.",
     "⚠️ AI enhancement is currently unavailable. Please try again a little later.",
@@ -225,6 +226,10 @@ async def handle_message(update, context, user_id: int, url: Optional[str], lang
     """Handle a text message when the user is in the cover tool. Return True if consumed."""
     from app import handlers as h
 
+    if not is_cover_tool_enabled():
+        clear_mode(user_id)
+        return False
+
     title_token = _waiting_title.get(user_id)
     if user_id not in _waiting_link and not title_token:
         return False
@@ -303,6 +308,9 @@ async def handle_message(update, context, user_id: int, url: Optional[str], lang
 
 async def _start_derived(message, user, context, user_id, lang, token, media_type) -> None:
     from app import handlers as h
+    if not is_cover_tool_enabled():
+        clear_mode(user_id)
+        return
     rec = _record_get(token)
     if not rec:
         await h.tg_retry(lambda: message.reply_text(EXPIRED))
@@ -320,6 +328,11 @@ async def handle_callback(update, context, user_id, lang) -> None:
     query = update.callback_query
     parts = (query.data or "").split(":")
     act = parts[1] if len(parts) >= 2 else ""
+
+    if not is_cover_tool_enabled():
+        clear_mode(user_id)
+        await h._safe_answer_query(query, "ابزار کاور ویدیو فعلاً غیرفعال است.", show_alert=True)
+        return
 
     if act in {"back", "cancel"} and len(parts) == 2:
         clear_mode(user_id)
@@ -527,6 +540,10 @@ async def process(query, context, url: str, media_type: str, quality: str, lang:
     from app import handlers as h
     from app.covers import Cover, download_covers, CoverError
     from app.cover_ai import AIUnavailable, upscale
+
+    if not is_cover_tool_enabled():
+        await h.safe_edit_message_text(query, DISABLED)
+        return
 
     chat_id = query.message.chat_id
     user = getattr(query, "from_user", None)

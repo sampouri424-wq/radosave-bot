@@ -44,7 +44,13 @@ def is_cover_admin_only() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def is_cover_tool_enabled() -> bool:
+    return os.getenv("COVER_TOOL_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def can_use_covers(user_id) -> bool:
+    if not is_cover_tool_enabled():
+        return False
     if not is_cover_admin_only():
         return True
     try:

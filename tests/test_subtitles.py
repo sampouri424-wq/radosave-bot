@@ -50,7 +50,7 @@ class TestSubtitleConfigAndKeyboard(unittest.TestCase):
                 row = next(r for r in rows if any(b.callback_data == "submode:open" for b in r))
                 self.assertEqual(row[0].callback_data, "submode:open")
                 self.assertEqual(row[0].icon_custom_emoji_id, "5886371069941523029")
-                self.assertIn("cover:open", [b.callback_data for r in rows for b in r])
+                self.assertNotIn("cover:open", [b.callback_data for r in rows for b in r])
                 back = [b.callback_data for r in subtitle_mode_keyboard(lang).inline_keyboard for b in r]
                 self.assertIn("submode:back", back)
         with patch.dict(os.environ, {"SUBTITLES_ADMIN_ONLY": "false"}):

@@ -28,7 +28,7 @@ def make_image(path, size=(320, 180), color=(30, 120, 200)):
 
 class TestCoverAccess(unittest.TestCase):
     def setUp(self):
-        self.env = patch.dict(os.environ, {"COVER_ADMIN_ONLY": "true", "SUBTITLES_ADMIN_ONLY": "true"})
+        self.env = patch.dict(os.environ, {"COVER_TOOL_ENABLED": "true", "COVER_ADMIN_ONLY": "true", "SUBTITLES_ADMIN_ONLY": "true"})
         self.env.start()
 
     def tearDown(self):
@@ -257,7 +257,7 @@ class TestCoverAI(unittest.TestCase):
 class TestCoverFlow(unittest.TestCase):
     def setUp(self):
         from app import support
-        self.env = patch.dict(os.environ, {"COVER_ADMIN_ONLY": "true"})
+        self.env = patch.dict(os.environ, {"COVER_TOOL_ENABLED": "true", "COVER_ADMIN_ONLY": "true"})
         self.env.start()
         self.uid = ADMIN
         self.counter = 100
