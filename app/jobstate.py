@@ -61,6 +61,11 @@ class Job:
             self.stage = stage
             self.stage_started = time.monotonic()
         self.last_progress = time.monotonic()
+        try:
+            from app import resume
+            resume.note_stage(stage)
+        except Exception:
+            pass
 
     def touch(self, done: Optional[int] = None) -> None:
         if done is not None:

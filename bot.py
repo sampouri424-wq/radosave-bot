@@ -33,6 +33,7 @@ from app.handlers import (
 )
 from app import members
 from app import inflight
+from app import resume
 from telegram.ext import TypeHandler
 from app.support import (
     route_document_message,
@@ -301,7 +302,7 @@ async def run_webhook(base_url: str) -> None:
         except Exception as exc:
             logger.warning("Members restore failed: %s", type(exc).__name__)
         try:
-            inflight.start_startup_check(application.bot)
+            resume.start_startup_check(application.bot)
         except Exception as exc:
             logger.warning("In-flight restart check failed to start: %s", type(exc).__name__)
 
@@ -321,6 +322,7 @@ async def run_webhook(base_url: str) -> None:
 
         await stop_event.wait()
         logger.info("Shutdown signal received; stopping (webhook stays registered).")
+        resume._shutting_down = True
     finally:
         # نکته مهم: هرگز delete_webhook صدا زده نمی‌شود تا پیام بعدی کاربر سرویس رندر را بیدار کند.
         try:
@@ -342,6 +344,10 @@ async def run_webhook(base_url: str) -> None:
                 prefetch_manager.cancel_all()
             except Exception as exc:
                 logger.warning("Prefetch cleanup failed: %s", type(exc).__name__)
+            try:
+                await resume.on_shutdown(application.bot)
+            except Exception as exc:
+                logger.warning("Resume shutdown save failed: %s", type(exc).__name__)
             try:
                 await inflight.flush(application.bot)
             except Exception as exc:
@@ -381,11 +387,12 @@ def main() -> None:
         except Exception as exc:
             logger.warning("Members restore failed: %s", type(exc).__name__)
         try:
-            inflight.start_startup_check(application.bot)
+            resume.start_startup_check(application.bot)
         except Exception as exc:
             logger.warning("In-flight restart check failed to start: %s", type(exc).__name__)
 
     async def _post_stop(application):
+        resume._shutting_down = True
         try:
             # post_stop قبل از shutdown اجرا می‌شود، پس bot هنوز می‌تواند درخواست بفرستد.
             await flush_auto_delete_state(application.bot)
@@ -400,6 +407,10 @@ def main() -> None:
             prefetch_manager.cancel_all()
         except Exception as exc:
             logger.warning("Prefetch cleanup failed: %s", type(exc).__name__)
+        try:
+            await resume.on_shutdown(application.bot)
+        except Exception as exc:
+            logger.warning("Resume shutdown save failed: %s", type(exc).__name__)
         try:
             await inflight.flush(application.bot)
         except Exception as exc:

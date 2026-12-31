@@ -70,6 +70,26 @@ def _record_new(**data) -> str:
     return token
 
 
+def snapshot_record(token: str) -> Optional[dict]:
+    """JSON-safe copy of a cover session record, for resuming the job after a restart."""
+    rec = _record_get(token) if token else None
+    if not rec:
+        return None
+    import json
+    try:
+        return json.loads(json.dumps(rec, default=str))
+    except Exception:
+        return None
+
+
+def restore_record(token: str, rec: dict) -> None:
+    """Put a saved cover session record back after a restart."""
+    if token and isinstance(rec, dict):
+        restored = dict(rec)
+        restored["created"] = time.time()
+        _records[token] = restored
+
+
 def _record_get(token: str) -> Optional[dict]:
     rec = _records.get(token)
     if rec and time.time() - rec["created"] > _RECORD_TTL:
@@ -582,6 +602,7 @@ async def process(query, context, url: str, media_type: str, quality: str, lang:
             h.jobstate.stage(job, "uploading")
             h.request_monitor.safe(monitor, "set_stage", "upload")
             h.request_monitor.safe(monitor, "set_size", sum(c.path.stat().st_size for c in items))
+            h.resume.check_shutdown_before_delivery()
             for i, c in enumerate(items, 1):
                 token = None
                 markup = None
@@ -631,6 +652,7 @@ async def process(query, context, url: str, media_type: str, quality: str, lang:
                 mid = h._msg_id(sent)
                 if isinstance(mid, int):
                     sent_ids.append(mid)
+                    await h.resume.mark_delivered(context.bot)
                 if media_type == "cover_design":
                     _last_thumbnails[user_id] = {"lineage": lineage, "params": dict(params)}
                     _last_thumbnails.move_to_end(user_id)
@@ -649,6 +671,8 @@ async def process(query, context, url: str, media_type: str, quality: str, lang:
             except Exception:
                 h._schedule_auto_delete_many(context.bot, chat_id, [h._msg_id(query.message)])
     except asyncio.CancelledError:
+        raise
+    except h.resume.InterruptedByShutdown:
         raise
     except Exception as exc:
         logger.warning("Cover request failed (%s): %s", media_type, type(exc).__name__)

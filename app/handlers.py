@@ -21,6 +21,7 @@ from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from app.progress import ProgressReporter
 from app import jobstate
 from app import inflight
+from app import resume
 from telegram.ext import ContextTypes
 
 from app.config import (
@@ -483,6 +484,10 @@ def pinned_extra_entries_safe() -> list:
         extra += subtitle_prefs.pinned_entries()
     except Exception:
         pass
+    try:
+        extra += resume.pinned_entries()
+    except Exception:
+        pass
     return extra
 
 
@@ -506,6 +511,11 @@ def _build_auto_delete_state_text(entries: list) -> str:
     try:
         from app import subtitle_prefs
         extra = list(extra) + subtitle_prefs.pinned_entries()
+    except Exception:
+        pass
+    try:
+        # اشاره‌گر سند کارهای در حال انجام (ادامه‌ی خودکار بعد از ری‌استارت)
+        extra = list(extra) + resume.pinned_entries()
     except Exception:
         pass
     body = json.dumps(kept + extra, separators=(",", ":"))
@@ -573,6 +583,10 @@ async def _read_archive_auto_delete_state(bot):
         try:
             from app import inflight as _inflight_mod
             _inflight_mod.note_pinned_text(text)
+        except Exception:
+            pass
+        try:
+            resume.note_pinned_text(text)
         except Exception:
             pass
         try:
@@ -1047,6 +1061,8 @@ async def _archive_large_and_deliver(
     ref = ("copy", int(archive_id), int(ref[2]))
     file_id_cache_put(cache_key, [ref])
     logger.info("Stored large file in private archive channel %s (msg %s): %s", archive_id, ref[2], url)
+    await resume.note_archived([{"m": int(ref[2]), "caption": user_caption if user_caption is not None else caption}], context.bot)
+    resume.check_shutdown_before_delivery()
     try:
         copied = await context.bot.copy_message(
             chat_id=user_chat_id,
@@ -1054,6 +1070,7 @@ async def _archive_large_and_deliver(
             message_id=ref[2],
             caption=user_caption if user_caption is not None else caption,
         )
+        await resume.mark_delivered(context.bot)
         _schedule_auto_delete(context.bot, user_chat_id, _delivery_msg_id(copied))
         if source_extra:
             await _send_source_followups(context, user_chat_id, source_extra, [])
@@ -2492,7 +2509,13 @@ async def _process_download(
     # محدودیت هر کاربر: فقط یک دانلود در صف یا در حال انجام. اسلات همین‌جا گرفته می‌شود
     # (بدون await بین بررسی و ثبت) و در finally همیشه آزاد می‌شود.
     inflight_token = None
+    resume_job_id = None
     limit_user_id = getattr(getattr(query, "from_user", None), "id", None)
+    if not resume.accepting_jobs() and resume.current_job() is None:
+        # Shutting down (SIGTERM): save the job so the next process runs it, and do not start it here.
+        logger.info("Shutdown in progress: job for user %s saved for automatic resume: %s", limit_user_id, url)
+        await _save_job_for_resume(query, context, limit_user_id, url, media_type, quality, lang)
+        return
     if not _begin_user_download(limit_user_id):
         logger.info("Per-user limit: user %s already has a download queued or running; rejected %s", limit_user_id, url)
         await _tell_user_download_busy(query, lang)
@@ -2519,10 +2542,60 @@ async def _process_download(
             )
         except Exception:
             inflight_token = None
-        await _process_download_inner(query, context, url, media_type, quality, lang)
+        try:
+            _m = getattr(query, "message", None)
+            resume_job_id = await resume.begin(
+                getattr(context, "bot", None),
+                limit_user_id,
+                getattr(_m, "chat_id", None) or getattr(getattr(_m, "chat", None), "id", None),
+                lang, url, media_type, quality,
+                getattr(_m, "message_id", None),
+                extra=await _resume_extra(media_type, quality),
+            )
+        except Exception:
+            resume_job_id = None
+        try:
+            await _process_download_inner(query, context, url, media_type, quality, lang)
+        except resume.InterruptedByShutdown:
+            logger.info("Job for user %s stopped before delivery because of shutdown; it will be resumed.", limit_user_id)
     finally:
+        await resume.end(resume_job_id, getattr(context, "bot", None))
         inflight.finish(inflight_token)
         _end_user_download(limit_user_id)
+
+
+async def _resume_extra(media_type: str, quality: str) -> Optional[dict]:
+    """Extra durable data for a job: cover session record, subtitle font/style."""
+    extra: dict = {}
+    try:
+        if media_type in {"cover", "cover_ai", "cover_design"}:
+            from app import cover_handlers
+            snap = cover_handlers.snapshot_record(quality)
+            if snap:
+                extra["cover_record"] = snap
+        if media_type == "subtitle":
+            job = resume.current_job()
+            if job and job.get("appearance"):
+                extra["appearance"] = job["appearance"]
+    except Exception:
+        pass
+    return extra or None
+
+
+async def _save_job_for_resume(query, context, user_id, url, media_type, quality, lang) -> None:
+    try:
+        _m = getattr(query, "message", None)
+        jid = await resume.begin(
+            getattr(context, "bot", None), user_id,
+            getattr(_m, "chat_id", None) or getattr(getattr(_m, "chat", None), "id", None),
+            lang, url, media_type, quality, getattr(_m, "message_id", None),
+            extra=await _resume_extra(media_type, quality),
+        )
+        if jid and jid in resume._jobs:
+            resume._jobs[jid]["status"] = "resume"
+            await resume.save(getattr(context, "bot", None))
+    except Exception as exc:
+        logger.warning("Could not save job for resume during shutdown (%s)", type(exc).__name__)
 
 
 def _subtitle_picker_lifecycle(fn):
@@ -2573,10 +2646,14 @@ async def _process_download_inner(
     picker = None
     if media_type == "subtitle" and req_user_id:
         from app import subtitle_picker
-        picker = subtitle_picker.open_picker(context, chat_id, req_user_id)
-        query = subtitle_picker.StatusQuery(query)
-        query._picker = picker
-        picker.status = query
+        _rj = resume.current_job() or {}
+        if _rj.get("resumes") and _rj.get("appearance"):
+            picker = None  # resumed job whose font/style was already chosen
+        else:
+            picker = subtitle_picker.open_picker(context, chat_id, req_user_id)
+            query = subtitle_picker.StatusQuery(query)
+            query._picker = picker
+            picker.status = query
 
     cached = file_id_cache_get(cache_key)
     if picker is not None:
@@ -2615,7 +2692,9 @@ async def _process_download_inner(
         prefetch_manager.cancel_user(req_user_id)
         try:
             cap, extra = _plan_delivery_caption(lang, source_caption_cache_get(cache_key), media_type)
+            resume.check_shutdown_before_delivery()
             sent_ids = await _send_cached(context, chat_id, cached, cap)
+            await resume.mark_delivered(context.bot)
             await _send_source_followups(context, chat_id, extra, sent_ids)
             _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
             if media_type == "subtitle":
@@ -2741,6 +2820,7 @@ async def _process_download_inner(
                 if len(items) > 1 or items[0].kind == "photo":
                     request_monitor.safe(monitor, "set_stage", "upload")
                     jobstate.stage(locals().get("job"), "uploading")
+                    resume.check_shutdown_before_delivery()
                     try:
                         request_monitor.safe(monitor, "set_size", sum(it.path.stat().st_size for it in items))
                     except OSError:
@@ -2750,6 +2830,7 @@ async def _process_download_inner(
                     refs = await _send_photo_items(context, chat_id, items, caption, sent_ids=photo_msg_ids)
                     if refs and len(refs) == len(items):
                         file_id_cache_put(cache_key, refs)
+                    await resume.mark_delivered(context.bot)
                     await mirror_small_files_to_archive(context, chat_id, photo_msg_ids, archive_post_caption)
                     await _send_source_followups(context, chat_id, source_extra, photo_msg_ids)
                     _schedule_auto_delete_many(context.bot, chat_id, photo_msg_ids)
@@ -2810,10 +2891,17 @@ async def _process_download_inner(
                     from app import subtitle_prefs
                     if picker is not None:
                         from app.subtitles import finish_video_subtitles
-                        preparing = asyncio.ensure_future(asyncio.to_thread(
-                            process_video_subtitles, file_path, tmp_dir, _on_sub_progress,
-                            prepare_only=True,
-                        ))
+                        saved_prepared = (resume.current_job() or {}).get("prepared")
+                        if saved_prepared:
+                            async def _reuse_prepared():
+                                return {"prepared": resume.restore_prepared(saved_prepared, file_path, tmp_dir)}
+                            preparing = asyncio.ensure_future(_reuse_prepared())
+                            logger.info("Subtitle resume: reusing saved transcript/translation.")
+                        else:
+                            preparing = asyncio.ensure_future(asyncio.to_thread(
+                                process_video_subtitles, file_path, tmp_dir, _on_sub_progress,
+                                prepare_only=True,
+                            ))
                         try:
                             prepared_res = await asyncio.shield(preparing)
                         except asyncio.CancelledError:
@@ -2822,6 +2910,13 @@ async def _process_download_inner(
                         if pending_edits:
                             await asyncio.gather(*pending_edits, return_exceptions=True)
                             pending_edits.clear()
+                        try:
+                            await resume.update(
+                                context.bot, prepared=resume.dump_prepared(prepared_res["prepared"]),
+                                stage="prepared",
+                            )
+                        except Exception:
+                            logger.info("Could not save subtitle transcript for resume")
                         if not picker.event.is_set():
                             picker_slot.suspend()
                             jobstate.stage(locals().get("job"), "choosing_subtitle")
@@ -2832,7 +2927,14 @@ async def _process_download_inner(
                                         await query._safe_locked(ready_text)
                             else:
                                 await safe_edit_message_text(query, ready_text)
-                        appearance = await picker.wait()
+                        saved_appearance = (resume.current_job() or {}).get("appearance")
+                        if saved_appearance and resume.current_job().get("resumes"):
+                            # Resumed job: the user had already chosen this font/style.
+                            appearance = dict(saved_appearance)
+                            picker.event.set()
+                        else:
+                            appearance = await picker.wait()
+                            await resume.update(context.bot, appearance=dict(appearance))
                         if not picker_slot.held:
                             await safe_edit_message_text(query, "⏳ در صف ساخت زیرنویس…")
                             await picker_slot.resume()
@@ -2852,9 +2954,22 @@ async def _process_download_inner(
                             raise
                     else:
                         appearance = None
-                        sub_res = await asyncio.to_thread(
-                            process_video_subtitles, file_path, tmp_dir, _on_sub_progress
-                        )
+                        _rj = resume.current_job() or {}
+                        if media_type == "subtitle" and _rj.get("resumes") and _rj.get("appearance"):
+                            appearance = dict(_rj["appearance"])
+                        saved_prepared = (resume.current_job() or {}).get("prepared")
+                        if saved_prepared:
+                            from app.subtitles import finish_video_subtitles
+                            sub_res = await asyncio.to_thread(
+                                finish_video_subtitles,
+                                resume.restore_prepared(saved_prepared, file_path, tmp_dir),
+                                on_progress=_on_sub_progress, appearance=appearance,
+                            )
+                        else:
+                            sub_res = await asyncio.to_thread(
+                                process_video_subtitles, file_path, tmp_dir, _on_sub_progress,
+                                appearance=appearance,
+                            )
                 finally:
                     if pending_edits:
                         await asyncio.gather(*pending_edits, return_exceptions=True)
@@ -2881,6 +2996,7 @@ async def _process_download_inner(
                 sent_kind = _mtproto_kind(media_type, file_path)
                 request_monitor.safe(monitor, "set_stage", "upload")
                 jobstate.stage(locals().get("job"), "uploading")
+                resume.check_shutdown_before_delivery()
                 await safe_edit_message_text(query, t(lang, "uploading_large", size=f"{file_size / 1048576:.0f}"))
                 if get_archive_channel_id() is not None:
                     # کانال آرشیو وصل است: یک بار در آرشیو ذخیره و با copyMessage برای کاربر ارسال می‌شود.
@@ -2902,6 +3018,7 @@ async def _process_download_inner(
                         **({"performer": audio_tags(source_data)[1]} if media_type == "audio" and audio_tags(source_data)[1] else {}),
                     )
                     mtproto_sent = True
+                    await resume.mark_delivered(context.bot)
                     _schedule_auto_delete(context.bot, chat_id, _delivery_msg_id(mt_sent_msg))
                     await _send_source_followups(context, chat_id, source_extra, [])
                     logger.info("Sent large file via MTProto: %s (%s/%s, %.1f MB)", url, media_type, quality, file_size / 1048576)
@@ -2957,6 +3074,7 @@ async def _process_download_inner(
 
             request_monitor.safe(monitor, "set_stage", "upload")
             jobstate.stage(locals().get("job"), "uploading")
+            resume.check_shutdown_before_delivery()
             await safe_edit_message_text(query, t(lang, "uploading"))
             meta = await asyncio.to_thread(probe_media, file_path)
 
@@ -3049,6 +3167,7 @@ async def _process_download_inner(
             if ref:
                 file_id_cache_put(cache_key, [ref])
                 logger.info("Stored Telegram file_id in cache: %s (%s/%s, %s)", url, media_type, quality, ref[0])
+            await resume.mark_delivered(context.bot)
             # فایل تازه دانلودشده (<= ۴۹ مگابایت): نسخه در کانال آرشیو هم ذخیره می‌شود (کش file_id دست‌نخورده می‌ماند)
             await mirror_small_files_to_archive(context, chat_id, [_msg_id(locals().get("sent_msg"))], archive_post_caption)
             follow_ids: list = []
@@ -3144,6 +3263,8 @@ async def _process_download_inner(
             request_monitor.safe(monitor, "report_failure", sys.exc_info()[1])
         logger.error("ffmpeg timeout for %s", url)
         await safe_edit_message_text(query, t(lang, "err_timeout"))
+    except resume.InterruptedByShutdown:
+        raise
     except Exception as exc:
         if is_drm_error(exc):
             if not queue_ok:
