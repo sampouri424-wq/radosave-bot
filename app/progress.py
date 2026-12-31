@@ -406,6 +406,14 @@ class ProgressReporter:
         from telegram.error import BadRequest, RetryAfter, TelegramError
 
         async def do(t: str, rich: bool):
+            lock = getattr(self.query, "_lock", None) if hasattr(self.query, "_selected") else None
+            if lock is not None:
+                async with lock:
+                    if getattr(self.query, "_selected", False):
+                        return None
+                    if rich:
+                        return await self.query._current.edit_message_text(t, parse_mode="HTML")
+                    return await self.query._current.edit_message_text(t)
             if rich:
                 return await self.query.edit_message_text(t, parse_mode="HTML")
             return await self.query.edit_message_text(t)

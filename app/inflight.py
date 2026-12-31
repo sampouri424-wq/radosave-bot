@@ -172,6 +172,19 @@ def start(user_id, chat_id, lang: str, message_id=None, bot=None) -> Optional[in
         return None
 
 
+def replace_message(chat_id, old_id, new_id) -> None:
+    try:
+        changed = False
+        for rec in _records.values():
+            if rec.get("chat_id") == int(chat_id) and rec.get("message_id") == old_id:
+                rec["message_id"] = int(new_id)
+                changed = True
+        if changed:
+            _schedule_write()
+    except Exception:
+        pass
+
+
 def finish(token) -> None:
     """Remove the record when the download finished, failed or was aborted. Never raises."""
     try:

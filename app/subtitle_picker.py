@@ -25,6 +25,130 @@ class PickerCancelled(SubtitleError):
     pass
 
 
+def progress_text(font: str, pct: int = 0) -> str:
+    label = fonts.FONTS.get(font, fonts.FONTS["sahel"])["label"]
+    digits = str(pct).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+    return f"⏳ در حال ساخت زیرنویس با فونت {label}… {digits}٪"
+
+
+async def dismiss_message(bot, chat_id, message_id, photo: bool = False) -> None:
+    """Delete a menu, or leave a short confirmation without buttons if deletion fails."""
+    if not message_id:
+        return
+    try:
+        deleted = await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        if deleted is False:
+            raise RuntimeError("Telegram did not delete the message")
+        return
+    except Exception as exc:
+        if "not found" in str(exc).lower():
+            return
+        logger.info("Could not delete subtitle menu: %s", type(exc).__name__)
+    empty = None
+    methods = ["edit_message_caption", "edit_message_text"]
+    if not photo:
+        methods.reverse()
+    for method in methods:
+        try:
+            field = "caption" if method == "edit_message_caption" else "text"
+            await getattr(bot, method)(chat_id=chat_id, message_id=message_id,
+                                       reply_markup=empty, **{field: "✅"})
+            break
+        except Exception as exc:
+            if "not modified" in str(exc).lower():
+                break
+
+
+def is_photo(message) -> bool:
+    return bool(getattr(message, "photo", None))
+
+
+class ProgressMessage:
+    def __init__(self, bot, chat_id, message_id):
+        self.bot = bot
+        self.chat_id = chat_id
+        self.message_id = message_id
+
+    async def edit_text(self, text: str, **kwargs):
+        return await self.bot.edit_message_text(
+            chat_id=self.chat_id, message_id=self.message_id, text=text, **kwargs)
+
+    async def delete(self):
+        return await self.bot.delete_message(chat_id=self.chat_id, message_id=self.message_id)
+
+    async def reply_text(self, text: str, **kwargs):
+        return await self.bot.send_message(chat_id=self.chat_id, text=text, **kwargs)
+
+
+class StatusQuery:
+    """Subtitle status message, replaced by a fresh progress message after font selection."""
+
+    def __init__(self, original):
+        self._original = original
+        self._current = original
+        self._picker = None
+        self._lock = asyncio.Lock()
+        self._selected = False
+
+    def __getattr__(self, name):
+        return getattr(self._original, name)
+
+    @property
+    def message(self):
+        return self._current.message
+
+    async def edit_message_text(self, text: str, **kwargs):
+        async with self._lock:
+            p = self._picker
+            if self._selected and p is not None and p.downloading:
+                return None
+            return await self._current.edit_message_text(text, **kwargs)
+
+    async def update_progress(self, stage: str, pct: int, text: str):
+        from app import handlers as h
+        p = self._picker
+        if self._selected and p is not None:
+            if stage != "burn":
+                return
+            text = progress_text(p.choice["font"], pct)
+        async with self._lock:
+            if self._selected and p is not None and stage != "burn":
+                return
+            await self._safe_locked(text)
+
+    async def _safe_locked(self, text: str):
+        from app import handlers as h
+        await h.safe_edit_message_text(self._current, text)
+
+    async def select(self, picker, text: str):
+        from app import handlers as h, inflight
+        async with self._lock:
+            self._selected = True
+            old = self._current.message
+            try:
+                new = await picker.context.bot.send_message(chat_id=picker.chat_id, text=text)
+                if not h._msg_id(new):
+                    raise RuntimeError("Progress message id missing")
+            except Exception as exc:
+                logger.warning("Could not send new subtitle progress: %s", type(exc).__name__)
+                try:
+                    await self._safe_locked(text)
+                except Exception as edit_exc:
+                    logger.warning("Could not update subtitle progress: %s", type(edit_exc).__name__)
+                return
+            self._current = h._MessageQuery(ProgressMessage(picker.context.bot, picker.chat_id, h._msg_id(new)), self._original.from_user)
+            old_id = h._msg_id(old)
+            if old_id:
+                try:
+                    inflight.replace_message(picker.chat_id, old_id, h._msg_id(new))
+                except Exception:
+                    logger.exception("Could not update in-flight subtitle status")
+                try:
+                    await picker.context.bot.delete_message(chat_id=picker.chat_id, message_id=old_id)
+                except Exception as exc:
+                    logger.info("Could not delete previous subtitle status: %s", type(exc).__name__)
+
+
 class Picker:
     def __init__(self, context, chat_id, user_id):
         self.context = context
@@ -37,6 +161,9 @@ class Picker:
         self.message_id = None
         self.closed = False
         self.lock = asyncio.Lock()
+        self.selected = False
+        self.downloading = False
+        self.status = None
         self.deadline = asyncio.get_running_loop().time() + TIMEOUT
         self.sender = asyncio.create_task(self._send())
         _active[self.token] = self
@@ -93,7 +220,11 @@ class Picker:
             logger.warning("Initial font preview failed: %s", type(exc).__name__)
         if msg is None:
             msg = await bot.send_message(chat_id=self.chat_id, text=text, reply_markup=self.keyboard())
-        self.message_id = h._msg_id(msg)
+        mid = h._msg_id(msg)
+        if self.selected:
+            await dismiss_message(self.context.bot, self.chat_id, mid, photo=is_photo(msg))
+        else:
+            self.message_id = mid
         return msg
 
     async def wait(self) -> dict:
@@ -121,9 +252,9 @@ class Picker:
                 await answer(q, "این انتخاب قبلاً ثبت شده یا منقضی شده.")
                 return
             if action == "cancel":
+                await answer(q, "ساخت زیرنویس لغو شد.")
                 self.cancelled = True
                 self.event.set()
-                await answer(q, "ساخت زیرنویس لغو شد.")
                 return
 
             is_font = action.startswith("f_") and action[2:] in fonts.FONTS and action[2:] != "classic"
@@ -146,17 +277,23 @@ class Picker:
                     h._request_auto_delete_remote_sync()
                 except Exception:
                     logger.exception("Could not save subtitle picker preference")
-                self.event.set()
-                logger.info("Subtitle picker confirmed: user=%s font=%s style=%s",
-                            user_id, self.choice["font"], self.choice["theme"])
-                if mid:
-                    try:
-                        await self.context.bot.edit_message_reply_markup(
-                            chat_id=self.chat_id, message_id=mid, reply_markup=self.keyboard())
-                    except Exception as exc:
-                        if "not modified" not in str(exc).lower():
-                            logger.warning("Could not mark selected subtitle font: %s", type(exc).__name__)
-                # Lifecycle cleanup removes this message after the video finishes.
+                self.selected = True
+                try:
+                    self.message_id = None
+                    targets = []
+                    for target in (mid, q.message.message_id if getattr(
+                            getattr(q, "message", None), "message_id", None) else None):
+                        if isinstance(target, int) and target not in targets:
+                            targets.append(target)
+                    for target in targets:
+                        await dismiss_message(self.context.bot, self.chat_id, target,
+                                              photo=is_photo(getattr(q, "message", None)))
+                    if self.status is not None:
+                        await self.status.select(self, progress_text(self.choice["font"], 0))
+                finally:
+                    self.event.set()
+                    logger.info("Subtitle picker confirmed: user=%s font=%s style=%s",
+                                user_id, self.choice["font"], self.choice["theme"])
                 return
 
             if is_style:
@@ -192,18 +329,13 @@ class Picker:
                                 pass
 
     async def remove_message(self):
-        from app import handlers as h
         mid = self.message_id
         self.message_id = None
         if mid:
-            try:
-                await self.context.bot.delete_message(chat_id=self.chat_id, message_id=mid)
-            except Exception:
-                try:
-                    await self.context.bot.edit_message_reply_markup(
-                        chat_id=self.chat_id, message_id=mid, reply_markup=None)
-                except Exception:
-                    h._schedule_auto_delete(self.context.bot, self.chat_id, mid)
+            photo = False
+            if self.sender.done() and not self.sender.cancelled() and self.sender.exception() is None:
+                photo = is_photo(self.sender.result())
+            await dismiss_message(self.context.bot, self.chat_id, mid, photo=photo)
 
     async def close(self):
         self.closed = True

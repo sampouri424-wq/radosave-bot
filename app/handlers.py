@@ -2574,6 +2574,9 @@ async def _process_download_inner(
     if media_type == "subtitle" and req_user_id:
         from app import subtitle_picker
         picker = subtitle_picker.open_picker(context, chat_id, req_user_id)
+        query = subtitle_picker.StatusQuery(query)
+        query._picker = picker
+        picker.status = query
 
     cached = file_id_cache_get(cache_key)
     if picker is not None:
@@ -2781,6 +2784,10 @@ async def _process_download_inner(
                     i18n_key, mon_stage = stage_keys.get(stage_name, ("sub_stage_burn", "burn_subtitles"))
                     request_monitor.safe(monitor, "set_stage", mon_stage)
                     text = t(lang, i18n_key, pct=pct)
+                    if picker is not None and picker.selected:
+                        if stage_name != "burn":
+                            return
+                        text = subtitle_picker.progress_text(picker.choice["font"], pct)
                     now = time.monotonic()
                     if text == last_ui["text"]:
                         return
@@ -2788,8 +2795,11 @@ async def _process_download_inner(
                         return
                     last_ui["text"] = text
                     last_ui["at"] = now
-                    def _schedule() -> None:
-                        task = loop.create_task(safe_edit_message_text(query, text))
+                    def _schedule(stage_name=stage_name, pct=pct, text=text) -> None:
+                        if picker is not None and isinstance(query, subtitle_picker.StatusQuery):
+                            task = loop.create_task(query.update_progress(stage_name, pct, text))
+                        else:
+                            task = loop.create_task(safe_edit_message_text(query, text))
                         pending_edits.append(task)
                     try:
                         loop.call_soon_threadsafe(_schedule)
@@ -2815,12 +2825,18 @@ async def _process_download_inner(
                         if not picker.event.is_set():
                             picker_slot.suspend()
                             jobstate.stage(locals().get("job"), "choosing_subtitle")
-                            await safe_edit_message_text(
-                                query, "✅ متن ویدیو آماده‌ست. استایل رو انتخاب کن (اختیاری)، بعد روی فونت بزن تا شروع بشه")
+                            ready_text = "✅ متن ویدیو آماده‌ست. استایل رو انتخاب کن (اختیاری)، بعد روی فونت بزن تا شروع بشه"
+                            if isinstance(query, subtitle_picker.StatusQuery):
+                                async with query._lock:
+                                    if not query._selected:
+                                        await query._safe_locked(ready_text)
+                            else:
+                                await safe_edit_message_text(query, ready_text)
                         appearance = await picker.wait()
                         if not picker_slot.held:
                             await safe_edit_message_text(query, "⏳ در صف ساخت زیرنویس…")
                             await picker_slot.resume()
+                            await safe_edit_message_text(query, subtitle_picker.progress_text(appearance["font"], 0))
                         jobstate.stage(locals().get("job"), "subtitling")
                         cache_key = tuple(_cache_key(url, media_type, quality)) + (
                             appearance["theme"], appearance["font"])

@@ -445,6 +445,7 @@ async def send_panel(context, chat_id: int, rec: dict, prefix: str = "") -> None
         mid = h._msg_id(msg)
         if mid:
             rec["message"] = (chat_id, mid)
+            rec["message_photo"] = False
             h._schedule_auto_delete(context.bot, chat_id, mid,
                                     delay_seconds=max(1, int(rec["expires"] - time.time())))
     except Exception as exc:
@@ -466,7 +467,30 @@ async def _set_status(status, text: str) -> None:
             pass
 
 
-async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], instruction: Optional[str] = None) -> None:
+async def dismiss_menus(context, chat_id: int, rec: dict, source_message=None) -> None:
+    from app import handlers as h
+    from app.subtitle_picker import dismiss_message, is_photo
+
+    targets = {}
+    source_id = h._msg_id(source_message) if source_message is not None else None
+    if source_id:
+        targets[(chat_id, source_id)] = is_photo(source_message)
+    current = rec.get("message")
+    if current:
+        targets.setdefault(tuple(current), bool(rec.get("message_photo")))
+    for item in rec.pop("prompt_messages", []):
+        targets.setdefault(tuple(item), False)
+    photo_ids = rec.get("preview_messages", [])
+    for item in photo_ids:
+        targets.setdefault(tuple(item), True)
+    rec["preview_messages"] = []
+    rec["message"] = None
+    for (cid, mid), photo in targets.items():
+        await dismiss_message(context.bot, cid, mid, photo=photo)
+
+
+async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], instruction: Optional[str] = None,
+                   source_message=None) -> None:
     from app import handlers as h
 
     user_id = rec["user_id"]
@@ -480,11 +504,19 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
     work = Path(tempfile.mkdtemp(prefix="tgsubrender_"))
     status = None
     job = None
+    menus_removed = False
+    panel_delivered = False
     started = time.monotonic()
+    from app.subtitle_picker import progress_text
+    render_font = [rec["style"].get("font", "sahel")]
     try:
-        status = await context.bot.send_message(
-            chat_id=chat_id,
-            text="✏️ در حال بررسی تغییرات درخواستی…" + NL + "از ویدیو و متن ذخیره‌شده استفاده می‌کنم.")
+        await dismiss_menus(context, chat_id, rec, source_message)
+        menus_removed = True
+        if changes and changes.get("font") in subtitle_fonts.FONTS:
+            render_font[0] = changes["font"]
+        initial = (progress_text(render_font[0], 0) if instruction is None
+                   else "✏️ در حال بررسی تغییرات درخواستی…" + NL + "از ویدیو و متن ذخیره‌شده استفاده می‌کنم.")
+        status = await context.bot.send_message(chat_id=chat_id, text=initial)
         if instruction is not None:
             changes, provider = await asyncio.to_thread(parse, instruction, rec["data"]["segments"])
             logger.info("Subtitle edit parser: %s", provider)
@@ -494,6 +526,7 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
             await _set_status(status, "متوجه تغییر درخواستی نشدم." + NL + EDIT_PROMPT)
             return
         style, segments = apply(rec, changes)
+        render_font[0] = style.get("font", "sahel")
         if style == rec["style"] and segments == rec["data"]["segments"]:
             await _set_status(status, "تغییری ایجاد نشد؛ تنظیم انتخاب‌شده همینه یا به حد مجاز رسیده." + NL
                               + "برای تغییر دیگه از دکمه‌های ویرایش زیرنویس استفاده کن.")
@@ -519,8 +552,7 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
                     def schedule():
                         tasks.append(loop.create_task(_set_status(
                             status,
-                            f"🎬 در حال چسباندن زیرنویس ویرایش‌شده روی ویدیو… ({pct}%)" + NL
-                            + "لطفاً صبر کن؛ ویدیوی جدید همین‌جا فرستاده می‌شه.")))
+                            progress_text(render_font[0], pct))))
                     try:
                         loop.call_soon_threadsafe(schedule)
                     except RuntimeError:
@@ -580,6 +612,7 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
             except Exception:
                 h._schedule_auto_delete(context.bot, chat_id, h._msg_id(status))
             status = None
+        panel_delivered = True
         if not rec.get("discarded") and get(user_id, rec["token"]) is rec:
             await send_panel(context, chat_id, rec, "✅ ویدیوی ویرایش‌شده آماده است.")
     except EditError as exc:
@@ -590,6 +623,13 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
         logger.exception("Subtitle re-render failed")
         await _set_status(status, "⚠️ ساخت یا ارسال ویدیوی ویرایش‌شده انجام نشد. نسخه قبلی حفظ شده؛ دوباره امتحان کن.")
     finally:
+        if menus_removed and not panel_delivered and _waiting.get(user_id) != rec["token"]:
+            # Restore editing controls when no new video was delivered.
+            try:
+                if not rec.get("discarded") and get(user_id, rec["token"]) is rec:
+                    await send_panel(context, chat_id, rec)
+            except Exception:
+                logger.exception("Could not restore subtitle edit controls")
         h.jobstate.end_job(job)
         shutil.rmtree(work, ignore_errors=True)
         with _lock:
@@ -707,7 +747,7 @@ async def _handle_callback(update, context, user_id, lang) -> None:
             await save_preferences(rec, context.bot)
             await show_menu(context, chat_id, rec, "back", query.message)
             return
-        await rerender(context, chat_id, rec, {field: value})
+        await rerender(context, chat_id, rec, {field: value}, source_message=query.message)
         return
     if action == "edit":
         h.clear_subtitle_mode(user_id)
@@ -732,6 +772,8 @@ async def _handle_callback(update, context, user_id, lang) -> None:
             prompt += NL + f"… در مجموع {len(segs)} خط. برای خط‌های بعدی شماره خط یا خود متن رو بنویس."
         prompt += NL + NL + "می‌تونی چند تغییر رو با هم بنویسی."
         msg = await context.bot.send_message(chat_id=chat_id, text=prompt, reply_markup=cancel_keyboard(rec))
+        if h._msg_id(msg):
+            rec.setdefault("prompt_messages", []).append((chat_id, h._msg_id(msg)))
         h._schedule_auto_delete(context.bot, chat_id, h._msg_id(msg),
                                 delay_seconds=max(1, int(rec["expires"] - time.time())))
         return
@@ -747,7 +789,7 @@ async def _handle_callback(update, context, user_id, lang) -> None:
         return
     clear_mode(user_id)
     await h._safe_answer_query(query)
-    await rerender(context, chat_id, rec, quick[action])
+    await rerender(context, chat_id, rec, quick[action], source_message=query.message)
 
 
 async def handle_message(update, context, user_id, url: Optional[str]) -> bool:
@@ -878,6 +920,7 @@ async def show_menu(context, chat_id: int, rec: dict, action: str, source_messag
     mid = h._msg_id(msg)
     if mid:
         rec["message"] = (chat_id, mid)
+        rec["message_photo"] = bool(getattr(msg, "photo", None)) and action == "font"
         h._schedule_auto_delete(context.bot, chat_id, mid,
                                 delay_seconds=max(1, int(rec["expires"] - time.time())))
     if old and old != rec.get("message"):

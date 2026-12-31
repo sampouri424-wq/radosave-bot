@@ -185,6 +185,94 @@ class TestSubtitleCallbackChain(unittest.TestCase):
         self.run_chain(scenario)
 
 
+    def test_menu_disappears_only_when_work_starts(self):
+        async def scenario():
+            p = picker.open_picker(self.context, ADMIN, ADMIN)
+            await p.sender
+            original = SimpleNamespace(
+                from_user=SimpleNamespace(id=ADMIN),
+                message=picker.ProgressMessage(self.app.bot, ADMIN, 40),
+            )
+            original.edit_message_text = lambda text, **kw: self.app.bot.edit_message_text(
+                chat_id=ADMIN, message_id=40, text=text, **kw)
+            status = picker.StatusQuery(original)
+            status._picker = p
+            p.status = status
+            mid = p.message_id
+
+            recent = await self.tap(self.markup_button(p.keyboard(), "s_cue"), mid=mid)
+            self.assertFalse(any(n == "deleteMessage" for n, _ in recent))
+
+            recent = await self.tap(self.markup_button(p.keyboard(), "f_sahel"), mid=mid)
+            self.assertEqual(recent[0][0], "answerCallbackQuery")
+            self.assertEqual(recent[1][0], "deleteMessage")
+            self.assertEqual(int(recent[1][1]["message_id"]), mid)
+            sent = [v for n, v in recent if n == "sendMessage"]
+            self.assertEqual([v["text"] for v in sent], ["⏳ در حال ساخت زیرنویس با فونت ساحل… ۰٪"])
+            self.assertIn(40, [int(v["message_id"]) for n, v in recent if n == "deleteMessage"])
+            progress_id = status.message.message_id
+
+            self.calls.clear()
+            await status.update_progress("transcribe", 50, "transcribing")
+            self.assertEqual(self.calls, [])
+            await status.update_progress("burn", 25, "burning")
+            self.assertEqual(int(self.calls[-1][1]["message_id"]), progress_id)
+            self.assertEqual(self.calls[-1][1]["text"], "⏳ در حال ساخت زیرنویس با فونت ساحل… ۲۵٪")
+
+            # Deletion fails for messages older than 48 hours.
+            from telegram.error import BadRequest
+            self.calls.clear()
+            with patch.object(type(self.app.bot), "delete_message",
+                              new=AsyncMock(side_effect=BadRequest("Message can't be deleted"))):
+                await picker.dismiss_message(self.app.bot, ADMIN, 77, photo=True)
+                await picker.dismiss_message(self.app.bot, ADMIN, 78, photo=False)
+            captions = [v for n, v in self.calls if n == "editMessageCaption"]
+            texts = [v for n, v in self.calls if n == "editMessageText"]
+            self.assertEqual(captions[-1]["caption"], "✅")
+            self.assertEqual(texts[-1]["text"], "✅")
+            for v in captions + texts:
+                markup = v.get("reply_markup")
+                if isinstance(markup, str):
+                    markup = json.loads(markup)
+                self.assertIn(markup, (None, {"inline_keyboard": []}))
+            await p.close()
+
+        self.run_chain(scenario)
+
+    def test_post_delivery_work_removes_menu_and_restores_controls(self):
+        async def scenario():
+            import shutil
+            source = self.root / "source.mp4"
+            source.write_bytes(b"video")
+            data = dict(segments=[S.Segment(0, 1, "درود")], bands=[], duration=1,
+                        width=360, height=640, scale_filter=None)
+            rec = e.save(ADMIN, source, data)
+
+            def render(rec, work, style, segments, progress=None):
+                out = work / "out.mp4"
+                shutil.copy2(source, out)
+                return out
+
+            with patch.object(e, "render", side_effect=render), \
+                 patch.object(S, "probe_media", return_value={"duration": 1, "width": 360, "height": 640}):
+                h.download_semaphore = asyncio.Semaphore(1)
+                for action in ["bigger", "theme_cue", "font_lalezar"]:
+                    await e.send_panel(self.context, ADMIN, rec)
+                    mid = rec["message"][1]
+                    recent = await self.tap(f"subedit:{action}:{rec['token']}", mid=mid)
+                    names = [n for n, _ in recent]
+                    self.assertEqual(names[0], "answerCallbackQuery", recent)
+                    self.assertEqual(names[1], "deleteMessage", recent)
+                    self.assertEqual(int(recent[1][1]["message_id"]), mid)
+                    self.assertEqual(names[2], "sendMessage", recent)
+                    self.assertTrue(recent[2][1]["text"].startswith("⏳ در حال ساخت زیرنویس با فونت"), recent)
+                    self.assertIn("sendVideo", names, recent)
+                    self.assertIsNotNone(rec["message"])
+                    deleted = [int(v["message_id"]) for n, v in recent if n == "deleteMessage"]
+                    self.assertNotIn(rec["message"][1], deleted)
+
+        self.run_chain(scenario)
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING)
     unittest.main()
