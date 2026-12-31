@@ -1,0 +1,145 @@
+"""Persistent per-user subtitle style and font defaults."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+import zlib
+import base64
+from pathlib import Path
+
+from app import config
+from app.subtitle_fonts import FONTS, STYLES
+
+logger = logging.getLogger("tg-downloader-bot.subtitle-prefs")
+_lock = threading.RLock()
+_data = None
+
+
+def _path() -> Path:
+    root = Path(os.getenv("DATA_DIR", config.DATA_DIR))
+    if not root.exists() and str(root) == "/app/data":
+        root = Path("/tmp/radosave-data")
+    return root / "subtitle_preferences.json"
+
+
+def clean(value) -> dict:
+    value = value if isinstance(value, dict) else {}
+    theme = value.get("theme", "default")
+    font = value.get("font", "vazirmatn")
+    return {
+        "theme": theme if theme in STYLES else "default",
+        "font": font if font in FONTS else "vazirmatn",
+    }
+
+
+def _stored(value) -> dict:
+    out = clean(value)
+    if isinstance(value, dict):
+        try:
+            ts = int(value.get("ts", 0) or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        if ts:
+            out["ts"] = ts
+    return out
+
+
+def _load() -> dict:
+    global _data
+    with _lock:
+        if _data is None:
+            try:
+                p = _path()
+                raw = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+                _data = {str(k): _stored(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+            except Exception as exc:
+                logger.warning("Could not load subtitle preferences: %s", type(exc).__name__)
+                _data = {}
+        return _data
+
+
+def get(user_id) -> dict:
+    with _lock:
+        return clean(_load().get(str(user_id), {}))
+
+
+def _write() -> None:
+    p = _path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(_load(), ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def set(user_id, value: dict) -> None:
+    with _lock:
+        data = _load()
+        item = clean(value)
+        previous = int(data.get(str(user_id), {}).get("ts", 0))
+        item["ts"] = max(int(time.time() * 1000), previous + 1)
+        data[str(user_id)] = item
+        try:
+            _write()
+        except Exception as exc:
+            logger.warning("Could not save subtitle preferences: %s", type(exc).__name__)
+
+
+def snapshot() -> dict:
+    with _lock:
+        return {k: clean(v) for k, v in _load().items()}
+
+
+def restore(remote: dict) -> None:
+    with _lock:
+        data = _load()
+        changed = False
+        for k, v in (remote or {}).items():
+            item = _stored(v)
+            key = str(k)
+            if key not in data or item.get("ts", 0) > data[key].get("ts", 0):
+                data[key] = item
+                changed = True
+        if changed:
+            try:
+                _write()
+            except Exception:
+                pass
+
+
+def pinned_entries() -> list:
+    with _lock:
+        data = _load()
+        if not data:
+            return []
+        items = sorted(data.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)
+        while items:
+            # Named values survive future reordering of the menus.
+            compact = {k: [v["theme"], v["font"], v.get("ts", 0)] for k, v in items}
+            raw = json.dumps(compact, separators=(",", ":")).encode("utf-8")
+            blob = base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
+            if len(blob) <= 900:
+                return [{"sp": blob}]
+            items = items[:max(0, len(items) - max(1, len(items) // 10))]
+        return []
+
+
+_remote_seen = False
+
+
+def note_pinned_text(text) -> None:
+    global _remote_seen
+    if not text or chr(10) not in text:
+        _remote_seen = bool(text) or _remote_seen
+        return
+    try:
+        data = json.loads(text.split(chr(10), 1)[1].strip() or "[]")
+        for entry in data if isinstance(data, list) else []:
+            if isinstance(entry, dict) and "sp" in entry:
+                decoded = json.loads(zlib.decompress(base64.b64decode(entry["sp"])).decode("utf-8"))
+                restore({k: {"theme": v[0], "font": v[1], "ts": v[2]} for k, v in decoded.items()})
+        _remote_seen = True
+    except Exception as exc:
+        logger.warning("Could not restore archived subtitle preferences: %s", type(exc).__name__)

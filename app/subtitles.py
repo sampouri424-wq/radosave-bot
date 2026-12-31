@@ -26,6 +26,8 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import contextvars
+import functools
 import logging
 import os
 import re
@@ -1330,6 +1332,8 @@ class SubtitleLayout:
     max_line_chars: int
     anchor_y: int  # مرکز عمودی بلوک زیرنویس
     placement: str  # "bottom" یا "existing-band"
+    style: str = "default"
+    font: str = "vazirmatn"
 
 
 def compute_subtitle_layout(width: int, height: int, bands: Optional[list[TextBand]] = None) -> SubtitleLayout:
@@ -1439,11 +1443,26 @@ def _wrap_persian_lines(text: str, max_line_chars: int = 42) -> str:
     return "\u200f" + line1 + "\\N\u200f" + line2
 
 
-@lru_cache(maxsize=1)
+_font_context = contextvars.ContextVar("subtitle_font_path", default=None)
+
+
 def _font_metrics() -> tuple[dict, dict]:
+    path = _font_context.get()
+    if path is None or Path(path) == VAZIR_FONT_PATH:
+        return _default_font_metrics()
+    return _load_font_metrics(Path(path))
+
+
+@lru_cache(maxsize=1)
+def _default_font_metrics() -> tuple[dict, dict]:
+    return _load_font_metrics(VAZIR_FONT_PATH)
+
+
+@lru_cache(maxsize=16)
+def _load_font_metrics(path: Path) -> tuple[dict, dict]:
     """خواندن عرض حروف از فایل TTF، بدون وابستگی اضافی."""
     try:
-        data = VAZIR_FONT_PATH.read_bytes()
+        data = path.read_bytes()
         u16 = lambda o: struct.unpack_from(">H", data, o)[0]
         u32 = lambda o: struct.unpack_from(">I", data, o)[0]
         tables = {}
@@ -1492,16 +1511,38 @@ def _font_metrics() -> tuple[dict, dict]:
             d = unicodedata.decomposition(c).split()
             if c in widths and len(d) == 2 and d[0] in ("<isolated>", "<final>", "<initial>", "<medial>"):
                 forms.setdefault(chr(int(d[1], 16)), {})[d[0][1:-1]] = widths[c]
+        corrections = path.parent / "contextual-widths.json"
+        if path.name in ("Estedad-Bold.ttf", "Estedad-Medium.ttf") and corrections.is_file():
+            import json
+            fixed = json.loads(corrections.read_text(encoding="utf-8")).get(path.name, {})
+            for ch, values in fixed.items():
+                forms.setdefault(ch, {}).update(values)
         return widths, forms
     except (OSError, KeyError, ValueError, struct.error, IndexError):
         logger.warning("Could not read subtitle font metrics; using approximate text widths")
         return {}, {}
 
 
-@lru_cache(maxsize=4096)
 def _text_width_em(text: str) -> float:
+    path = _font_context.get()
+    if path is None or Path(path) == VAZIR_FONT_PATH:
+        return _default_text_width_em(text)
+    return _font_text_width_em(text, str(path))
+
+
+@lru_cache(maxsize=4096)
+def _default_text_width_em(text: str) -> float:
+    return _width_for_metrics(text, _default_font_metrics())
+
+
+@lru_cache(maxsize=4096)
+def _font_text_width_em(text: str, path: str) -> float:
+    return _width_for_metrics(text, _load_font_metrics(Path(path)))
+
+
+def _width_for_metrics(text: str, metrics: tuple[dict, dict]) -> float:
     """عرض تقریبی متن فارسی متصل، نسبت به اندازه فونت ASS."""
-    widths, forms = _font_metrics()
+    widths, forms = metrics
     chars = [c for c in text if unicodedata.category(c) not in ("Mn", "Cf")]
     if not widths:
         return 0.30 * len(chars)
@@ -1520,7 +1561,10 @@ def _text_width_em(text: str) -> float:
 
 
 def _available_text_em(lay: SubtitleLayout) -> float:
-    return max(1.0, (lay.width * SUBTITLE_LINE_WIDTH) / lay.font_size)
+    usable = lay.width * SUBTITLE_LINE_WIDTH
+    if getattr(lay, "style", "default") in ("cue", "cue_dark"):
+        usable -= lay.font_size * 0.68
+    return max(1.0, usable / lay.font_size)
 
 
 def _fit_two_lines(text: str, limit: float) -> Optional[list[str]]:
@@ -1619,6 +1663,56 @@ def _ass_num(v: float) -> str:
     return f"{v:.1f}".rstrip("0").rstrip(".")
 
 
+def styled_layout(lay: SubtitleLayout, style: str = "default", font: str = "vazirmatn") -> SubtitleLayout:
+    from app import subtitle_fonts
+    if style not in subtitle_fonts.STYLES:
+        style = "default"
+    if font not in subtitle_fonts.FONTS:
+        font = "vazirmatn"
+    # Naskh has larger vertical metrics, so its letters appear smaller at the same ASS size.
+    scales = {"naskh": 1.20}
+    ratio = scales.get(font, 1.0) / scales.get(lay.font, 1.0)
+    lay = dataclasses_replace(lay, font_size=round(lay.font_size * ratio, 1),
+                              outline=lay.outline * ratio, shadow=lay.shadow * ratio)
+    if style in ("cue", "cue_dark"):
+        return dataclasses_replace(lay, style=style, font=font, outline=0.0, shadow=0.0)
+    return dataclasses_replace(lay, style=style, font=font)
+
+
+def _with_layout_font(fn):
+    @functools.wraps(fn)
+    def inner(*args, **kwargs):
+        from app import subtitle_fonts
+        lay = kwargs.get("layout")
+        if lay is None and len(args) > 4:
+            lay = args[4]
+        if lay is None:
+            return fn(*args, **kwargs)
+        path, _, _ = subtitle_fonts.resolve(lay.font, lay.style)
+        token = _font_context.set(path)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _font_context.reset(token)
+    return inner
+
+
+def _rounded_card(width: float, height: float, radius: float) -> str:
+    w, h = width, height
+    r = min(radius, w / 2, h / 2)
+    k = r * 0.5523
+    def n(v): return f"{v:.2f}".rstrip("0").rstrip(".") if abs(v) > 0.001 else "0"
+    def pt(x, y): return f"{n(x)} {n(y)}"
+    return (
+        f"m {pt(r,0)} l {pt(w-r,0)} "
+        f"b {pt(w-r+k,0)} {pt(w,r-k)} {pt(w,r)} "
+        f"l {pt(w,h-r)} b {pt(w,h-r+k)} {pt(w-r+k,h)} {pt(w-r,h)} "
+        f"l {pt(r,h)} b {pt(r-k,h)} {pt(0,h-r+k)} {pt(0,h-r)} "
+        f"l {pt(0,r)} b {pt(0,r-k)} {pt(r-k,0)} {pt(r,0)}"
+    )
+
+
+@_with_layout_font
 def write_ass_file(
     segments: list[Segment],
     ass_path: Path,
@@ -1630,6 +1724,10 @@ def write_ass_file(
     lay = layout or compute_subtitle_layout(width, height)
     w, h = lay.width, lay.height
     margin_lr = max(10, int(round(w * (1.0 - SUBTITLE_LINE_WIDTH) / 2.0)))
+    from app import subtitle_fonts
+    _, font_name, font_bold = subtitle_fonts.resolve(lay.font, lay.style)
+    is_cue = lay.style in ("cue", "cue_dark")
+    text_color = "&H00000000" if lay.style == "cue" else "&H00FFFFFF"
 
     header = (
         "[Script Info]\n"
@@ -1643,8 +1741,8 @@ def write_ass_file(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{VAZIR_FONT_NAME},{_ass_num(lay.font_size)},&H00FFFFFF,&H000000FF,&H00000000,&H90000000,"
-        f"-1,0,0,0,100,100,0,0,1,{_ass_num(lay.outline)},{_ass_num(lay.shadow)},5,{margin_lr},{margin_lr},10,1\n"
+        f"Style: Default,{font_name},{_ass_num(lay.font_size)},{text_color},&H000000FF,&H00000000,&H90000000,"
+        f"{font_bold},0,0,0,100,100,0,0,1,{_ass_num(lay.outline)},{_ass_num(lay.shadow)},5,{margin_lr},{margin_lr},10,1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -1654,6 +1752,37 @@ def write_ass_file(
     bs = chr(92)
     pos = "{" + bs + "an5" + bs + f"pos({w // 2},{lay.anchor_y})" + "}"
     for cue, fitted in _layout_cues(segments, lay):
+        if is_cue:
+            size = lay.font_size
+            card_h = size * 1.02
+            gap = size * 0.08
+            limit = _available_text_em(lay)
+            for j, ln in enumerate(fitted):
+                cy = lay.anchor_y + (j - (len(fitted) - 1) / 2.0) * (card_h + gap)
+                measured = min(_text_width_em(ln), limit) * size
+                cw = min(w - 8, max(size * 0.8, measured + size * 0.68))
+                x = (w - cw) / 2.0
+                y = cy - card_h / 2.0
+                color = "&HFFFFFF&" if lay.style == "cue" else "&H000000&"
+                card_tags = (
+                    "{" + bs + "an7" + bs + f"pos({_ass_num(x)},{_ass_num(y)})"
+                    + bs + "bord0" + bs + "shad0" + bs + "1c" + color
+                    + bs + "1a&H00&" + bs + "p1}"
+                )
+                timing = f"{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)}"
+                lines.append(
+                    f"Dialogue: 0,{timing},Default,,0,0,0,,{card_tags}"
+                    + _rounded_card(cw, card_h, size * 0.18)
+                    + "{" + bs + "p0}" + chr(10))
+                scaling = ""
+                actual = _text_width_em(ln)
+                if actual > limit:
+                    scaling = bs + "fscx" + _ass_num(100.0 * limit / actual)
+                text_tags = "{" + bs + "an5" + bs + f"pos({w // 2},{_ass_num(cy)})" + scaling + "}"
+                lines.append(
+                    f"Dialogue: 1,{timing},Default,,0,0,0,,{text_tags}"
+                    + chr(0x202b) + ln + chr(0x200f) + chr(0x202c) + chr(10))
+            continue
         wrapped = (bs + "N").join("‫" + ln + "‏‬" for ln in fitted)
         cue_pos = pos
         widest = max(_text_width_em(ln) for ln in fitted)
@@ -1725,13 +1854,14 @@ def build_hide_filters(
     out_w: int,
     out_h: int,
     segments: Optional[list[Segment]] = None,
+    halo_font: Optional[float] = None,
 ) -> list[str]:
     """هاله سیاه نرم و نیمه‌شفاف روی زیرنویس اصلی، فقط هنگام نمایش آن."""
     bands = [b for b in bands if _is_lower_band(b)]
     if not bands or out_w <= 0 or out_h <= 0:
         return []
     lay = compute_subtitle_layout(out_w, out_h, bands)
-    font = lay.font_size
+    font = halo_font or lay.font_size
     pad = font * 0.6
     sigma = max(1.0, font * 0.5)
     feather = sigma * 2.0
@@ -1817,6 +1947,7 @@ def burn_subtitles(
     on_progress: ProgressCallback = None,
     hide_bands: Optional[list[TextBand]] = None,
     out_dims: Optional[tuple[int, int]] = None,
+    halo_font: Optional[float] = None,
 ) -> Path:
     """چسباندن زیرنویس ASS روی ویدیو با مصرف کم CPU و گزارش درصد پیشرفت."""
     _check_abort(work_dir)
@@ -1824,7 +1955,7 @@ def burn_subtitles(
     fonts_esc = _escape_ffmpeg_filter_path(FONTS_DIR)
     sub_filter = f"ass='{ass_esc}':fontsdir='{fonts_esc}'"
     hide = (
-        build_hide_filters(hide_bands or [], *out_dims, segments=_read_ass_segments(ass_path))
+        build_hide_filters(hide_bands or [], *out_dims, segments=_read_ass_segments(ass_path), halo_font=halo_font)
         if hide_bands and out_dims else []
     )
 
@@ -1909,6 +2040,7 @@ def process_video_subtitles(
     video_path: Path,
     work_dir: Path,
     on_progress: ProgressCallback = None,
+    appearance: Optional[dict] = None,
 ) -> dict:
     """پایپ‌لاین کامل: استخراج صدا -> رونویسی -> ترجمه فارسی -> ساخت ASS -> چسباندن روی ویدیو.
 
@@ -1984,6 +2116,8 @@ def process_video_subtitles(
     logger.info("Subtitle translation provider: %s", trans_provider)
     _check_abort(work_dir)
     layout = compute_subtitle_layout(out_w, out_h, bands)
+    if appearance:
+        layout = styled_layout(layout, appearance.get("theme", "default"), appearance.get("font", "vazirmatn"))
     logger.info(
         "Subtitle layout: %dx%d font=%.1f outline=%.1f placement=%s anchor_y=%d max_line_chars=%d hide_bands=%d",
         out_w, out_h, layout.font_size, layout.outline, layout.placement, layout.anchor_y,
@@ -2006,6 +2140,7 @@ def process_video_subtitles(
         on_progress=on_progress,
         hide_bands=bands,
         out_dims=(out_w, out_h),
+        **({"halo_font": layout.font_size} if appearance else {}),
     )
     timings["burn"] = time.monotonic() - stage_start
     ass_path.unlink(missing_ok=True)
@@ -2024,4 +2159,13 @@ def process_video_subtitles(
         "segments_count": len(fa_segments),
         "placement": layout.placement,
         "hidden_text_bands": len(bands),
+        "edit_data": {
+            "segments": list(fa_segments),
+            "bands": list(bands),
+            "duration": duration,
+            "width": out_w,
+            "height": out_h,
+            "scale_filter": scale_filter,
+            "appearance": {"theme": layout.style, "font": layout.font},
+        },
     }

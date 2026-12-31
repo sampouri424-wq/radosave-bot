@@ -401,6 +401,9 @@ async def route_media_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         from app.handlers import in_subtitle_mode, handle_direct_video_message
         uid = update.effective_user.id if update.effective_user else None
+        if uid and (message.video or getattr(message, "video_note", None)):
+            from app import subtitle_edits
+            subtitle_edits.clear(uid)
         if in_subtitle_mode(uid):
             if message.video or (getattr(message, "video_note", None) and not getattr(message, "animation", None)):
                 await handle_direct_video_message(update, context)

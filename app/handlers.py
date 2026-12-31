@@ -475,9 +475,15 @@ def _auto_delete_entries_snapshot() -> list:
 def pinned_extra_entries_safe() -> list:
     try:
         from app import members as _members_mod
-        return _members_mod.pinned_extra_entries()
+        extra = list(_members_mod.pinned_extra_entries())
     except Exception:
-        return []
+        extra = []
+    try:
+        from app import subtitle_prefs
+        extra += subtitle_prefs.pinned_entries()
+    except Exception:
+        pass
+    return extra
 
 
 def _build_auto_delete_state_text(entries: list) -> str:
@@ -495,6 +501,11 @@ def _build_auto_delete_state_text(entries: list) -> str:
         # دانلودهای در صف/در حال انجام (برای خبر دادن به کاربر بعد از ری‌استارت)
         from app import inflight as _inflight_mod
         extra = list(extra) + _inflight_mod.extra_entries()
+    except Exception:
+        pass
+    try:
+        from app import subtitle_prefs
+        extra = list(extra) + subtitle_prefs.pinned_entries()
     except Exception:
         pass
     body = json.dumps(kept + extra, separators=(",", ":"))
@@ -564,6 +575,11 @@ async def _read_archive_auto_delete_state(bot):
             _inflight_mod.note_pinned_text(text)
         except Exception:
             pass
+        try:
+            from app import subtitle_prefs
+            subtitle_prefs.note_pinned_text(text)
+        except Exception:
+            pass
         return True, _parse_auto_delete_state_text(text)
     return True, []
 
@@ -582,6 +598,19 @@ async def _write_archive_auto_delete_state(bot) -> bool:
         return False
     async with _get_auto_delete_state_lock():
         try:
+            # Preserve preferences from the archive before the first write in a new process.
+            try:
+                from app import subtitle_prefs
+                if not subtitle_prefs._remote_seen:
+                    previous_chat = await bot.get_chat(archive_id)
+                    previous_pin = getattr(previous_chat, "pinned_message", None)
+                    if _pinned_is_state_message(previous_pin):
+                        subtitle_prefs.note_pinned_text(
+                            getattr(previous_pin, "text", None) or getattr(previous_pin, "caption", None))
+                    else:
+                        subtitle_prefs._remote_seen = True
+            except Exception as exc:
+                logger.info("Subtitle preferences archive check skipped (%s)", type(exc).__name__)
             entries = _auto_delete_entries_snapshot()
             text = _build_auto_delete_state_text(entries)
             if _auto_delete_state_message_id is None:
@@ -1357,6 +1386,8 @@ def clear_subtitle_mode(user_id: Optional[int]) -> None:
         _subtitle_mode_users.discard(user_id)
         from app import cover_handlers
         cover_handlers.clear_mode(user_id)
+        from app import subtitle_edits
+        subtitle_edits.clear_mode(user_id)
 
 
 async def _subtitle_mode_reply(message, user_id: int, lang: str, prefix: str = "") -> None:
@@ -1403,6 +1434,8 @@ async def handle_direct_video_message(update: Update, context: ContextTypes.DEFA
     video = getattr(message, "video", None) or getattr(message, "video_note", None) or getattr(message, "document", None)
     if not video:
         return
+    from app import subtitle_edits
+    subtitle_edits.clear(user_id)
     size = getattr(video, "file_size", None)
     if isinstance(size, int) and size > 20 * 1024 * 1024:
         # کاربر می‌تواند لینک یا فایل دیگری بفرستد.
@@ -1444,6 +1477,10 @@ async def handle_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     url = extract_url(message.text)
+    if user_id:
+        from app import subtitle_edits
+        if await subtitle_edits.handle_message(update, context, user_id, url):
+            return
     if user_id:
         from app import cover_handlers
         if await cover_handlers.handle_message(update, context, user_id, url, lang):
@@ -1638,6 +1675,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     parts = query.data.split(":")
     action = parts[0]
+
+    if action == "subedit":
+        from app import subtitle_edits
+        await subtitle_edits.handle_callback(update, context, user_id, lang)
+        return
 
     if action == "cover":
         from app import cover_handlers
@@ -2065,6 +2107,9 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
         # Duplicate of a request already running/queued: wait for it, then serve from the cache.
         leader_ok = await ticket.wait_leader()
         cached = file_id_cache_get(cache_key)
+        if cache_key[1] == "subtitle":
+            # Each subtitle user needs their own editable source state.
+            cached = None
         if cached:
             try:
                 cap, extra = _plan_delivery_caption(lang, source_caption_cache_get(cache_key), cache_key[1])
@@ -2448,6 +2493,16 @@ async def _process_download(
         await _tell_user_download_busy(query, lang)
         return
     try:
+        from app import subtitle_edits
+        if media_type in {"video", "subtitle"} and limit_user_id:
+            previous = subtitle_edits.get(limit_user_id)
+            reuse = (
+                media_type == "subtitle" and previous is not None
+                and previous.get("url") == url and not previous.get("edited")
+                and previous["user_id"] == limit_user_id
+            )
+            if not reuse:
+                subtitle_edits.clear(limit_user_id)
         try:
             _msg = getattr(query, "message", None)
             inflight_token = inflight.start(
@@ -2495,7 +2550,20 @@ async def _process_download_inner(
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="tgdl_"))
     cache_key = _cache_key(url, media_type, quality)
+    if media_type == "subtitle" and req_user_id:
+        from app import subtitle_prefs
+        preferred = subtitle_prefs.get(req_user_id)
+        if preferred != subtitle_prefs.clean({}):
+            cache_key = tuple(cache_key) + (preferred["theme"], preferred["font"])
     cached = file_id_cache_get(cache_key)
+    if cached and media_type == "subtitle":
+        # Serve a cached subtitled video only if its editable source is still available.
+        from app import subtitle_edits, subtitle_prefs
+        previous = subtitle_edits.get(req_user_id)
+        if not previous or previous.get("url") != url or previous.get("edited"):
+            cached = None
+        elif subtitle_prefs.clean(previous["style"]) != subtitle_prefs.get(req_user_id):
+            cached = None
     if cached:
         prefetch_manager.cancel_user(req_user_id)
         try:
@@ -2503,6 +2571,11 @@ async def _process_download_inner(
             sent_ids = await _send_cached(context, chat_id, cached, cap)
             await _send_source_followups(context, chat_id, extra, sent_ids)
             _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
+            if media_type == "subtitle":
+                from app import subtitle_edits
+                previous = subtitle_edits.get(req_user_id)
+                if previous:
+                    await subtitle_edits.deliver_panel(context, chat_id, req_user_id, previous["token"])
             logger.info(
                 "Served from Telegram %s cache: %s (%s/%s)",
                 "copy_message" if cached[0] and cached[0][0] == "copy" else "file_id",
@@ -2679,12 +2752,24 @@ async def _process_download_inner(
                         pass
 
                 try:
+                    from app import subtitle_prefs
+                    appearance = subtitle_prefs.get(req_user_id) if req_user_id else None
+                    extra_args = {"appearance": appearance} if appearance and appearance != subtitle_prefs.clean({}) else {}
                     sub_res = await asyncio.to_thread(
-                        process_video_subtitles, file_path, tmp_dir, _on_sub_progress
+                        process_video_subtitles, file_path, tmp_dir, _on_sub_progress, **extra_args
                     )
                 finally:
                     if pending_edits:
                         await asyncio.gather(*pending_edits, return_exceptions=True)
+                sub_edit_data = sub_res.get("edit_data")
+                if sub_edit_data and req_user_id:
+                    from app import subtitle_edits
+                    try:
+                        rec = await asyncio.to_thread(
+                            subtitle_edits.save, req_user_id, Path(file_path), sub_edit_data, url)
+                        sub_edit_token = rec["token"]
+                    except Exception:
+                        logger.exception("Could not cache video for subtitle editing")
                 file_path = sub_res["path"]
 
             file_size = file_path.stat().st_size
@@ -2739,6 +2824,10 @@ async def _process_download_inner(
 
             if mtproto_sent:
                 queue_ok = True
+                if media_type == "subtitle":
+                    from app import subtitle_edits
+                    await subtitle_edits.deliver_panel(
+                        context, chat_id, req_user_id, locals().get("sub_edit_token"))
                 try:
                     await query.message.delete()
                 except TelegramError:
@@ -2868,6 +2957,11 @@ async def _process_download_inner(
             follow_ids: list = []
             await _send_source_followups(context, chat_id, source_extra, follow_ids)
             _schedule_auto_delete(context.bot, chat_id, _msg_id(locals().get("sent_msg")))
+
+            if media_type == "subtitle":
+                from app import subtitle_edits
+                await subtitle_edits.deliver_panel(
+                    context, chat_id, req_user_id, locals().get("sub_edit_token"))
 
             queue_ok = True
             await query.message.delete()
