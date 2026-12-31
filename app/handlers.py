@@ -19,7 +19,7 @@ from telegram import InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from app.progress import ProgressReporter
-from app import jobstate, subtitle_cancel
+from app import jobstate, subtitle_cancel, gallery_video
 from app import inflight
 from app import resume
 from telegram.ext import ContextTypes
@@ -161,10 +161,40 @@ def file_id_cache_get(key: tuple) -> Optional[list]:
         return list(items)
 
 
+# Replacement entries for legacy cached videos; original legacy entries stay untouched.
+_gallery_cache_overlay: "OrderedDict[tuple, tuple]" = OrderedDict()
+_large_photo_documents: "OrderedDict[str, bool]" = OrderedDict()
+
+
+def _cached_document_video(key: tuple, items: Optional[list]) -> bool:
+    if not key or len(key) < 2 or key[1] not in {"video", "subtitle"}:
+        return False
+    return any(
+        item and item[0] == "document" and item[1] not in _large_photo_documents
+        for item in (items or [])
+    )
+
+
+def _remember_large_photo(sent) -> Optional[tuple]:
+    ref = _sent_file_ref(sent)
+    if ref and ref[0] == "document":
+        _large_photo_documents[ref[1]] = True
+        while len(_large_photo_documents) > 1000:
+            _large_photo_documents.popitem(last=False)
+    return ref
+
+
 def file_id_cache_put(key: tuple, items: list) -> None:
     if not items:
         return
     with _file_id_cache_lock:
+        existing = _file_id_cache.get(key)
+        if existing and _cached_document_video(key, existing[1]):
+            _gallery_cache_overlay[key] = (time.time(), list(items))
+            _gallery_cache_overlay.move_to_end(key)
+            while len(_gallery_cache_overlay) > _FILE_ID_CACHE_MAX:
+                _gallery_cache_overlay.popitem(last=False)
+            return
         _file_id_cache[key] = (time.time(), list(items))
         _file_id_cache.move_to_end(key)
         while len(_file_id_cache) > _FILE_ID_CACHE_MAX:
@@ -196,12 +226,43 @@ def file_id_cache_drop(key: tuple) -> None:
         _file_id_cache.pop(key, None)
 
 
+_cached_video_metadata: "OrderedDict[tuple, dict]" = OrderedDict()
+
+
+def _remember_video_metadata(ref, width, height, duration, thumbnail=None) -> None:
+    if not ref or not width or not height:
+        return
+    if hasattr(duration, "total_seconds"):
+        duration = duration.total_seconds()
+    data = {"width": int(width), "height": int(height), "duration": int(duration or 0)}
+    if thumbnail:
+        data["thumbnail"] = thumbnail
+    _cached_video_metadata[tuple(ref)] = data
+    _cached_video_metadata.move_to_end(tuple(ref))
+    while len(_cached_video_metadata) > 1000:
+        _cached_video_metadata.popitem(last=False)
+
+
+def _cached_video_kwargs(ref) -> dict:
+    data = dict(_cached_video_metadata.get(tuple(ref), {}))
+    data["supports_streaming"] = True
+    return data
+
+
 def _sent_file_ref(msg) -> Optional[tuple]:
     """(نوع رسانه، file_id) از پیام ارسال‌شده."""
     if msg is None:
         return None
     if getattr(msg, "video", None):
-        return ("video", msg.video.file_id)
+        ref = ("video", msg.video.file_id)
+        v = msg.video
+        thumbs = getattr(v, "thumbnail", None)
+        thumb_id = getattr(thumbs, "file_id", None)
+        w, h = getattr(v, "width", None), getattr(v, "height", None)
+        if isinstance(w, int) and isinstance(h, int):
+            _remember_video_metadata(ref, w, h, getattr(v, "duration", 0),
+                                     thumb_id if isinstance(thumb_id, str) else None)
+        return ref
     if getattr(msg, "voice", None):
         return ("voice", msg.voice.file_id)
     if getattr(msg, "audio", None):
@@ -268,11 +329,53 @@ async def _send_source_followups(context, chat_id: int, parts: list, sent_ids: l
             logger.info("Sending source caption message failed (%s: %s)", type(exc).__name__, str(exc)[:120])
 
 
-async def _send_cached(context, chat_id: int, items: list, caption: str) -> list:
+class GalleryCacheMiss(RuntimeError):
+    pass
+
+
+def _delivery_cache_peek(key: tuple) -> Optional[list]:
+    # Read-only lookup of legacy entries and their gallery-compatible replacements.
+    with _file_id_cache_lock:
+        overlay = _gallery_cache_overlay.get(key)
+        if overlay:
+            stored_at, items = overlay
+            if time.time() - stored_at <= _FILE_ID_CACHE_TTL or (items and _is_archive_copy_ref(items[0])):
+                return list(items)
+    return None
+
+
+def _delivery_cache_get(key: tuple) -> Optional[list]:
+    replacement = _delivery_cache_peek(key)
+    if replacement is not None:
+        if _cached_document_video(key, replacement):
+            return None
+        return replacement
+    with _file_id_cache_lock:
+        entry = _file_id_cache.get(key)
+        if entry and _cached_document_video(key, entry[1]):
+            logger.info("Skipping cached document video without changing the cache: %s", key[0])
+            return None
+    return file_id_cache_get(key)
+
+
+def _delivery_cache_drop(key: tuple) -> None:
+    with _file_id_cache_lock:
+        if key in _gallery_cache_overlay:
+            _gallery_cache_overlay.pop(key, None)
+            return
+        entry = _file_id_cache.get(key)
+        if entry and _cached_document_video(key, entry[1]):
+            return
+    file_id_cache_drop(key)
+
+
+async def _send_cached(context, chat_id: int, items: list, caption: str, *, media_type: Optional[str] = None) -> list:
     """ارسال از روی file_id های کش‌شده یا کپی پیام MTProto.
 
     فهرست message_id پیام‌های ارسال‌شده را برمی‌گرداند (برای زمان‌بندی حذف خودکار)؛ خطا در صورت شکست.
     """
+    if media_type in {"video", "subtitle"} and _cached_document_video(("", media_type), items):
+        raise GalleryCacheMiss("Cached video is stored as a document")
     sent_ids: list = []
 
     def _note(m) -> None:
@@ -292,7 +395,7 @@ async def _send_cached(context, chat_id: int, items: list, caption: str) -> list
     if len(items) == 1:
         kind, fid = items[0]
         if kind == "video":
-            sent = await context.bot.send_video(chat_id=chat_id, video=fid, caption=caption, supports_streaming=True)
+            sent = await context.bot.send_video(chat_id=chat_id, video=fid, caption=caption, **_cached_video_kwargs((kind, fid)))
         elif kind == "voice":
             sent = await context.bot.send_voice(chat_id=chat_id, voice=fid, caption=caption)
         elif kind == "audio":
@@ -310,7 +413,7 @@ async def _send_cached(context, chat_id: int, items: list, caption: str) -> list
         for idx, (kind, fid) in enumerate(chunk):
             cap = caption if (start == 0 and idx == 0) else None
             if kind == "video":
-                media.append(InputMediaVideo(media=fid, caption=cap, supports_streaming=True))
+                media.append(InputMediaVideo(media=fid, caption=cap, **_cached_video_kwargs((kind, fid))))
             elif kind == "photo":
                 media.append(InputMediaPhoto(media=fid, caption=cap))
             else:
@@ -1091,7 +1194,8 @@ async def _archive_large_and_deliver(
     ref = ("copy", int(archive_id), int(ref[2]))
     file_id_cache_put(cache_key, [ref])
     logger.info("Stored large file in private archive channel %s (msg %s): %s", archive_id, ref[2], url)
-    await resume.note_archived([{"m": int(ref[2]), "caption": user_caption if user_caption is not None else caption}], context.bot)
+    await resume.note_archived([{"m": int(ref[2]), "caption": user_caption if user_caption is not None else caption,
+                                 **({"gallery_mp4": True} if kind == "video" else {})}], context.bot)
     resume.check_shutdown_before_delivery()
     try:
         copied = await context.bot.copy_message(
@@ -2035,13 +2139,32 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str, se
 
     if len(items) == 1:
         item = items[0]
-        with item.path.open("rb") as f:
-            if item.path.stat().st_size > TELEGRAM_PHOTO_MAX_BYTES:
-                sent = await context.bot.send_document(chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180)
-            else:
-                sent = await context.bot.send_photo(chat_id=chat_id, photo=f, caption=caption, read_timeout=180, write_timeout=180)
+        if item.kind == "video":
+            prepared = await gallery_video.prepare_async(item.path)
+            video_path = prepared.path if prepared else item.path
+            kwargs = prepared.telegram_kwargs() if prepared else {}
+            size = video_path.stat().st_size
+            if size > BOT_API_MAX_BYTES and is_mtproto_enabled() and size <= effective_max_bytes():
+                mt_sent = await mtproto_uploader.send_large_file(
+                    chat_id=chat_id, file_path=video_path, kind="video", caption=caption, parse_mode=None)
+                _note_mt = _delivery_msg_id(mt_sent)
+                if sent_ids is not None and _note_mt is not None:
+                    sent_ids.append(_note_mt)
+                ref = _mtproto_copy_ref(mt_sent, chat_id)
+                return [ref] if ref else []
+            with video_path.open("rb") as f:
+                sent = await context.bot.send_video(
+                    chat_id=chat_id, video=f, caption=caption,
+                    **({"supports_streaming": True} | kwargs),
+                    read_timeout=180, write_timeout=180)
+        else:
+            with item.path.open("rb") as f:
+                if item.path.stat().st_size > TELEGRAM_PHOTO_MAX_BYTES:
+                    sent = await context.bot.send_document(chat_id=chat_id, document=f, caption=caption, read_timeout=180, write_timeout=180)
+                else:
+                    sent = await context.bot.send_photo(chat_id=chat_id, photo=f, caption=caption, read_timeout=180, write_timeout=180)
         _note(sent)
-        ref = _sent_file_ref(sent)
+        ref = _remember_large_photo(sent) if item.kind != "video" else _sent_file_ref(sent)
         return [ref] if ref else []
 
     for start in range(0, len(items), 10):
@@ -2049,12 +2172,19 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str, se
         handles = []
         try:
             media = []
+            prepared_chunk = {}
             for idx, item in enumerate(chunk):
-                fh = item.path.open("rb")
+                if item.kind == "video":
+                    prepared_chunk[idx] = await gallery_video.prepare_async(item.path)
+            for idx, item in enumerate(chunk):
+                prepared = prepared_chunk.get(idx)
+                media_path = prepared.path if prepared else item.path
+                fh = media_path.open("rb")
                 handles.append(fh)
                 cap = caption if (start == 0 and idx == 0) else None
                 if item.kind == "video":
-                    media.append(InputMediaVideo(media=fh, caption=cap, supports_streaming=True))
+                    kwargs = prepared.telegram_kwargs() if prepared else {}
+                    media.append(InputMediaVideo(media=fh, caption=cap, **({"supports_streaming": True} | kwargs)))
                 elif item.path.stat().st_size > TELEGRAM_PHOTO_MAX_BYTES:
                     # عکس خیلی بزرگ: جدا به‌صورت فایل فرستاده می‌شود
                     media.append(None)
@@ -2067,7 +2197,12 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str, se
                 if len(group) == 1:
                     only = group[0]
                     if isinstance(only, InputMediaVideo):
-                        sent = await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, supports_streaming=True, read_timeout=180, write_timeout=180)
+                        video_kwargs = {"supports_streaming": True}
+                        for idx, prepared in prepared_chunk.items():
+                            if prepared is not None:
+                                video_kwargs = prepared.telegram_kwargs()
+                                break
+                        sent = await context.bot.send_video(chat_id=chat_id, video=only.media, caption=only.caption, **video_kwargs, read_timeout=180, write_timeout=180)
                         _note(sent)
                         refs.append(_sent_file_ref(sent))
                     else:
@@ -2088,7 +2223,7 @@ async def _send_photo_items(context, chat_id: int, items: list, caption: str, se
                             read_timeout=180, write_timeout=180,
                         )
                         _note(sent)
-                        refs.append(_sent_file_ref(sent))
+                        refs.append(_remember_large_photo(sent))
         finally:
             for fh in handles:
                 fh.close()
@@ -2099,6 +2234,9 @@ def _mtproto_kind(media_type: str, file_path: Path) -> str:
     """نوع ارسال MTProto، هم‌راستا با شاخه‌های ارسال Bot API."""
     suffix = file_path.suffix.lower()
     if media_type in {"video", "subtitle"} and suffix in VIDEO_EXTS:
+        return "video"
+    if (media_type in {"video", "subtitle"} and suffix not in gallery_video.AUDIO_EXTS
+            and suffix not in IMAGE_EXTS and gallery_video.is_video(file_path)):
         return "video"
     if media_type == "voice":
         return "voice"
@@ -2177,14 +2315,14 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
 
         # Duplicate of a request already running/queued: wait for it, then serve from the cache.
         leader_ok = await ticket.wait_leader()
-        cached = file_id_cache_get(cache_key)
+        cached = _delivery_cache_get(cache_key)
         if cache_key[1] == "subtitle":
             # Each subtitle user needs their own editable source state.
             cached = None
         if cached:
             try:
                 cap, extra = _plan_delivery_caption(lang, source_caption_cache_get(cache_key), cache_key[1])
-                sent_ids = await _send_cached(context, chat_id, cached, cap)
+                sent_ids = await _send_cached(context, chat_id, cached, cap, media_type=cache_key[1])
                 await _send_source_followups(context, chat_id, extra, sent_ids)
                 _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
                 logger.info("Queue: duplicate request served from cache after in-flight download: %s", url)
@@ -2195,7 +2333,7 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
                 return None, True
             except TelegramError as exc:
                 logger.info("Queue: cached duplicate delivery failed for %s (%s)", url, str(exc)[:150])
-                file_id_cache_drop(cache_key)
+                _delivery_cache_drop(cache_key)
         logger.info("Queue: duplicate leader finished (ok=%s) without usable cache for %s; downloading", leader_ok, url)
         break
     # Fall back to doing the download ourselves, still one at a time through the queue.
@@ -2283,7 +2421,7 @@ def _schedule_prefetch(user_id: Optional[int], url: str, context: ContextTypes.D
             audio_only=is_audio_only_url(url),
             check_must_join=lambda: must_join_channel(context, user_id),
             is_user_busy=lambda uid: uid in _active_user_downloads,
-            is_cached=lambda u, mt, q: file_id_cache_get(_cache_key(u, mt, q)) is not None,
+            is_cached=lambda u, mt, q: _delivery_cache_get(_cache_key(u, mt, q)) is not None,
             download_queue=download_queue,
             download_semaphore=download_semaphore,
             download_video_fn=download_video,
@@ -2811,7 +2949,7 @@ async def _process_download_inner(
             query._picker = picker
             picker.status = query
 
-    cached = file_id_cache_get(cache_key)
+    cached = _delivery_cache_get(cache_key)
     if picker is not None:
         # A previously delivered version can be reused only after the user confirms.
         from app import subtitle_edits, subtitle_prefs
@@ -2824,7 +2962,7 @@ async def _process_download_inner(
                 for theme in subtitle_fonts.STYLES
                 for font in subtitle_fonts.FONTS
             ]
-            if any(file_id_cache_get(k) for k in candidates):
+            if any(_delivery_cache_get(k) for k in candidates):
                 try:
                     selected = await picker.wait()
                 except subtitle_picker.PickerCancelled as exc:
@@ -2832,7 +2970,7 @@ async def _process_download_inner(
                     shutil.rmtree(tmp_dir, ignore_errors=True)
                     return
                 cache_key = tuple(base_key) + (selected["theme"], selected["font"])
-                cached = file_id_cache_get(cache_key)
+                cached = _delivery_cache_get(cache_key)
                 if subtitle_prefs.clean(previous["style"]) != selected:
                     cached = None
 
@@ -2849,7 +2987,7 @@ async def _process_download_inner(
         try:
             cap, extra = _plan_delivery_caption(lang, source_caption_cache_get(cache_key), media_type)
             resume.check_shutdown_before_delivery()
-            sent_ids = await _send_cached(context, chat_id, cached, cap)
+            sent_ids = await _send_cached(context, chat_id, cached, cap, media_type=cache_key[1])
             await resume.mark_delivered(context.bot)
             await _send_source_followups(context, chat_id, extra, sent_ids)
             _schedule_auto_delete_many(context.bot, chat_id, sent_ids)
@@ -2871,7 +3009,7 @@ async def _process_download_inner(
             return
         except TelegramError as exc:
             logger.info("Cached file_id rejected for %s (%s); downloading again.", url, str(exc)[:150])
-            file_id_cache_drop(cache_key)
+            _delivery_cache_drop(cache_key)
 
     queue_ticket = None
     queue_ok = False
@@ -3232,6 +3370,18 @@ async def _process_download_inner(
                     except TelegramError as exc:
                         logger.warning("Could not send reduced-quality notice: %s", type(exc).__name__)
 
+            gallery_prepared = None
+            if media_type in {"video", "subtitle"}:
+                suffix = file_path.suffix.lower()
+                if suffix in VIDEO_EXTS or (
+                    suffix not in gallery_video.AUDIO_EXTS and suffix not in IMAGE_EXTS
+                    and await asyncio.to_thread(gallery_video.is_video, file_path)
+                ):
+                    gallery_prepared = await gallery_video.prepare_async(file_path)
+                    if gallery_prepared:
+                        file_path = gallery_prepared.path
+                        resume.check_shutdown_before_delivery()
+
             file_size = file_path.stat().st_size
             request_monitor.safe(monitor, "set_size", file_size)
             ext = file_path.suffix.lower()
@@ -3271,7 +3421,7 @@ async def _process_download_inner(
                     await _send_source_followups(context, chat_id, source_extra, [])
                     logger.info("Sent large file via MTProto: %s (%s/%s, %.1f MB)", url, media_type, quality, file_size / 1048576)
                     copy_ref = _mtproto_copy_ref(mt_sent_msg, chat_id)
-                    existing = file_id_cache_get(cache_key)
+                    existing = _delivery_cache_get(cache_key)
                     if existing and _is_archive_copy_ref(existing[0]):
                         # آرشیو ذخیره شده ولی کپی به کاربر شکست خورده بود: مرجع آرشیو حفظ می‌شود.
                         pass
@@ -3311,6 +3461,11 @@ async def _process_download_inner(
                         compress_audio_to_limit, file_path, tmp_dir, media_type == "voice"
                     )
 
+                if media_type in {"video", "subtitle"} and file_path.suffix.lower() in VIDEO_EXTS:
+                    gallery_prepared = await gallery_video.prepare_async(file_path)
+                    if gallery_prepared:
+                        file_path = gallery_prepared.path
+
                 file_size = file_path.stat().st_size
                 if file_size > BOT_API_MAX_BYTES:
                     await safe_edit_message_text(query, t(lang, "still_too_large"))
@@ -3326,17 +3481,20 @@ async def _process_download_inner(
             await safe_edit_message_text(query, t(lang, "uploading"))
             meta = await asyncio.to_thread(probe_media, file_path)
 
-            if media_type in {"video", "subtitle"} and file_path.suffix.lower() in VIDEO_EXTS:
+            if media_type in {"video", "subtitle"} and (file_path.suffix.lower() in VIDEO_EXTS or gallery_prepared):
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+                video_kwargs = gallery_prepared.telegram_kwargs() if gallery_prepared else dict(
+                    supports_streaming=True,
+                    duration=meta.get("duration"),
+                    width=meta.get("width"),
+                    height=meta.get("height"),
+                )
                 with file_path.open("rb") as f:
                     sent_msg = await context.bot.send_video(
                         chat_id=chat_id,
                         video=f,
                         caption=caption,
-                        supports_streaming=True,
-                        duration=meta.get("duration"),
-                        width=meta.get("width"),
-                        height=meta.get("height"),
+                        **video_kwargs,
                         read_timeout=180,
                         write_timeout=180,
                         connect_timeout=60,
@@ -3548,6 +3706,16 @@ def _is_admin(update: Update) -> bool:
 
 async def _precache_send(context, chat_id: int, file_path: Path, media_type: str, caption: str, sent_ids: Optional[list] = None, archive_post_caption: Optional[str] = None) -> Optional[list]:
     """ارسال فایل دانلودشده به چت ادمین (Bot API تا ۴۹ مگابایت، MTProto برای بزرگ‌تر) و برگرداندن مرجع کش."""
+    gallery_prepared = None
+    if media_type in {"video", "subtitle"}:
+        suffix = file_path.suffix.lower()
+        if suffix in VIDEO_EXTS or (
+            suffix not in gallery_video.AUDIO_EXTS and suffix not in IMAGE_EXTS
+            and await asyncio.to_thread(gallery_video.is_video, file_path)
+        ):
+            gallery_prepared = await gallery_video.prepare_async(file_path)
+            if gallery_prepared:
+                file_path = gallery_prepared.path
     file_size = file_path.stat().st_size
     if file_size > BOT_API_MAX_BYTES:
         if not (is_mtproto_enabled() and file_size <= effective_max_bytes()):
@@ -3590,10 +3758,13 @@ async def _precache_send(context, chat_id: int, file_path: Path, media_type: str
     meta = await asyncio.to_thread(probe_media, file_path)
     suffix = file_path.suffix.lower()
     with file_path.open("rb") as f:
-        if media_type == "video" and suffix in VIDEO_EXTS:
-            msg = await context.bot.send_video(
-                chat_id=chat_id, video=f, caption=caption, supports_streaming=True,
+        if media_type in {"video", "subtitle"} and (suffix in VIDEO_EXTS or gallery_prepared):
+            video_kwargs = gallery_prepared.telegram_kwargs() if gallery_prepared else dict(
+                supports_streaming=True,
                 duration=meta.get("duration"), width=meta.get("width"), height=meta.get("height"),
+            )
+            msg = await context.bot.send_video(
+                chat_id=chat_id, video=f, caption=caption, **video_kwargs,
                 read_timeout=180, write_timeout=180, connect_timeout=60,
             )
         elif media_type == "audio" or suffix in {".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}:
@@ -3666,7 +3837,7 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     cache_key = _cache_key(url, media_type, quality)
     label = "MP3" if media_type == "audio" else quality
 
-    cached = file_id_cache_get(cache_key)
+    cached = _delivery_cache_get(cache_key)
     if cached:
         await tg_retry(lambda: message.reply_text(
             f"✅ این لینک ({label}) از قبل در کش فوری هست و برای همه‌ی کاربران در کمتر از یک ثانیه ارسال می‌شود."
@@ -3684,7 +3855,7 @@ async def precache_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if queue_ticket.follower:
                 await queue_ticket.wait_leader()
                 queue_ticket = None
-                if file_id_cache_get(cache_key):
+                if _delivery_cache_get(cache_key):
                     text = f"✅ این لینک ({label}) همین الان توسط درخواست دیگری در کش فوری ذخیره شد."
                     try:
                         await status.edit_text(text)

@@ -606,6 +606,13 @@ async def _deliver_archived(bot, rec: dict) -> bool:
     if not archived or archive_id is None:
         return False
     from app import handlers as H
+    # Older archived videos may be documents or incompatible codecs.
+    # Re-run those jobs through the current delivery pipeline.
+    if rec.get("media_type") in {"video", "subtitle"} and any(
+        not item.get("gallery_mp4") for item in archived
+    ):
+        logger.info("Resume: regenerating legacy archived video for job %s.", rec.get("id"))
+        return False
     sent_ids = []
     try:
         for item in archived:

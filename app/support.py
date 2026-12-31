@@ -163,7 +163,84 @@ def _has_caption_media(message) -> bool:
     return any(getattr(message, attr, None) for attr in _CAPTION_MEDIA)
 
 
+def _support_video(message):
+    from pathlib import Path
+    from app.gallery_video import VIDEO_EXTS
+    for name in ("video", "video_note", "animation"):
+        media = getattr(message, name, None)
+        if media is not None:
+            return media
+    doc = getattr(message, "document", None)
+    if doc is not None:
+        mime = getattr(doc, "mime_type", None) or ""
+        filename = getattr(doc, "file_name", None) or ""
+        if str(mime).startswith("video/") or Path(str(filename)).suffix.lower() in VIDEO_EXTS:
+            return doc
+    return None
+
+
+async def _send_support_video(context, message, chat_id, **kwargs):
+    import asyncio
+    import tempfile
+    from pathlib import Path
+    from app import gallery_video, mtproto_uploader
+    from app.config import BOT_API_MAX_BYTES, is_mtproto_enabled, effective_max_bytes
+
+    media = _support_video(message)
+    if media is None:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="tgsu_") as directory:
+            suffix = Path(str(getattr(media, "file_name", None) or "")).suffix.lower() or ".mp4"
+            if suffix not in gallery_video.VIDEO_EXTS:
+                suffix = ".bin"
+            source = Path(directory) / ("support" + suffix)
+            size = getattr(media, "file_size", None) or 0
+            if size <= 20 * 1024 * 1024:
+                tg_file = await context.bot.get_file(media.file_id)
+                await tg_file.download_to_drive(custom_path=str(source))
+            elif is_mtproto_enabled():
+                client = await mtproto_uploader.get_client()
+                original = await client.get_messages(message.chat_id, ids=message.message_id)
+                if original is None:
+                    raise gallery_video.GalleryVideoError("Support video is no longer available")
+                await client.download_media(original, file=str(source))
+            else:
+                raise gallery_video.GalleryVideoError("Support video exceeds the Telegram download limit")
+            prepared = await gallery_video.prepare_async(source)
+            if prepared is None:
+                raise gallery_video.GalleryVideoError("Support video could not be converted")
+            caption = kwargs.pop("caption", getattr(message, "caption", None))
+            if prepared.path.stat().st_size > BOT_API_MAX_BYTES:
+                if not is_mtproto_enabled() or prepared.path.stat().st_size > effective_max_bytes():
+                    raise gallery_video.GalleryVideoError("Support video exceeds the Telegram upload limit")
+                sent = await mtproto_uploader.send_large_file(
+                    chat_id=chat_id, file_path=prepared.path, kind="video",
+                    caption=caption or "", parse_mode=None)
+                if isinstance(sent, (list, tuple)):
+                    sent = sent[0]
+                from types import SimpleNamespace
+                return SimpleNamespace(message_id=getattr(sent, "id", None))
+            with prepared.path.open("rb") as f:
+                return await context.bot.send_video(
+                    chat_id=chat_id, video=f, caption=caption,
+                    **prepared.telegram_kwargs(), **kwargs,
+                    read_timeout=180, write_timeout=180)
+    except TelegramError:
+        raise
+    except Exception as exc:
+        raise TelegramError(f"Could not deliver support video: {type(exc).__name__}") from exc
+
+
 async def _copy_content(context, message, chat_id: int, header_id: int, kwargs: dict):
+    sent = await _send_support_video(
+        context, message, ADMIN_CHAT_ID,
+        reply_to_message_id=header_id,
+        allow_sending_without_reply=True,
+        **kwargs,
+    )
+    if sent is not None:
+        return sent
     return await context.bot.copy_message(
         chat_id=ADMIN_CHAT_ID,
         from_chat_id=chat_id,
@@ -314,9 +391,11 @@ async def handle_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 )
         else:
             await context.bot.send_message(chat_id=user_chat_id, text=prefix)
-            await context.bot.copy_message(
-                chat_id=user_chat_id, from_chat_id=message.chat_id, message_id=message.message_id
-            )
+            sent_video = await _send_support_video(context, message, user_chat_id)
+            if sent_video is None:
+                await context.bot.copy_message(
+                    chat_id=user_chat_id, from_chat_id=message.chat_id, message_id=message.message_id
+                )
     except TelegramError as exc:
         logger.warning("Could not deliver admin reply to %s: %s", user_chat_id, exc)
         await message.reply_text("❌ ارسال پاسخ به کاربر ناموفق بود. / Could not deliver your reply.")

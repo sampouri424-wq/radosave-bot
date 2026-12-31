@@ -159,7 +159,10 @@ vid_attrs = [a for a in kw["attributes"] if isinstance(a, DocumentAttributeVideo
 from telethon.tl.types import InputFileBig  # noqa: E402
 
 check("video: small test file (<=10 MB) goes through sequential upload_file with 512 KB parts",
-      fake.upload_file_calls and fake.upload_file_calls[-1][0] == str(video) and fake.upload_file_calls[-1][1].get("part_size_kb") == 512)
+      fake.upload_file_calls and Path(fake.upload_file_calls[-1][0]).name == video.name
+      and Path(fake.upload_file_calls[-1][0]).parent.parent == video.parent
+      and Path(fake.upload_file_calls[-1][0]).parent.name.startswith(".gallery_")
+      and fake.upload_file_calls[-1][1].get("part_size_kb") == 512)
 check("video: uploaded handle passed to send_file", isinstance(file, tuple) and file[0] == "fallback")
 check("video: DocumentAttributeVideo streaming", len(vid_attrs) == 1 and vid_attrs[0].supports_streaming)
 check("video: probed dimensions 640x360 and duration ~3", vid_attrs and vid_attrs[0].w == 640 and vid_attrs[0].h == 360 and 2 <= vid_attrs[0].duration <= 4)

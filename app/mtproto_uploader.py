@@ -247,17 +247,28 @@ def _prepare_media(file_path: Path, kind: str, title: Optional[str], performer: 
     voice_note = False
     streaming = False
 
-    is_video = kind == "video" and (suffix in VIDEO_EXTS or meta.get("has_video"))
+    is_video = kind in {"video", "subtitle"} or (
+        kind == "document" and bool(meta.get("has_video"))
+        and suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wav"}
+    )
     if is_video:
+        from app import gallery_video
+        prepared = gallery_video._existing(file_path)
         attributes.append(DocumentAttributeVideo(
-            duration=duration,
-            w=int(meta.get("width") or 0),
-            h=int(meta.get("height") or 0),
+            duration=prepared.duration if prepared else duration,
+            w=prepared.width if prepared else int(meta.get("width") or 0),
+            h=prepared.height if prepared else int(meta.get("height") or 0),
             supports_streaming=True,
         ))
         streaming = True
-        mime = "video/mp4" if suffix in {".mp4", ".m4v", ".mov"} else None
-        thumb = _make_thumbnail(file_path, duration)
+        mime = "video/mp4"
+        if prepared and prepared.thumbnail:
+            fd, thumb_name = tempfile.mkstemp(prefix="tgthumb_", suffix=".jpg")
+            with os.fdopen(fd, "wb") as thumb_file:
+                thumb_file.write(prepared.thumbnail)
+            thumb = Path(thumb_name)
+        else:
+            thumb = _make_thumbnail(file_path, duration)
     elif kind == "voice":
         attributes.append(DocumentAttributeAudio(duration=int(duration), voice=True))
         voice_note = True
@@ -270,7 +281,9 @@ def _prepare_media(file_path: Path, kind: str, title: Optional[str], performer: 
             performer=performer or meta.get("performer"),
         ))
         mime = "audio/mpeg" if suffix == ".mp3" else None
-    attributes.append(DocumentAttributeFilename(file_path.name))
+    attributes.append(DocumentAttributeFilename(
+        file_path.with_suffix(".mp4").name if is_video else file_path.name
+    ))
     return attributes, thumb, mime, voice_note, streaming
 
 
@@ -419,6 +432,16 @@ async def send_large_file(
     file_path = Path(file_path)
     if not file_path.is_file():
         raise FileNotFoundError(str(file_path))
+    from app import gallery_video
+    normalized_kind = (kind or "").lower()
+    gallery_is_video = normalized_kind in {"video", "subtitle"}
+    if normalized_kind == "document":
+        gallery_is_video = await asyncio.to_thread(gallery_video.is_video, file_path)
+    if gallery_is_video:
+        prepared = await gallery_video.prepare_async(file_path)
+        if prepared:
+            file_path = prepared.path
+        kind = "video"
     client = await get_client()
     attributes, thumb, mime, voice_note, streaming = await asyncio.to_thread(
         _prepare_media, file_path, kind, title, performer
@@ -438,6 +461,8 @@ async def send_large_file(
             voice_note=voice_note,
             supports_streaming=streaming,
             file_size=size,
+            **({"force_document": False}
+               if gallery_is_video else {}),
         )
         logger.info("MTProto upload done: %.1f MB (%s) to chat.", size / 1048576, kind)
         return sent

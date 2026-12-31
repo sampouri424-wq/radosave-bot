@@ -611,6 +611,10 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
                 rec["last_render_reduced"] = False
             await _set_status(status, "📤 در حال ارسال ویدیوی ویرایش‌شده…" + NL + "بعد از دریافت، می‌تونی دوباره ویرایشش کنی.")
             h.jobstate.stage(job, "uploading")
+            from app import gallery_video
+            gallery_prepared = await gallery_video.prepare_async(out)
+            if gallery_prepared:
+                out = gallery_prepared.path
             size = out.stat().st_size
             delivered = False
             if size > h.BOT_API_MAX_BYTES and h.is_mtproto_enabled() and size <= h.effective_max_bytes():
@@ -625,6 +629,9 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
             if not delivered:
                 if size > h.BOT_API_MAX_BYTES:
                     out = await asyncio.to_thread(h.compress_video_to_limit, out, work, 360)
+                    gallery_prepared = await gallery_video.prepare_async(out)
+                    if gallery_prepared:
+                        out = gallery_prepared.path
                 if out.stat().st_size > h.BOT_API_MAX_BYTES:
                     raise EditError("حجم ویدیوی ویرایش‌شده برای ارسال بیشتر از حد مجاز است.")
                 meta = await asyncio.to_thread(S.probe_media, out)
@@ -633,8 +640,9 @@ async def rerender(context, chat_id: int, rec: dict, changes: Optional[dict], in
                     with out.open("rb") as f:
                         return await context.bot.send_video(
                             chat_id=chat_id, video=f, caption="🎬 زیرنویس ویرایش‌شده",
-                            supports_streaming=True, duration=meta.get("duration"),
-                            width=meta.get("width"), height=meta.get("height"),
+                            **(gallery_prepared.telegram_kwargs() if gallery_prepared else dict(
+                                supports_streaming=True, duration=meta.get("duration"),
+                                width=meta.get("width"), height=meta.get("height"))),
                             read_timeout=180, write_timeout=180)
                 sent = await h.tg_retry(upload)
                 h._schedule_auto_delete(context.bot, chat_id, h._msg_id(sent))
