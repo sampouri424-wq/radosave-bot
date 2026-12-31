@@ -87,6 +87,7 @@ class Segment:
     start: float
     end: float
     text: str
+    words: Optional[list] = None  # [word, start time] for native Persian speech
 
 
 ProgressCallback = Optional[Callable[[str, int], None]]
@@ -259,15 +260,16 @@ def _slice_audio(src_audio: Path, start: float, end: float, out_path: Path, *, w
 
 # ---------- موتور ۱ STT: Groq Whisper ----------
 
-def _multipart_body(fields: dict[str, str], file_field: str, filename: str, mime: str, data: bytes) -> tuple[bytes, str]:
+def _multipart_body(fields: dict, file_field: str, filename: str, mime: str, data: bytes) -> tuple[bytes, str]:
     boundary = uuid.uuid4().hex
     parts: list[bytes] = []
-    for k, v in fields.items():
-        parts.append(
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
-            f"{v}\r\n".encode("utf-8")
-        )
+    for k, values in fields.items():
+        for v in (values if isinstance(values, (list, tuple)) else [values]):
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                f"{v}\r\n".encode("utf-8")
+            )
     parts.append(
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
@@ -286,7 +288,7 @@ def _groq_transcribe_chunk(chunk_path: Path, api_key: str) -> tuple[list[Segment
             fields = {
                 "model": model,
                 "response_format": "verbose_json",
-                "timestamp_granularities[]": "segment",
+                "timestamp_granularities[]": ["segment", "word"],
                 "temperature": "0",
             }
             body, ctype = _multipart_body(fields, "file", chunk_path.name, "audio/mpeg", audio_bytes)
@@ -318,6 +320,9 @@ def _groq_transcribe_chunk(chunk_path: Path, api_key: str) -> tuple[list[Segment
                 if not segs and (payload.get("text") or "").strip():
                     dur = float(payload.get("duration") or 5.0)
                     segs.append(Segment(start=0.0, end=dur, text=payload["text"].strip()))
+                if segs and payload.get("words") and is_segments_persian(segs, lang):
+                    from app import subtitle_karaoke
+                    subtitle_karaoke.attach_groq_words(segs, payload.get("words"))
                 return segs, lang
             except urllib.error.HTTPError as e:
                 err_body = ""
@@ -372,7 +377,8 @@ def _transcribe_with_groq(
             if lang and not detected_lang:
                 detected_lang = lang
             for s in segs:
-                all_segs.append(Segment(start=s.start + st, end=min(duration, s.end + st), text=s.text))
+                word_times = [[w, min(duration, float(t) + st)] for w, t in s.words] if s.words else None
+                all_segs.append(Segment(start=s.start + st, end=min(duration, s.end + st), text=s.text, words=word_times))
         finally:
             if chunk_file.exists():
                 chunk_file.unlink(missing_ok=True)
@@ -1648,6 +1654,72 @@ def _layout_cues(segments: list[Segment], lay: SubtitleLayout) -> list[tuple[Seg
     return out
 
 
+def _karaoke_cues(segments: list[Segment], lay: SubtitleLayout) -> list[tuple[Segment, list[str]]]:
+    from app import subtitle_karaoke as karaoke
+    out: list[tuple[Segment, list[str]]] = []
+    for seg in segments:
+        cues = _layout_cues([seg], lay)
+        if not cues:
+            continue
+        words = [w for _, fitted in cues for ln in fitted for w in ln.split()]
+        source = dataclasses_replace(seg, text=" ".join(_escape_ass(seg.text or "").split()))
+        times = karaoke.timings_for(source)
+        if len(times) != len(words):
+            times = karaoke.proportional(seg.start, seg.end, words)
+        starts = []
+        index = 0
+        for n, (_, fitted) in enumerate(cues):
+            count = sum(len(ln.split()) for ln in fitted)
+            starts.append(index)
+            index += count
+        bounds = [float(seg.start)]
+        for start in starts[1:]:
+            bounds.append(min(max(times[start], bounds[-1]), float(seg.end)))
+        bounds.append(float(seg.end))
+        for n, (_, fitted) in enumerate(cues):
+            a = starts[n]
+            b = starts[n + 1] if n + 1 < len(starts) else len(words)
+            if bounds[n + 1] <= bounds[n]:
+                continue
+            saved = [[words[j], times[j]] for j in range(a, b)]
+            out.append((Segment(bounds[n], bounds[n + 1], " ".join(fitted), words=saved), fitted))
+    return out
+
+
+def _karaoke_dialogues(cue: Segment, fitted: list[str], cue_pos: str) -> list[str]:
+    from app import subtitle_karaoke as karaoke
+    bs = chr(92)
+    words = [w for ln in fitted for w in ln.split()]
+    times = karaoke.timings_for(cue, words)
+    yellow = "{" + bs + "1c" + karaoke.YELLOW + "}"
+    white = "{" + bs + "1c&HFFFFFF&}"
+
+    def render(active: int) -> str:
+        rendered = []
+        index = 0
+        for ln in fitted:
+            parts = []
+            for word in ln.split():
+                parts.append(yellow + word + white if index == active else word)
+                index += 1
+            rendered.append(chr(0x202B) + " ".join(parts) + chr(0x200F) + chr(0x202C))
+        return (bs + "N").join(rendered)
+
+    out = []
+    events = []
+    if times and times[0] > cue.start + 0.005:
+        events.append((float(cue.start), -1))
+    for i, t in enumerate(times):
+        events.append((float(t), i))
+    for n, (start, active) in enumerate(events):
+        end = events[n + 1][0] if n + 1 < len(events) else float(cue.end)
+        a, b = _fmt_ass_time(start), _fmt_ass_time(end)
+        if end <= start or a == b:
+            continue
+        out.append(f"Dialogue: 0,{a},{b},Default,,0,0,0,,{cue_pos}{render(active)}" + chr(10))
+    return out
+
+
 def _fmt_ass_time(sec: float) -> str:
     sec = max(0.0, float(sec))
     h = int(sec // 3600)
@@ -1747,7 +1819,7 @@ def write_ass_file(
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Default,{font_name},{_ass_num(lay.font_size)},{text_color},&H000000FF,&H00000000,&H90000000,"
-        f"{font_bold},0,0,0,100,100,0,0,1,{_ass_num(lay.outline)},{_ass_num(lay.shadow)},5,{margin_lr},{margin_lr},10,1\n"
+        f"{font_bold},0,0,0,100,100,0,0,1,{_ass_num(lay.outline)},{_ass_num(lay.shadow)},5,{margin_lr},{margin_lr},10,{-1 if lay.style == 'karaoke' else 1}\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -1756,7 +1828,9 @@ def write_ass_file(
     lines = [header]
     bs = chr(92)
     pos = "{" + bs + "an5" + bs + f"pos({w // 2},{lay.anchor_y})" + "}"
-    for cue, fitted in _layout_cues(segments, lay):
+    is_karaoke = lay.style == "karaoke"
+    cues = _karaoke_cues(segments, lay) if is_karaoke else _layout_cues(segments, lay)
+    for cue, fitted in cues:
         if is_cue:
             size = lay.font_size
             card_h = size * 1.02
@@ -1795,9 +1869,12 @@ def write_ass_file(
         if widest > limit:
             # فقط کلمه بسیار بلند؛ بقیه متن اندازه ثابت دارد.
             cue_pos = pos[:-1] + bs + "fscx" + _ass_num(100.0 * limit / widest) + "}"
-        lines.append(
-            f"Dialogue: 0,{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)},Default,,0,0,0,,{cue_pos}{wrapped}" + chr(10)
-        )
+        if is_karaoke:
+            lines.extend(_karaoke_dialogues(cue, fitted, cue_pos))
+        else:
+            lines.append(
+                f"Dialogue: 0,{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)},Default,,0,0,0,,{cue_pos}{wrapped}" + chr(10)
+            )
     ass_path.write_text("".join(lines), encoding="utf-8")
     return lay
 

@@ -435,7 +435,8 @@ def dump_prepared(prepared: dict) -> dict:
             "y0": b.y0, "y1": b.y1, "x0": b.x0, "x1": b.x1, "presence": b.presence,
             "intervals": [list(iv) for iv in (b.intervals or [])],
         })
-    segs = [[s.start, s.end, s.text] for s in prepared.get("fa_segments") or []]
+    segs = [[s.start, s.end, s.text] + ([s.words] if getattr(s, "words", None) else [])
+            for s in prepared.get("fa_segments") or []]
     return {
         "out_w": prepared.get("out_w"), "out_h": prepared.get("out_h"),
         "scale_filter": prepared.get("scale_filter"),
@@ -455,7 +456,8 @@ def restore_prepared(data: dict, video_path, work_dir) -> dict:
                  intervals=[tuple(iv) for iv in b.get("intervals") or []])
         for b in data.get("bands") or []
     ]
-    segs = [Segment(start=s[0], end=s[1], text=s[2]) for s in data.get("fa_segments") or []]
+    segs = [Segment(start=s[0], end=s[1], text=s[2], words=s[3] if len(s) > 3 else None)
+            for s in data.get("fa_segments") or []]
     return {
         "video_path": video_path, "work_dir": work_dir,
         "out_w": data["out_w"], "out_h": data["out_h"], "scale_filter": data.get("scale_filter"),

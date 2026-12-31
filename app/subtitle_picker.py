@@ -208,6 +208,9 @@ class Picker:
             b(("✅ " if self.choice["theme"] == key else "") + label, "s_" + key)
             for key, label in styles
         ])
+        rows.append([
+            b(("✅ " if self.choice["theme"] == "karaoke" else "") + fonts.STYLES["karaoke"], "s_karaoke")
+        ])
         for key, f in fonts.FONTS.items():
             if key == "classic":
                 continue

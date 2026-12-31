@@ -122,7 +122,8 @@ class TestInitialSubtitlePicker(unittest.TestCase):
         call = self.bot.send_photo.call_args.kwargs
         self.assertTrue(call["caption"].startswith("استایل رو انتخاب کن (اختیاری)، بعد روی فونت بزن تا شروع بشه"))
         rows = call["reply_markup"].inline_keyboard
-        self.assertTrue(rows[1][0].text.startswith("✅ ساحل"))
+        self.assertEqual(rows[1][0].text, "🎤 کلمه‌به‌کلمه (زرد)")
+        self.assertTrue(rows[2][0].text.startswith("✅ ساحل"))
         self.assertEqual(len(rows[0]), 3)
         self.assertFalse(any(b.text == "▶️ شروع" for row in rows for b in row))
         for row in rows:

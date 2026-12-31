@@ -309,7 +309,9 @@ def fallback(instruction: str, segments: list) -> dict:
         elif re.search(r"روشن|بذار|بزار|اضافه|فعال|بده|بیار|on|enable|add", remaining):
             changes["halo"] = True
 
-    if re.search(r"cue[ ]*card|کیو[ ]*کارت|کارت", remaining):
+    if re.search(r"کلم[ه]?[ ]?به[ ]?کلم[ه]?|کارائوکه|karaoke", remaining.replace(chr(0x200c), "")) and changes.get("theme") is None:
+        changes["theme"] = "karaoke"
+    elif re.search(r"cue[ ]*card|کیو[ ]*کارت|کارت", remaining):
         changes["theme"] = "cue_dark" if re.search(r"مشکی|سیاه|black|dark", remaining) else "cue"
     elif re.search(r"استایل (پیش فرض|قبلی|معمولی|اصلی)|استایل رو برگردون", remaining):
         changes["theme"] = "default"
@@ -332,7 +334,7 @@ The user usually writes Persian. Return an object with only the fields that chan
  "offset_y": fraction of frame height, negative moves up, positive moves down, default 0.03,
  "position_y": absolute center position as fraction of height between 0 and 1,
  "halo": true or false for the soft black halo hiding original captions,
- "theme": "default", "cue" (white rounded cards, black text), or "cue_dark" (black cards, white text),
+ "theme": "default", "cue" (white rounded cards, black text), "cue_dark" (black cards, white text), or "karaoke" (default style with the currently spoken word in yellow),
  "font": "vazirmatn", "estedad", "sahel", "lalezar", "naskh", or "classic",
  "lines": [{"line": 1-based subtitle number, "text": "complete replacement"},
            {"match": "existing text", "text": "replacement for that text"}]}

@@ -48,6 +48,7 @@ STYLES = {
     "default": "پیش‌فرض",
     "cue": "Cue card سفید",
     "cue_dark": "Cue card مشکی",
+    "karaoke": "🎤 کلمه‌به‌کلمه (زرد)",
 }
 
 

@@ -137,7 +137,7 @@ class TestSubtitleCallbackChain(unittest.TestCase):
                     raw = updated[-1]["reply_markup"]
                     if isinstance(raw, str):
                         raw = json.loads(raw)
-                    marked = [b["callback_data"] for b in raw["inline_keyboard"][0] if b["text"].startswith("✅")]
+                    marked = [b["callback_data"] for row in raw["inline_keyboard"] for b in row if b["text"].startswith("✅") and ":s_" in b["callback_data"]]
                     self.assertEqual(marked, [f"subpick:s_{style}:{p.token}"])
 
                     # Tapping the already marked style must still be answered.
