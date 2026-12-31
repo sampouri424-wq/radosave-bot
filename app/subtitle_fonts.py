@@ -20,7 +20,7 @@ FONTS = {
     },
     'classic': {
         'label': 'کلاسیک (نوتو سنس)',
-        'en': 'Noto Sans Arabic Medium',
+        'en': 'Noto Sans Medium',
         'bold': ('NotoSansArabic-Medium.ttf', 'Noto Sans Arabic Medium', 0),
         'medium': ('NotoSansArabic-Medium.ttf', 'Noto Sans Arabic Medium', 0),
     },
@@ -37,8 +37,8 @@ FONTS = {
         'medium': ('Lalezar-Regular.ttf', 'Lalezar', 0),
     },
     'naskh': {
-        'label': 'نسخ',
-        'en': 'Noto Naskh Arabic',
+        'label': 'نسخ کلاسیک',
+        'en': 'Noto Naskh',
         'bold': ('NotoNaskhArabic-Bold.ttf', 'Noto Naskh Arabic Bold', 0),
         'medium': ('NotoNaskhArabic-Medium.ttf', 'Noto Naskh Arabic Medium', 0),
     },
@@ -48,7 +48,7 @@ STYLES = {
     "default": "پیش‌فرض",
     "cue": "Cue card سفید",
     "cue_dark": "Cue card مشکی",
-    "karaoke": "🎤 کلمه‌به‌کلمه (زرد)",
+    "karaoke": "🎤 کلمه کلمه",
 }
 
 

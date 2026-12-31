@@ -24,6 +24,8 @@ __all__ = ["is_mtproto_enabled", "send_large_file", "get_client", "disconnect", 
 
 _client = None
 _lock: Optional[asyncio.Lock] = None
+_flood_until = 0.0
+_saved_session = ""
 
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".3gp"}
 _PROBE_TIMEOUT = 30
@@ -49,20 +51,79 @@ def _credentials() -> tuple[int, str]:
     return api_id, api_hash
 
 
+def _session_path() -> Path:
+    from app.config import DATA_DIR
+    return Path(DATA_DIR) / "mtproto.session.txt"
+
+
+def saved_session_string() -> str:
+    if _saved_session:
+        return _saved_session
+    try:
+        path = _session_path()
+        if path.is_file():
+            return path.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def remember_session_string(value: str) -> None:
+    """Keep a previously authorized MTProto session so restarts do not re-import the bot."""
+    global _saved_session
+    value = (value or "").strip()
+    if not value or value == _saved_session:
+        return
+    _saved_session = value
+    try:
+        path = _session_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value, encoding="utf-8")
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def pinned_entries() -> list:
+    value = saved_session_string()
+    if not value or len(value) > 700:
+        return []
+    return [{"mts": value}]
+
+
+def note_pinned_text(text) -> None:
+    if not text or chr(10) not in str(text):
+        return
+    try:
+        import json
+        data = json.loads(str(text).split(chr(10), 1)[1].strip() or "[]")
+        for entry in data if isinstance(data, list) else []:
+            if isinstance(entry, dict) and isinstance(entry.get("mts"), str) and entry["mts"]:
+                remember_session_string(entry["mts"])
+    except Exception:
+        pass
+
+
 async def get_client():
-    """کلاینت MTProto یکتا؛ در اولین آپلود بزرگ وصل و با توکن ربات احراز هویت می‌شود."""
-    global _client
+    """کلاینت MTProto یکتا؛ نشست ذخیره‌شده دوباره استفاده می‌شود تا هر ری‌استارت احراز هویت تازه نکند."""
+    global _client, _flood_until
     async with _get_lock():
+        if time.monotonic() < _flood_until:
+            raise RuntimeError("MTProto authorization is waiting out a flood limit")
         if _client is not None and _client.is_connected():
             if await _client.is_user_authorized():
                 return _client
         if _client is None:
             from telethon import TelegramClient
-            from telethon.sessions import MemorySession
+            from telethon.sessions import StringSession
 
             api_id, api_hash = _credentials()
+            session = StringSession(saved_session_string() or None)
             _client = TelegramClient(
-                MemorySession(),
+                session,
                 api_id,
                 api_hash,
                 device_model="RadoSave",
@@ -74,7 +135,18 @@ async def get_client():
         if not BOT_TOKEN:
             raise RuntimeError("Bot token is not configured")
         # start() خودش connect می‌کند و اگر قبلاً احراز شده باشد دوباره لاگین نمی‌کند.
-        await _client.start(bot_token=BOT_TOKEN)
+        try:
+            await _client.start(bot_token=BOT_TOKEN)
+        except Exception as exc:
+            wait = getattr(exc, "seconds", None)
+            if type(exc).__name__ == "FloodWaitError" and isinstance(wait, (int, float)) and wait > 0:
+                _flood_until = time.monotonic() + float(wait)
+                logger.warning("MTProto authorization flood wait %.0fs; not retrying until it ends.", float(wait))
+            raise
+        try:
+            remember_session_string(_client.session.save())
+        except Exception:
+            pass
         logger.info("MTProto client connected and authorized as bot.")
         return _client
 

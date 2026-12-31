@@ -19,6 +19,14 @@ logger = logging.getLogger("tg-downloader-bot.subtitle-picker")
 TIMEOUT = 30 * 60
 _current: contextvars.ContextVar = contextvars.ContextVar("subtitle_picker", default=None)
 _active: dict[str, "Picker"] = {}
+# Latest picker opened for each user, so a tap on an older menu (left behind by a
+# restart, a resume, or a replaced picker) can still reach the job that is waiting.
+_by_user: dict[int, "Picker"] = {}
+# Font/style taps that arrived while this user's subtitle job had not opened its picker yet
+# (for example during the gap between a restart and the automatic resume).
+_pending_font: dict[int, tuple[str, float]] = {}
+_pending_style: dict[int, tuple[str, float]] = {}
+PENDING_FONT_TTL = 15 * 60
 _preview_ids: dict[str, str] = {}
 
 
@@ -197,6 +205,19 @@ class Picker:
         self.deadline = asyncio.get_running_loop().time() + TIMEOUT
         self.sender = asyncio.create_task(self._send())
         _active[self.token] = self
+        _by_user[user_id] = self
+        pending_style = _pending_style.pop(user_id, None)
+        if pending_style and pending_style[0] in fonts.STYLES:
+            if asyncio.get_running_loop().time() - pending_style[1] <= PENDING_FONT_TTL:
+                self.choice["theme"] = pending_style[0]
+                logger.info("Subtitle picker applied earlier style tap: user=%s style=%s", user_id, pending_style[0])
+        pending = _pending_font.pop(user_id, None)
+        if pending and pending[0] in fonts.FONTS and pending[0] != "classic":
+            if asyncio.get_running_loop().time() - pending[1] <= PENDING_FONT_TTL:
+                self.choice["font"] = pending[0]
+                self.selected = True
+                self.event.set()
+                logger.info("Subtitle picker applied earlier font tap: user=%s font=%s", user_id, pending[0])
 
     def keyboard(self):
         def b(label, action):
@@ -320,6 +341,12 @@ class Picker:
                 self.message_id = mid
             mid = self.message_id or mid
 
+            # The yellow karaoke style is a start button: tapping it begins the burn
+            # with the current font, instead of only marking the style.
+            if is_style and action == "s_karaoke":
+                self.choice["theme"] = "karaoke"
+                is_font = False
+                action = "start"
             if is_font or action == "start":
                 if is_font:
                     self.choice["font"] = action[2:]
@@ -395,6 +422,8 @@ class Picker:
     async def close(self):
         self.closed = True
         _active.pop(self.token, None)
+        if _by_user.get(self.user_id) is self:
+            _by_user.pop(self.user_id, None)
         if not self.sender.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self.sender), timeout=5)
@@ -447,6 +476,14 @@ async def answer(q, text: str, show_alert: bool = False) -> None:
         logger.warning("Could not answer subtitle picker callback: %s", type(exc).__name__)
 
 
+
+def _live_picker_for(user_id):
+    picker = _by_user.get(user_id)
+    if picker is None or picker.closed or picker.cancelled:
+        return None
+    return picker
+
+
 async def handle_callback(update, context, user_id):
     from app import subtitle_edits as e
     q = update.callback_query
@@ -455,8 +492,37 @@ async def handle_callback(update, context, user_id):
     if not e.allowed(user_id):
         await answer(q, e.DENIED, show_alert=True)
         return
+    action = parts[1] if len(parts) > 1 else ""
     picker = _active.get(parts[2]) if len(parts) == 3 else None
-    if picker is None or picker.user_id != user_id:
+    if picker is not None and picker.user_id != user_id:
+        picker = None
+    if picker is None or picker.closed:
+        live = _live_picker_for(user_id)
+        if live is not None:
+            logger.info(
+                "Subtitle picker callback used an old menu; routed to the active picker: user=%s action=%s",
+                user_id, action,
+            )
+            await live.click(update, user_id)
+            return
+        now = asyncio.get_running_loop().time()
+        if action.startswith("f_") and action[2:] in fonts.FONTS and action[2:] != "classic":
+            _pending_font[user_id] = (action[2:], now)
+            label = fonts.FONTS[action[2:]]["label"]
+            logger.info("Subtitle picker stored font tap until the job picker opens: user=%s font=%s", user_id, action[2:])
+            await answer(q, f"✅ {label} انتخاب شد، در حال ساخت…")
+            return
+        if action == "s_karaoke":
+            _pending_style[user_id] = ("karaoke", now)
+            _pending_font[user_id] = (prefs.get(user_id).get("font", "sahel"), now)
+            logger.info("Subtitle picker stored karaoke tap until the job picker opens: user=%s", user_id)
+            await answer(q, "✅ کلمه کلمه انتخاب شد، در حال ساخت…")
+            return
+        if action.startswith("s_") and action[2:] in fonts.STYLES:
+            _pending_style[user_id] = (action[2:], now)
+            logger.info("Subtitle picker stored style tap until the job picker opens: user=%s style=%s", user_id, action[2:])
+            await answer(q, f"✅ استایل {fonts.STYLES[action[2:]]} انتخاب شد")
+            return
         logger.warning("Subtitle picker callback expired or belongs to another user: user=%s", user_id)
         await answer(q, "این منو منقضی شده. لطفاً ویدیو رو دوباره بفرست.", show_alert=True)
         return

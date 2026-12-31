@@ -468,10 +468,14 @@ class MemberTests(unittest.IsolatedAsyncioTestCase):
         members._mt_get_messages = mt_fail
         members.note_user(333)
         ok = await members._write_remote(BOT)
-        self.assertFalse(ok)
-        self.assertEqual(BOT.documents, before_docs)
-        self.assertEqual(BOT.description, before_desc)
+        # The file could not be read over MTProto, but the archive copy has the members,
+        # so the unreadable file is rewritten from that merged copy.
+        self.assertTrue(ok)
         self.assertEqual(members.parse_storage_pointers(BOT.description)[1], ids)
+        for i in ids:
+            stored = members.decode_members_file(BOT.documents[i])
+            self.assertIn(333, stored)
+            self.assertIn(111, stored)
 
 
 class MembersFileEditTests(unittest.IsolatedAsyncioTestCase):

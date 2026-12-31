@@ -18,7 +18,7 @@ from app.security import valid_callback_data
 import test_subtitle_picker as picker_tests
 
 BS = chr(92)
-LABEL = "🎤 کلمه‌به‌کلمه (زرد)"
+LABEL = "🎤 کلمه کلمه"
 
 
 def seconds(t):
@@ -218,10 +218,8 @@ class TestKaraokeMenus(unittest.TestCase):
             button = next(b for b in buttons if b.text == LABEL)
             self.assertTrue(valid_callback_data(button.callback_data))
             await f.click(p, "s_karaoke")
-            self.assertFalse(p.event.is_set())
+            self.assertTrue(p.event.is_set())
             self.assertEqual(p.choice["theme"], "karaoke")
-            self.assertIn("✅ " + LABEL, [b.text for row in p.keyboard().inline_keyboard for b in row])
-            await f.click(p, "f_sahel")
             await asyncio.wait_for(task, 10)
             self.assertIn(k.YELLOW, f.burned[-1])
             self.assertEqual(prefs.get(picker_tests.ADMIN), {"font": "sahel", "theme": "karaoke"})

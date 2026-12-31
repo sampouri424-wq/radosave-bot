@@ -131,6 +131,11 @@ class TestSubtitleCallbackChain(unittest.TestCase):
 
                     recent = await self.tap(self.markup_button(kb, "s_" + style), mid=p.message_id)
                     self.assertEqual(p.choice["theme"], style)
+                    if style == "karaoke":
+                        self.assertTrue(p.event.is_set())
+                        self.assertTrue(p.selected)
+                        await p.close()
+                        continue
                     self.assertFalse(p.event.is_set())
                     updated = [v for n, v in recent if n == "editMessageReplyMarkup"]
                     self.assertTrue(updated, recent)

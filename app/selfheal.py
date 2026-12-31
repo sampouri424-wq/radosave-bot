@@ -1121,6 +1121,12 @@ def _install_telegram_recovery() -> None:
                 delay = float(getattr(exc, "retry_after", 3) or 3)
                 if hasattr(delay, "total_seconds"):
                     delay = delay.total_seconds()
+                # Progress and archive document edits must not freeze the subtitle picker.
+                if endpoint in {"editMessageMedia", "editMessageText", "editMessageCaption", "editMessageReplyMarkup"} and delay > 3:
+                    logger.info("Self-heal: Telegram RetryAfter %.1fs on %s; skipping wait so the picker stays responsive", delay, endpoint)
+                    raise
+                if hasattr(delay, "total_seconds"):
+                    delay = delay.total_seconds()
                 attempt += 1
                 logger.info("Self-heal: Telegram RetryAfter %.1fs on %s; waiting", delay, endpoint)
                 await asyncio.sleep(min(delay, 30.0) + 0.5)

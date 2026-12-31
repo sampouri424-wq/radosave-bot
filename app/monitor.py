@@ -194,6 +194,26 @@ _LIMITED_TEXT = (
 )
 
 
+
+def _user_cancelled_request() -> bool:
+    try:
+        from app import subtitle_cancel
+        control = subtitle_cancel.current.get()
+        if control is not None and getattr(control, "cancelled", False):
+            return True
+    except Exception:
+        pass
+    try:
+        from app import jobstate
+        job = jobstate.current_job() if hasattr(jobstate, "current_job") else None
+        reason = (getattr(job, "abort_reason", "") or "").lower() if job is not None else ""
+        if "cancel" in reason:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def classify_failure(exc: Optional[BaseException], reason_key: str = "") -> tuple[str, str]:
     """Returns (category, error_key). category in {"user", "limited", "error"}."""
     if reason_key == "still_too_large":
@@ -459,8 +479,13 @@ class RequestMonitor:
             if self.outcome == "unknown":
                 self.outcome = "ok" if success else "failed"
             if not success and not self.failure_reported:
-                # خروجی ناموفق بدون استثنا (نباید معمولاً رخ دهد)
-                self.report_failure(reason_key="unknown", reason_text="درخواست بدون ارسال فایل پایان یافت")
+                if _user_cancelled_request():
+                    self.outcome = "cancelled"
+                    self.failure_reported = True
+                    logger.info("Monitor: user cancelled; no failure ticket")
+                else:
+                    # خروجی ناموفق بدون استثنا (نباید معمولاً رخ دهد)
+                    self.report_failure(reason_key="unknown", reason_text="درخواست بدون ارسال فایل پایان یافت")
             logger.info(
                 "Request timing: platform=%s url=%s format=%s/%s outcome=%s duration=%.1fs queue_wait=%.1fs "
                 "size=%s budget=%.1fs slow=%s stage=%s",

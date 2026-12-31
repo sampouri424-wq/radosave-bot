@@ -577,7 +577,7 @@ async def _edit_members_file(bot, mid: int, payload: bytes) -> str:
 
 
 async def _write_remote(bot) -> bool:
-    global _file_ids, _legacy_ids, _dirty, _last_remote_mode, _chunks_missing
+    global _file_ids, _legacy_ids, _dirty, _last_remote_mode, _chunks_missing, _chunks_unreadable
     if _archive_id is None or bot is None:
         return False
     async with _get_lock():
@@ -591,8 +591,12 @@ async def _write_remote(bot) -> bool:
             logger.warning("Members: stored file unreadable; skipping save to avoid overwriting it.")
             _save_local()
             return False
-        if _chunks_unreadable and mode == "file-unreadable":
-            # فایل خوانده نشد ولی نسخه دیگری هست؛ اگر هیچ فایلی سالم خوانده نشده، بازنویسی نکن.
+        if _chunks_unreadable and mode == "file-unreadable" and remote:
+            # فایل با MTProto خوانده نشد، ولی نسخه آرشیو/سنجاق‌شده اعضا را دارد.
+            # همان فهرست ادغام‌شده را با Bot API روی فایل می‌نویسیم تا فایل خراب ترمیم شود.
+            logger.info("Members: repairing unreadable members file from the archive copy (%d members).", len(_members))
+            _chunks_unreadable = False
+        elif _chunks_unreadable and mode == "file-unreadable":
             logger.warning("Members: stored file unreadable; skipping save to avoid overwriting it.")
             _save_local()
             return False
@@ -612,9 +616,12 @@ async def _write_remote(bot) -> bool:
             if ids:
                 statuses, _found = await _read_member_files(ids)
                 if any(st == "unreadable" for st in statuses.values()) and not any(st == "ok" for st in statuses.values()):
-                    logger.warning("Members: stored file unreadable; skipping save to avoid overwriting it.")
-                    _save_local()
-                    return False
+                    if _members and mode == "file-unreadable" and remote:
+                        logger.info("Members: rewriting unreadable members file from the archive copy.")
+                    else:
+                        logger.warning("Members: stored file unreadable; skipping save to avoid overwriting it.")
+                        _save_local()
+                        return False
             payload = encode_members_file(_members)
             if len(payload) > _BOT_API_DOWNLOAD_LIMIT:
                 raise RuntimeError("members file exceeds Bot API download limit")

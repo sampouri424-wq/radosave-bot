@@ -493,6 +493,11 @@ def pinned_extra_entries_safe() -> list:
         extra += resume.pinned_entries()
     except Exception:
         pass
+    try:
+        from app import mtproto_uploader
+        extra += mtproto_uploader.pinned_entries()
+    except Exception:
+        pass
     return extra
 
 
@@ -526,6 +531,11 @@ def _build_auto_delete_state_text(entries: list) -> str:
     try:
         # اشاره‌گر سند کارهای در حال انجام (ادامه‌ی خودکار بعد از ری‌استارت)
         extra = list(extra) + resume.pinned_entries()
+    except Exception:
+        pass
+    try:
+        from app import mtproto_uploader
+        extra = list(extra) + mtproto_uploader.pinned_entries()
     except Exception:
         pass
     body = json.dumps(kept + extra, separators=(",", ":"))
@@ -597,6 +607,11 @@ async def _read_archive_auto_delete_state(bot):
             pass
         try:
             resume.note_pinned_text(text)
+        except Exception:
+            pass
+        try:
+            from app import mtproto_uploader
+            mtproto_uploader.note_pinned_text(text)
         except Exception:
             pass
         try:
@@ -2190,6 +2205,23 @@ async def _queue_acquire_turn(query, context, lang: str, url: str, cache_key: tu
 
 # ---------- محدودیت دانلود هر کاربر ----------
 _active_user_downloads: set = set()
+_user_slot_meta: dict = {}
+# A slot whose owning task has finished, or that has been held longer than this, is stale.
+USER_SLOT_MAX_AGE = 60 * 60
+
+
+def _slot_is_stale(user_id) -> bool:
+    info = _user_slot_meta.get(user_id)
+    if not isinstance(info, dict):
+        # Present in the set without metadata (for example restored by a test): treat as live.
+        return False
+    task = info.get("task")
+    if task is not None and task.done():
+        return True
+    started = info.get("at")
+    if isinstance(started, (int, float)) and (time.monotonic() - started) > USER_SLOT_MAX_AGE:
+        return True
+    return False
 
 
 def _begin_user_download(user_id) -> bool:
@@ -2197,14 +2229,24 @@ def _begin_user_download(user_id) -> bool:
     if not user_id:
         return True
     if user_id in _active_user_downloads:
-        return False
+        if _slot_is_stale(user_id):
+            logger.warning("Per-user slot for user %s was stale; releasing it.", user_id)
+            _end_user_download(user_id)
+        else:
+            return False
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
     _active_user_downloads.add(user_id)
+    _user_slot_meta[user_id] = {"at": time.monotonic(), "task": task}
     return True
 
 
 def _end_user_download(user_id) -> None:
     if user_id:
         _active_user_downloads.discard(user_id)
+        _user_slot_meta.pop(user_id, None)
 
 
 async def _tell_user_download_busy(query, lang: str) -> None:
