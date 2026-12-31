@@ -63,6 +63,18 @@ _resumed_ids: set = set()
 _legacy_pending: list = []
 
 
+
+_background_tasks: set = set()
+
+
+def _spawn(coro):
+    """create_task that keeps a strong reference until the task finishes."""
+    task = asyncio.get_running_loop().create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
 def message_resumed(lang: str, media_type: str = "") -> str:
     if media_type == "subtitle":
         return MSG_RESUMED_SUB_EN if lang == "en" else MSG_RESUMED_SUB_FA
@@ -367,7 +379,7 @@ def note_stage(stage: str) -> None:
         rec["stage"] = stage
         rec["updated"] = time.time()
         try:
-            asyncio.get_running_loop().create_task(save())
+            _spawn(save())
         except RuntimeError:
             pass
     except Exception:
@@ -710,7 +722,7 @@ async def resume_interrupted(bot, final: bool = False) -> int:
         if await _deliver_archived(bot, rec):
             await save(bot)
             continue
-        asyncio.create_task(_run_resumed(bot, rec))
+        _spawn(_run_resumed(bot, rec))
         logger.info("Resume: job %s (%s) resumed automatically (attempt %d).", rec["id"], rec.get("media_type"), rec["resumes"])
     if handled:
         await save(bot)

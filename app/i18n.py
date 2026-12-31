@@ -46,7 +46,7 @@ STRINGS: dict[str, dict[str, str]] = {
         'q_label_480': '۳۶۰p',
         'q_label_720': '۷۲۰p (HD)',
         'q_label_1080': '۱۰۸۰p (Full HD)',
-        'q_label_best': 'کیفیت اصلی',
+        'q_label_best': 'اصلی',
         'q_label_144': '144p',
         'q_label_240': '240p',
         'q_label_1440': '1440p',

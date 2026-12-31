@@ -167,7 +167,7 @@ class StatusQuery:
                     job = resume.current_job()
                     if job is not None:
                         job["message_id"] = h._msg_id(new)
-                        asyncio.get_running_loop().create_task(resume.save())
+                        resume._spawn(resume.save())
                 except Exception:
                     logger.exception("Could not update in-flight subtitle status")
                 try:

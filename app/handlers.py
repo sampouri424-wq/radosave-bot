@@ -2574,7 +2574,7 @@ async def _process_download(
                         rec["status"] = "done"
                         rec.pop("prepared", None)
                         try:
-                            asyncio.get_running_loop().create_task(resume.save(getattr(context, "bot", None)))
+                            resume._spawn(resume.save(getattr(context, "bot", None)))
                         except Exception:
                             pass
                     release_user()
