@@ -253,11 +253,105 @@ def webhook_secret_matches(received: str) -> bool:
     return ok
 
 
+
+# ---------- جلوگیری از پردازش دوباره‌ی یک آپدیت ----------
+# اگر تلگرام یک آپدیت را دوباره بفرستد (مثلاً وقتی پاسخ webhook دیر برسد)، همان پاسخ
+# دوباره برای کاربر فرستاده می‌شد. آپدیت‌های دیده‌شده تا ۱۰ دقیقه نگه داشته می‌شوند.
+_SEEN_UPDATES: dict = {}
+_SEEN_TTL = 600.0
+_SEEN_MAX = 5000
+
+
+def _seen_update(update_id: int) -> bool:
+    now = time.monotonic()
+    if len(_SEEN_UPDATES) > _SEEN_MAX:
+        for k, t in list(_SEEN_UPDATES.items()):
+            if now - t > _SEEN_TTL:
+                _SEEN_UPDATES.pop(k, None)
+    t = _SEEN_UPDATES.get(update_id)
+    if t is not None and now - t <= _SEEN_TTL:
+        return True
+    _SEEN_UPDATES[update_id] = now
+    return False
+
+
+def _update_kind(update) -> str:
+    for name in ("message", "edited_message", "callback_query", "channel_post", "edited_channel_post",
+                 "my_chat_member", "chat_member", "inline_query"):
+        if getattr(update, name, None) is not None:
+            return name
+    return "other"
+
+
+_SEND_ENDPOINTS = {
+    "sendMessage", "sendVideo", "sendDocument", "sendPhoto", "sendAudio", "sendVoice",
+    "sendAnimation", "sendMediaGroup", "copyMessage", "copyMessages", "forwardMessage",
+}
+# chat_id -> list[(time, text)] for identical sendMessage suppression
+_RECENT_TEXTS: dict = {}
+_IDENTICAL_WINDOW = 60.0
+_IDENTICAL_LIMIT = 4
+
+
+def _chat_is_channel_like(chat_id) -> bool:
+    try:
+        return int(chat_id) < 0
+    except (TypeError, ValueError):
+        return str(chat_id).startswith("@")
+
+
+def install_outgoing_guard() -> None:
+    """Log every outgoing message and drop identical text sent to the same private chat
+    more than _IDENTICAL_LIMIT times within a minute. Never posts anywhere itself."""
+    from telegram import Bot
+    orig = Bot._do_post
+    if getattr(orig, "_outgoing_guard", False):
+        return
+
+    async def _do_post(self, endpoint, data, *a, **kw):
+        if endpoint in _SEND_ENDPOINTS and isinstance(data, dict):
+            chat_id = data.get("chat_id")
+            text = data.get("text") if endpoint == "sendMessage" else None
+            logger.info("Outgoing %s to chat %s", endpoint, chat_id)
+            if endpoint == "sendMessage" and isinstance(text, str) and not _chat_is_channel_like(chat_id):
+                now = time.monotonic()
+                key = str(chat_id)
+                items = [(t, x) for (t, x) in _RECENT_TEXTS.get(key, []) if now - t <= _IDENTICAL_WINDOW]
+                same = sum(1 for _, x in items if x == text)
+                if same >= _IDENTICAL_LIMIT:
+                    _RECENT_TEXTS[key] = items
+                    logger.warning(
+                        "Suppressed repeated identical message to chat %s (%d repeats in %.0fs)",
+                        chat_id, same, _IDENTICAL_WINDOW,
+                    )
+                    return {
+                        "message_id": 0,
+                        "date": int(time.time()),
+                        "chat": {"id": int(chat_id), "type": "private"},
+                        "text": text,
+                    }
+                _RECENT_TEXTS[key] = items
+                result = await orig(self, endpoint, data, *a, **kw)
+                # Only successful sends count toward the repeat limit.
+                items = _RECENT_TEXTS.get(key, items)
+                items.append((time.monotonic(), text))
+                _RECENT_TEXTS[key] = items[-40:]
+                if len(_RECENT_TEXTS) > 2000:
+                    for k in list(_RECENT_TEXTS)[:500]:
+                        _RECENT_TEXTS.pop(k, None)
+                return result
+        return await orig(self, endpoint, data, *a, **kw)
+
+    _do_post._outgoing_guard = True
+    Bot._do_post = _do_post
+
+
 async def run_webhook(base_url: str) -> None:
     from aiohttp import web
 
     secret_token = webhook_secret_token()
     application = build_application()
+    install_outgoing_guard()
 
     async def health(_request: web.Request) -> web.Response:
         return web.Response(text="OK", status=200)
@@ -275,6 +369,11 @@ async def run_webhook(base_url: str) -> None:
             return web.Response(status=400, text="bad request")
         update = Update.de_json(payload, application.bot)
         if update is not None:
+            uid = getattr(update, "update_id", None)
+            if isinstance(uid, int) and _seen_update(uid):
+                logger.warning("Duplicate webhook update ignored: update_id=%s", uid)
+                return web.Response(status=200, text="OK")
+            logger.info("Webhook update received: update_id=%s kind=%s", uid, _update_kind(update))
             await application.update_queue.put(update)
         return web.Response(status=200, text="OK")
 
